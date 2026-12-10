@@ -31,10 +31,16 @@ class SystemOneAdapter:
     """通用 System One 结构化概率决策适配器。"""
 
     def _endpoint(self, provider: ProviderConfig, model: ModelSpec) -> str:
-        path = str(model.compat.get("endpoint_path") or "/v1/systemone")
-        if not path.startswith("/"):
-            path = f"/{path}"
-        return f"{provider.base_url}{path}"
+        explicit = model.compat.get("endpoint_path")
+        base = provider.base_url.rstrip("/")
+        if explicit:
+            path = str(explicit)
+            if not path.startswith("/"):
+                path = f"/{path}"
+            return f"{base}{path}"
+        # 未显式指定 endpoint_path 时，若 base_url 已以 /v1 结尾则避免拼成 /v1/v1/systemone
+        path = "/systemone" if base.endswith("/v1") else "/v1/systemone"
+        return f"{base}{path}"
 
     @staticmethod
     def _serialize_question(q: DecisionQuestion) -> dict[str, Any]:

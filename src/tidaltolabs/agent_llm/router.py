@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from tidaltolabs.agent_llm.adapters import WireApiRegistry
-from tidaltolabs.agent_llm.config import ConfigSource, parse_config_dict
+from tidaltolabs.agent_llm.config import ConfigSource, load_config_file, parse_config_dict
 from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
@@ -137,15 +138,19 @@ class _RoutedDecisionClient:
         for provider, model in chain:
             adapter = self._router.wire_registry.get_decision(model.api)
             client = self._router._get_http_client(provider)
-            res = await adapter.decide(
-                client=client,
-                provider=provider,
-                model=model,
-                state=state,
-                questions=questions,
-                min_label_mass=min_label_mass,
-                router_resolver=self._router.chat_by_model,
-            )
+            try:
+                res = await adapter.decide(
+                    client=client,
+                    provider=provider,
+                    model=model,
+                    state=state,
+                    questions=questions,
+                    min_label_mass=min_label_mass,
+                    router_resolver=self._router.chat_by_model,
+                )
+            except Exception:
+                last_res = DecisionResult(ok=False, error_code="DECISION_ADAPTER_EXCEPTION", model=model.model_name)
+                continue
             if res.ok:
                 return res
             last_res = res
@@ -218,15 +223,19 @@ class _RoutedRerankClient:
         for provider, model in chain:
             adapter = self._router.wire_registry.get_rerank(model.api)
             client = self._router._get_http_client(provider)
-            res = await adapter.rerank(
-                client=client,
-                provider=provider,
-                model=model,
-                query=query,
-                documents=documents,
-                top_n=top_n,
-            )
-            if res.ok:
+            try:
+                res = await adapter.rerank(
+                    client=client,
+                    provider=provider,
+                    model=model,
+                    query=query,
+                    documents=documents,
+                    top_n=top_n,
+                )
+            except Exception:
+                last_res = RerankResult(ok=False, error_code="RERANK_ADAPTER_EXCEPTION", model=model.model_name)
+                continue
+            if res.ok and not res.fallback_used:
                 return res
             last_res = res
 
@@ -267,6 +276,19 @@ class LlmRouter:
     ) -> LlmRouter:
         """从配置字典快速构造路由器实例。"""
         return cls(parse_config_dict(raw, environ=environ), http_client=http_client)
+
+    @classmethod
+    def from_file(
+        cls,
+        path: str | Path,
+        *,
+        environ: Mapping[str, str] | None = None,
+        wire_registry: WireApiRegistry | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> LlmRouter:
+        """从本地 YAML 或 JSON 配置文件同步构造路由器实例。"""
+        cfg = load_config_file(path, environ=environ)
+        return cls(cfg, wire_registry=wire_registry, http_client=http_client)
 
     @classmethod
     async def from_source(

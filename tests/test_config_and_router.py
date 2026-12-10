@@ -140,3 +140,66 @@ async def test_router_fallback_reload_and_errors(tmp_path: Path) -> None:
 
 async def _async_return(val: LlmKitConfig) -> LlmKitConfig:
     return val
+
+
+async def test_dict_config_from_file_v1_dedup_and_rerank_fallback(tmp_path: Path) -> None:
+    """验证字典映射式配置、from_file、/v1 前缀消重与 Rerank 主模型失败切换至备模型。"""
+    import tidaltolabs.agent_llm as pkg
+    from tidaltolabs.agent_llm import DecisionQuestion
+
+    assert pkg.__version__ == "0.1.0"
+
+    dict_cfg = {
+        "providers": {
+            "p_v1": {"base_url": "http://svc.local/v1", "auth": {"type": "none"}},
+        },
+        "models": {
+            "p_v1/dec": {"provider": "p_v1", "model_name": "sys1", "kind": "decision", "api": "systemone"},
+            "p_v1/rr_bad": {"provider": "p_v1", "model_name": "bge-bad", "kind": "rerank", "api": "cohere-rerank"},
+            "p_v1/rr_ok": {"provider": "p_v1", "model_name": "bge-ok", "kind": "rerank", "api": "cohere-rerank"},
+        },
+        "slots": {
+            "decision.default": {"kind": "decision", "primary": "p_v1/dec", "fail_open": True},
+            "rerank.default": {
+                "kind": "rerank",
+                "primary": "p_v1/rr_bad",
+                "fallbacks": ["p_v1/rr_ok"],
+                "fail_open": True,
+            },
+        },
+    }
+    cfg_file = tmp_path / "dict.yaml"
+    cfg_file.write_text(json.dumps(dict_cfg), encoding="utf-8")
+
+    seen_paths: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_paths.append(req.url.path)
+        if req.url.path == "/v1/systemone":
+            return httpx.Response(200, json={"answers": {"q1": {"noul": 0.88, "confidence": 0.9}}})
+        if req.url.path == "/v1/rerank":
+            body = json.loads(req.content.decode("utf-8"))
+            if body["model"] == "bge-bad":
+                return httpx.Response(503, json={"error": "bad"})
+            return httpx.Response(
+                200,
+                json={"results": [{"index": 1, "relevance_score": 0.95}]},
+            )
+        return httpx.Response(404)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LlmRouter.from_file(cfg_file, http_client=http)
+
+    dec_res = await router.decision().decide(
+        {"q": "ok"},
+        {"q1": DecisionQuestion(type="noul", instructions="判断")},
+    )
+    assert dec_res.ok and dec_res.get("q1") is not None
+
+    rr_res = await router.rerank().rerank("查询", ["doc0", "doc1"])
+    assert rr_res.ok and rr_res.fallback_used is False
+    assert rr_res.items[0].index == 1
+    assert seen_paths == ["/v1/systemone", "/v1/rerank", "/v1/rerank"]
+
+    await http.aclose()
+    await router.aclose()

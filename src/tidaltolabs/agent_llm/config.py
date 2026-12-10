@@ -51,6 +51,24 @@ def _resolve_recursive(node: Any, *, environ: Mapping[str, str] | None = None) -
     return node
 
 
+def _normalize_named_entries(raw_section: Any, *, section_name: str) -> list[dict[str, Any]]:
+    """同时兼容列表形式 `[{id: ...}]` 与字典形式 `{id: {...}}` 配置写法。"""
+    if not raw_section:
+        return []
+    if isinstance(raw_section, Mapping):
+        items: list[dict[str, Any]] = []
+        for entry_id, entry_body in raw_section.items():
+            if not isinstance(entry_body, Mapping):
+                raise ProviderConfigError(f"{section_name}.{entry_id} 必须为映射对象")
+            merged = dict(entry_body)
+            merged.setdefault("id", str(entry_id))
+            items.append(merged)
+        return items
+    if isinstance(raw_section, list):
+        return [dict(item) if isinstance(item, Mapping) else item for item in raw_section]
+    raise ProviderConfigError(f"{section_name} 必须为列表或键值映射")
+
+
 def parse_config_dict(
     raw: Mapping[str, Any],
     *,
@@ -62,7 +80,7 @@ def parse_config_dict(
         raise ProviderConfigError("配置根节点必须为对象")
 
     providers: dict[str, ProviderConfig] = {}
-    for p_item in resolved.get("providers") or ():
+    for p_item in _normalize_named_entries(resolved.get("providers"), section_name="providers"):
         if not isinstance(p_item, Mapping) or not p_item.get("id") or not p_item.get("base_url"):
             raise ProviderConfigError("provider 配置必须包含 id 与 base_url")
         auth_raw = p_item.get("auth") or {}
@@ -84,7 +102,7 @@ def parse_config_dict(
         )
 
     models: dict[str, ModelSpec] = {}
-    for m_item in resolved.get("models") or ():
+    for m_item in _normalize_named_entries(resolved.get("models"), section_name="models"):
         if not isinstance(m_item, Mapping) or not m_item.get("id") or not m_item.get("provider"):
             raise ProviderConfigError("model 配置必须包含 id 与 provider")
         mid = str(m_item["id"])

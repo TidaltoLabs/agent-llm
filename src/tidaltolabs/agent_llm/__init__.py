@@ -73,7 +73,10 @@ from tidaltolabs.agent_llm.types import (
     coerce_llm_message,
 )
 
+__version__ = "0.1.0"
+
 __all__ = [
+    "__version__",
     "AnthropicMessagesAdapter",
     "AuthConfig",
     "CallbackConfigSource",

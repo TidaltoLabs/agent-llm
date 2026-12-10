@@ -16,10 +16,16 @@ class CohereRerankAdapter:
     """行业通用 `/v1/rerank` 适配器，兼容 Cohere / vLLM / BGE-Reranker / Jina / SiliconFlow。"""
 
     def _endpoint(self, provider: ProviderConfig, model: ModelSpec) -> str:
-        path = str(model.compat.get("endpoint_path") or "/v1/rerank")
-        if not path.startswith("/"):
-            path = f"/{path}"
-        return f"{provider.base_url}{path}"
+        explicit = model.compat.get("endpoint_path")
+        base = provider.base_url.rstrip("/")
+        if explicit:
+            path = str(explicit)
+            if not path.startswith("/"):
+                path = f"/{path}"
+            return f"{base}{path}"
+        # 未显式指定 endpoint_path 时，若 base_url 已以 /v1 结尾则避免拼成 /v1/v1/rerank
+        path = "/rerank" if base.endswith("/v1") else "/v1/rerank"
+        return f"{base}{path}"
 
     @staticmethod
     def _fallback_order(
