@@ -1,0 +1,210 @@
+"""通用 System One (`/v1/systemone`) 决策协议适配器。
+
+兼容 Jev、Decision 系列、vLLM `/v1/systemone` 及任意第三方实现的 System One 端点：
+- 支持 `choice` / `noul` / `score` 三大评估原语；
+- 自动对超过 `max_questions`（默认 64）的题组切片并发执行并合并；
+- 诊断字段（`label_mass` / `argmax_is_label`）按可选兼容解析，不强绑定特定服务端实现；
+- 全链路 Fail-Open：异常或超时返回 `DecisionResult(ok=False, error_code=...)`。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable, Mapping
+from typing import Any
+
+import httpx
+
+from tidaltolabs.agent_llm.adapters.base import build_request_headers
+from tidaltolabs.agent_llm.types import (
+    DecisionAnswer,
+    DecisionDiagnostics,
+    DecisionQuestion,
+    DecisionResult,
+    ModelSpec,
+    ProviderConfig,
+)
+
+
+class SystemOneAdapter:
+    """通用 System One 结构化概率决策适配器。"""
+
+    def _endpoint(self, provider: ProviderConfig, model: ModelSpec) -> str:
+        path = str(model.compat.get("endpoint_path") or "/v1/systemone")
+        if not path.startswith("/"):
+            path = f"/{path}"
+        return f"{provider.base_url}{path}"
+
+    @staticmethod
+    def _serialize_question(q: DecisionQuestion) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "type": q.type,
+            "instructions": q.instructions,
+        }
+        if q.criteria is not None:
+            item["criteria"] = q.criteria
+        return item
+
+    @staticmethod
+    def _parse_answer(
+        name: str,
+        qtype: str,
+        raw: Mapping[str, Any],
+        min_label_mass: float,
+    ) -> DecisionAnswer:
+        diag_raw = raw.get("diagnostics")
+        if isinstance(diag_raw, Mapping) and (
+            "label_mass" in diag_raw or "argmax_is_label" in diag_raw
+        ):
+            label_mass = float(diag_raw.get("label_mass") or 0.0)
+            argmax_ok = bool(diag_raw.get("argmax_is_label", False))
+            healthy = argmax_ok and label_mass >= min_label_mass
+            diag = DecisionDiagnostics(
+                diagnostics_available=True,
+                label_mass=label_mass,
+                argmax_is_label=argmax_ok,
+                healthy=healthy,
+            )
+            uncertain = bool(raw.get("uncertain", not healthy))
+        else:
+            diag = DecisionDiagnostics(diagnostics_available=False, healthy=True)
+            uncertain = bool(raw.get("uncertain", False))
+
+        probs_raw = raw.get("probabilities") or {}
+        probs = {str(k): float(v) for k, v in probs_raw.items()} if isinstance(probs_raw, Mapping) else {}
+        legend_raw = raw.get("legend") or {}
+        legend = {str(k): str(v) for k, v in legend_raw.items()} if isinstance(legend_raw, Mapping) else {}
+
+        return DecisionAnswer(
+            name=name,
+            qtype=qtype,  # type: ignore[arg-type]
+            choice=str(raw["choice"]) if raw.get("choice") is not None else None,
+            noul=float(raw["noul"]) if raw.get("noul") is not None else None,
+            score=float(raw["score"]) if raw.get("score") is not None else None,
+            confidence=float(raw.get("confidence") or 0.0),
+            probabilities=probs,
+            legend=legend,
+            diagnostics=diag,
+            uncertain=uncertain,
+            native_probability=True,
+        )
+
+    async def _run_batch(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        url: str,
+        headers: dict[str, str],
+        params: dict[str, str],
+        timeout_sec: float,
+        state: Mapping[str, Any] | str,
+        batch: list[tuple[str, DecisionQuestion]],
+        min_label_mass: float,
+        model_name: str,
+    ) -> tuple[bool, dict[str, DecisionAnswer], int, str]:
+        body: dict[str, Any] = {
+            "state": state,
+            "questions": {k: self._serialize_question(q) for k, q in batch},
+        }
+        try:
+            resp = await client.post(url, headers=headers, params=params, json=body, timeout=timeout_sec)
+        except httpx.TimeoutException:
+            return False, {}, 0, "DECISION_TIMEOUT"
+        except httpx.RequestError:
+            return False, {}, 0, "DECISION_NETWORK_ERROR"
+
+        if resp.status_code < 200 or resp.status_code >= 300:
+            return False, {}, 0, f"DECISION_HTTP_{resp.status_code}"
+
+        try:
+            data = resp.json()
+        except Exception:
+            return False, {}, 0, "DECISION_INVALID_JSON"
+
+        if not isinstance(data, Mapping):
+            return False, {}, 0, "DECISION_INVALID_PAYLOAD"
+
+        raw_answers = data.get("answers") or data.get("results") or {}
+        if not isinstance(raw_answers, Mapping):
+            return False, {}, 0, "DECISION_MISSING_ANSWERS"
+
+        answers: dict[str, DecisionAnswer] = {}
+        for qname, qdef in batch:
+            item = raw_answers.get(qname)
+            if isinstance(item, Mapping):
+                answers[qname] = self._parse_answer(qname, qdef.type, item, min_label_mass)
+
+        usage = data.get("usage") or {}
+        in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0) if isinstance(usage, Mapping) else 0
+        return True, answers, in_tok, ""
+
+    async def decide(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        state: Mapping[str, Any] | str,
+        questions: Mapping[str, DecisionQuestion],
+        min_label_mass: float | None = None,
+        router_resolver: Callable[[str], Any] | None = None,
+    ) -> DecisionResult:
+        started = time.monotonic()
+        if not questions:
+            return DecisionResult(ok=True, model=model.model_name)
+
+        max_q = max(1, int(model.compat.get("max_questions") or 64))
+        eff_mass = float(
+            min_label_mass
+            if min_label_mass is not None
+            else model.compat.get("default_min_label_mass", 0.90)
+        )
+        url = self._endpoint(provider, model)
+        headers = build_request_headers(provider)
+        params = provider.auth.build_query_params()
+        timeout_sec = provider.timeout_ms / 1000.0
+
+        items = list(questions.items())
+        batches = [items[i : i + max_q] for i in range(0, len(items), max_q)]
+        results = await asyncio.gather(
+            *[
+                self._run_batch(
+                    client=client,
+                    url=url,
+                    headers=headers,
+                    params=params,
+                    timeout_sec=timeout_sec,
+                    state=state,
+                    batch=b,
+                    min_label_mass=eff_mass,
+                    model_name=model.model_name,
+                )
+                for b in batches
+            ]
+        )
+
+        merged: dict[str, DecisionAnswer] = {}
+        total_in_tokens = 0
+        for ok, part_answers, in_tok, err_code in results:
+            if not ok:
+                return DecisionResult(
+                    ok=False,
+                    answers=merged,
+                    input_tokens=total_in_tokens,
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                    error_code=err_code,
+                    model=model.model_name,
+                    native_probability=True,
+                )
+            merged.update(part_answers)
+            total_in_tokens += in_tok
+
+        return DecisionResult(
+            ok=True,
+            answers=merged,
+            input_tokens=total_in_tokens,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            model=model.model_name,
+            native_probability=True,
+        )

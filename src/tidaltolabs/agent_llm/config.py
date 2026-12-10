@@ -1,0 +1,223 @@
+"""配置加载、${env:VAR} 环境变量解析与双模热配置源抽象。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+from collections.abc import Awaitable, Callable, Mapping
+from pathlib import Path
+from typing import Any, Protocol
+
+import yaml
+
+from tidaltolabs.agent_llm.errors import ProviderConfigError
+from tidaltolabs.agent_llm.types import (
+    AuthConfig,
+    LlmKitConfig,
+    ModelKind,
+    ModelSpec,
+    ProviderConfig,
+    SlotBinding,
+)
+
+_ENV_PATTERN = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+
+
+def resolve_env_placeholders(value: str, *, environ: Mapping[str, str] | None = None) -> str:
+    """解析字符串中的 `${env:VAR}` 与 `${env:VAR:-default}` 占位符。"""
+    env = os.environ if environ is None else environ
+
+    def _replace(match: re.Match[str]) -> str:
+        var_name = match.group(1)
+        default = match.group(2)
+        if var_name in env:
+            return env[var_name]
+        if default is not None:
+            return default
+        raise ProviderConfigError(f"缺少环境变量 {var_name}，无法解析配置占位符")
+
+    return _ENV_PATTERN.sub(_replace, value)
+
+
+def _resolve_recursive(node: Any, *, environ: Mapping[str, str] | None = None) -> Any:
+    if isinstance(node, str):
+        return resolve_env_placeholders(node, environ=environ)
+    if isinstance(node, list):
+        return [_resolve_recursive(item, environ=environ) for item in node]
+    if isinstance(node, Mapping):
+        return {k: _resolve_recursive(v, environ=environ) for k, v in node.items()}
+    return node
+
+
+def parse_config_dict(
+    raw: Mapping[str, Any],
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> LlmKitConfig:
+    """将 YAML/JSON 字典解析为强类型 LlmKitConfig，并展开环境变量占位符。"""
+    resolved = _resolve_recursive(raw, environ=environ)
+    if not isinstance(resolved, Mapping):
+        raise ProviderConfigError("配置根节点必须为对象")
+
+    providers: dict[str, ProviderConfig] = {}
+    for p_item in resolved.get("providers") or ():
+        if not isinstance(p_item, Mapping) or not p_item.get("id") or not p_item.get("base_url"):
+            raise ProviderConfigError("provider 配置必须包含 id 与 base_url")
+        auth_raw = p_item.get("auth") or {}
+        auth = AuthConfig(
+            type=auth_raw.get("type", "bearer"),
+            token=str(auth_raw.get("token") or ""),
+            header_name=str(auth_raw.get("header_name") or "Authorization"),
+            query_param=str(auth_raw.get("query_param") or "key"),
+        )
+        pid = str(p_item["id"])
+        providers[pid] = ProviderConfig(
+            id=pid,
+            base_url=str(p_item["base_url"]).rstrip("/"),
+            auth=auth,
+            timeout_ms=int(p_item.get("timeout_ms", 60_000)),
+            max_retries=int(p_item.get("max_retries", 1)),
+            default_headers={str(k): str(v) for k, v in (p_item.get("default_headers") or {}).items()},
+            proxy_url=p_item.get("proxy_url"),
+        )
+
+    models: dict[str, ModelSpec] = {}
+    for m_item in resolved.get("models") or ():
+        if not isinstance(m_item, Mapping) or not m_item.get("id") or not m_item.get("provider"):
+            raise ProviderConfigError("model 配置必须包含 id 与 provider")
+        mid = str(m_item["id"])
+        provider_id = str(m_item["provider"])
+        if provider_id not in providers:
+            raise ProviderConfigError(f"模型 {mid} 引用了未定义 provider: {provider_id}")
+        kind: ModelKind = m_item["kind"]
+        if kind not in ("chat", "decision", "embedding", "rerank"):
+            raise ProviderConfigError(f"不支持的模型类别: {kind!r}")
+        models[mid] = ModelSpec(
+            id=mid,
+            provider=provider_id,
+            model_name=str(m_item.get("model_name") or mid.split("/", 1)[-1]),
+            kind=kind,
+            api=str(m_item["api"]),
+            context_window=int(m_item.get("context_window", 128_000)),
+            max_output_tokens=int(m_item.get("max_output_tokens", 16_384)),
+            capabilities={str(k): bool(v) for k, v in (m_item.get("capabilities") or {}).items()},
+            compat=dict(m_item.get("compat") or {}),
+            cost_per_million_input=float(m_item.get("cost_per_million_input", 0.0)),
+            cost_per_million_output=float(m_item.get("cost_per_million_output", 0.0)),
+        )
+
+    slots: dict[str, SlotBinding] = {}
+    slots_raw = resolved.get("slots") or {}
+    if not isinstance(slots_raw, Mapping):
+        raise ProviderConfigError("slots 必须为键值映射")
+    for slot_name, s_item in slots_raw.items():
+        if not isinstance(s_item, Mapping) or not s_item.get("primary") or not s_item.get("kind"):
+            raise ProviderConfigError(f"槽位 {slot_name} 必须包含 kind 与 primary")
+        fallbacks = tuple(str(fb) for fb in (s_item.get("fallbacks") or ()))
+        slots[str(slot_name)] = SlotBinding(
+            slot=str(slot_name),
+            kind=s_item["kind"],
+            primary=str(s_item["primary"]),
+            fallbacks=fallbacks,
+            fail_open=bool(s_item.get("fail_open", False)),
+        )
+
+    return LlmKitConfig(providers=providers, models=models, slots=slots)
+
+
+def load_config_file(path: str | Path, *, environ: Mapping[str, str] | None = None) -> LlmKitConfig:
+    """从 YAML 或 JSON 文件读取并解析配置。"""
+    target = Path(path)
+    if not target.exists():
+        raise ProviderConfigError(f"配置文件不存在: {target}")
+    raw_text = target.read_text(encoding="utf-8")
+    data = json.loads(raw_text) if target.suffix.lower() == ".json" else yaml.safe_load(raw_text)
+    if not isinstance(data, Mapping):
+        raise ProviderConfigError(f"配置文件格式无效: {target}")
+    return parse_config_dict(data, environ=environ)
+
+
+class ConfigSource(Protocol):
+    """配置源抽象协议，支持静态、本地文件热监听与远程配置中心注入。"""
+
+    async def load(self) -> LlmKitConfig: ...
+
+    def watch(self, on_change: Callable[[LlmKitConfig], Awaitable[None]]) -> Callable[[], None]: ...
+
+
+class StaticConfigSource:
+    """内存静态配置源（常用于测试或代码装配）。"""
+
+    def __init__(self, config: LlmKitConfig) -> None:
+        self._config = config
+
+    async def load(self) -> LlmKitConfig:
+        return self._config
+
+    def watch(self, on_change: Callable[[LlmKitConfig], Awaitable[None]]) -> Callable[[], None]:
+        return lambda: None
+
+
+class FileConfigSource:
+    """本地 JSON/YAML 文件配置源，支持基于 mtime 的异步轮询热更新。"""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        poll_interval_sec: float = 2.0,
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
+        self._path = Path(path)
+        self._poll_interval_sec = max(0.2, poll_interval_sec)
+        self._environ = environ
+
+    async def load(self) -> LlmKitConfig:
+        return load_config_file(self._path, environ=self._environ)
+
+    def watch(self, on_change: Callable[[LlmKitConfig], Awaitable[None]]) -> Callable[[], None]:
+        stop_event = asyncio.Event()
+        last_mtime = self._path.stat().st_mtime_ns if self._path.exists() else 0
+
+        async def _loop() -> None:
+            nonlocal last_mtime
+            while not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=self._poll_interval_sec)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                if not self._path.exists():
+                    continue
+                cur_mtime = self._path.stat().st_mtime_ns
+                if cur_mtime != last_mtime:
+                    last_mtime = cur_mtime
+                    try:
+                        cfg = load_config_file(self._path, environ=self._environ)
+                        await on_change(cfg)
+                    except Exception:
+                        # 热重载失败不崩溃监听循环，维持上一版可用配置
+                        pass
+
+        task = asyncio.create_task(_loop())
+
+        def _cancel() -> None:
+            stop_event.set()
+            task.cancel()
+
+        return _cancel
+
+
+class CallbackConfigSource:
+    """自定义异步拉取回调配置源（适配数据库 / Nacos / 远程配置中心）。"""
+
+    def __init__(self, loader: Callable[[], Awaitable[LlmKitConfig]]) -> None:
+        self._loader = loader
+
+    async def load(self) -> LlmKitConfig:
+        return await self._loader()
+
+    def watch(self, on_change: Callable[[LlmKitConfig], Awaitable[None]]) -> Callable[[], None]:
+        return lambda: None

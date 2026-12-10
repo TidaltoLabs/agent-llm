@@ -1,0 +1,122 @@
+"""Wire API 适配器基类、HTTP 客户端构建辅助及可扩展协议注册表。"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from typing import Any, Protocol
+
+import httpx
+
+from tidaltolabs.agent_llm.errors import LlmError
+from tidaltolabs.agent_llm.types import (
+    ChatOptions,
+    ChatResponse,
+    ChatStreamChunk,
+    DecisionQuestion,
+    DecisionResult,
+    EmbeddingResult,
+    LlmMessage,
+    ModelSpec,
+    ProviderConfig,
+    RerankResult,
+)
+
+
+def build_request_headers(provider: ProviderConfig, *, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """合并供应商默认头、认证头与调用级附加头。"""
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    headers.update(provider.default_headers)
+    headers.update(provider.auth.build_headers())
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def raise_for_http_error(response: httpx.Response, provider_id: str, api_name: str) -> None:
+    """将上游非 2xx HTTP 状态码映射为结构化 LlmError（不含敏感头）。"""
+    if 200 <= response.status_code < 300:
+        return
+    status = response.status_code
+    retryable = status in (408, 429, 500, 502, 503, 504)
+    snippet = ""
+    try:
+        snippet = response.text[:240]
+    except Exception:
+        snippet = ""
+    raise LlmError(
+        f"UPSTREAM_HTTP_{status}",
+        f"供应商 {provider_id}（{api_name}）返回 HTTP {status}: {snippet}",
+        status_code=status,
+        retryable=retryable,
+    )
+
+
+class ChatWireAdapter(Protocol):
+    """对话协议适配器接口。"""
+
+    def stream(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        messages: Sequence[LlmMessage | Any],
+        tools: Sequence[dict[str, Any]] = (),
+        options: ChatOptions | None = None,
+    ) -> AsyncIterator[ChatStreamChunk]: ...
+
+    async def complete(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        messages: Sequence[LlmMessage | Any],
+        tools: Sequence[dict[str, Any]] = (),
+        options: ChatOptions | None = None,
+    ) -> ChatResponse: ...
+
+
+class DecisionWireAdapter(Protocol):
+    """System 1 决策协议适配器接口。"""
+
+    async def decide(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        state: Mapping[str, Any] | str,
+        questions: Mapping[str, DecisionQuestion],
+        min_label_mass: float | None = None,
+        router_resolver: Callable[[str], Any] | None = None,
+    ) -> DecisionResult: ...
+
+
+class EmbeddingWireAdapter(Protocol):
+    """向量协议适配器接口。"""
+
+    async def embed(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        texts: Sequence[str],
+        dimensions: int | None = None,
+    ) -> EmbeddingResult: ...
+
+
+class RerankWireAdapter(Protocol):
+    """精排协议适配器接口。"""
+
+    async def rerank(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        query: str,
+        documents: Sequence[str],
+        top_n: int | None = None,
+    ) -> RerankResult: ...

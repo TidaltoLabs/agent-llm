@@ -1,0 +1,145 @@
+"""元协议桥接适配器：复用任意已注册 Chat 模型执行结构化 JSON 决策判定。"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections.abc import Callable, Mapping
+from typing import Any
+
+import httpx
+
+from tidaltolabs.agent_llm.types import (
+    ChatOptions,
+    DecisionAnswer,
+    DecisionDiagnostics,
+    DecisionQuestion,
+    DecisionResult,
+    LlmMessage,
+    ModelSpec,
+    ProviderConfig,
+)
+
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+class ChatStructuredDecisionAdapter:
+    """`chat-structured-decision` 适配器：在无独立 System One 集群时复用轻量 Chat 模型降级判定。"""
+
+    @staticmethod
+    def _build_prompt(state: Mapping[str, Any] | str, questions: Mapping[str, DecisionQuestion]) -> str:
+        state_text = json.dumps(state, ensure_ascii=False) if isinstance(state, Mapping) else str(state)
+        q_desc: dict[str, Any] = {}
+        for qname, q in questions.items():
+            entry: dict[str, Any] = {"type": q.type, "instructions": q.instructions}
+            if q.criteria is not None:
+                entry["criteria"] = q.criteria
+            q_desc[qname] = entry
+
+        return (
+            "你是一个严格的结构化分类与评分引擎。请根据输入状态逐题作答，并仅输出一个 JSON 对象，键名与题目一致。\n"
+            "输出格式约束：\n"
+            "- type='choice'：输出 {\"choice\": \"<key>\", \"confidence\": 0.0~1.0}\n"
+            "- type='noul'：输出 {\"noul\": 0.0~1.0, \"confidence\": 0.0~1.0}\n"
+            "- type='score'：输出 {\"score\": <0..len-1 数值>, \"confidence\": 0.0~1.0}\n\n"
+            f"输入状态：\n{state_text}\n\n"
+            f"待评估题目：\n{json.dumps(q_desc, ensure_ascii=False)}"
+        )
+
+    @staticmethod
+    def _extract_json(raw: str) -> dict[str, Any] | None:
+        text = (raw or "").strip()
+        if not text:
+            return None
+        match = _JSON_BLOCK_RE.search(text)
+        if match:
+            text = match.group(1).strip()
+        try:
+            loaded = json.loads(text)
+            return loaded if isinstance(loaded, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+    async def decide(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        state: Mapping[str, Any] | str,
+        questions: Mapping[str, DecisionQuestion],
+        min_label_mass: float | None = None,
+        router_resolver: Callable[[str], Any] | None = None,
+    ) -> DecisionResult:
+        started = time.monotonic()
+        if not questions:
+            return DecisionResult(ok=True, model=model.model_name, native_probability=False)
+
+        target_id = str(model.compat.get("target_chat_model") or "")
+        if not target_id or router_resolver is None:
+            return DecisionResult(
+                ok=False,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                error_code="DECISION_CHAT_TARGET_MISSING",
+                model=model.model_name,
+                native_probability=False,
+            )
+
+        try:
+            chat_client = router_resolver(target_id)
+            enable_thinking = bool(model.compat.get("enable_thinking", False))
+            resp = await chat_client.complete(
+                [LlmMessage.text("user", self._build_prompt(state, questions))],
+                options=ChatOptions(
+                    enable_thinking=enable_thinking,
+                    temperature=0.0,
+                    response_format={"type": "json_object"},
+                ),
+            )
+        except Exception:
+            return DecisionResult(
+                ok=False,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                error_code="DECISION_CHAT_FALLBACK_FAILED",
+                model=target_id,
+                native_probability=False,
+            )
+
+        parsed = self._extract_json(resp.content)
+        if parsed is None:
+            return DecisionResult(
+                ok=False,
+                input_tokens=resp.usage.prompt_tokens,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                error_code="DECISION_CHAT_INVALID_JSON",
+                model=target_id,
+                native_probability=False,
+            )
+
+        answers: dict[str, DecisionAnswer] = {}
+        for qname, qdef in questions.items():
+            item = parsed.get(qname)
+            if not isinstance(item, Mapping):
+                continue
+            conf = float(item.get("confidence") or 0.7)
+            answers[qname] = DecisionAnswer(
+                name=qname,
+                qtype=qdef.type,
+                choice=str(item["choice"]) if item.get("choice") is not None else None,
+                noul=float(item["noul"]) if item.get("noul") is not None else None,
+                score=float(item["score"]) if item.get("score") is not None else None,
+                confidence=conf,
+                diagnostics=DecisionDiagnostics(diagnostics_available=False, healthy=True),
+                uncertain=conf < 0.6,
+                native_probability=False,
+            )
+
+        return DecisionResult(
+            ok=True,
+            answers=answers,
+            input_tokens=resp.usage.prompt_tokens,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            model=target_id,
+            native_probability=False,
+        )

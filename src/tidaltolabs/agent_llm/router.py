@@ -1,0 +1,375 @@
+"""统一模型路由门面 `LlmRouter`，支持热重载、降级链与四类强类型客户端。"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import Any
+
+import httpx
+
+from tidaltolabs.agent_llm.adapters import WireApiRegistry
+from tidaltolabs.agent_llm.config import ConfigSource, parse_config_dict
+from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError
+from tidaltolabs.agent_llm.types import (
+    ChatOptions,
+    ChatResponse,
+    ChatStreamChunk,
+    DecisionQuestion,
+    DecisionResult,
+    EmbeddingResult,
+    LlmKitConfig,
+    LlmMessage,
+    ModelKind,
+    ModelSpec,
+    ProviderConfig,
+    RerankItem,
+    RerankResult,
+    SlotBinding,
+)
+
+
+class _RoutedChatClient:
+    """绑定具体槽位或模型的强类型 Chat 客户端。"""
+
+    def __init__(self, router: LlmRouter, target: str, *, is_slot: bool) -> None:
+        self._router = router
+        self._target = target
+        self._is_slot = is_slot
+
+    def _resolve_chain(self) -> tuple[list[tuple[ProviderConfig, ModelSpec]], bool]:
+        return self._router._resolve_chain(self._target, expected_kind="chat", is_slot=self._is_slot)
+
+    @property
+    def model(self) -> ModelSpec:
+        chain, _ = self._resolve_chain()
+        return chain[0][1]
+
+    async def stream(
+        self,
+        messages: Sequence[LlmMessage | Any],
+        *,
+        tools: Sequence[dict[str, Any]] = (),
+        options: ChatOptions | None = None,
+    ) -> AsyncIterator[ChatStreamChunk]:
+        chain, _ = self._resolve_chain()
+        last_exc: Exception | None = None
+        for idx, (provider, model) in enumerate(chain):
+            adapter = self._router.wire_registry.get_chat(model.api)
+            client = self._router._get_http_client(provider)
+            emitted_any = False
+            try:
+                async for chunk in adapter.stream(
+                    client=client,
+                    provider=provider,
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                    options=options,
+                ):
+                    emitted_any = True
+                    yield chunk
+                return
+            except Exception as exc:
+                last_exc = exc
+                # 一旦已经开始向调用方吐字，绝不静默切换模型重头拼接，直接上抛
+                if emitted_any or idx == len(chain) - 1:
+                    raise
+        if last_exc is not None:
+            raise last_exc
+
+    async def complete(
+        self,
+        messages: Sequence[LlmMessage | Any],
+        *,
+        tools: Sequence[dict[str, Any]] = (),
+        options: ChatOptions | None = None,
+    ) -> ChatResponse:
+        chain, _ = self._resolve_chain()
+        last_exc: Exception | None = None
+        for idx, (provider, model) in enumerate(chain):
+            adapter = self._router.wire_registry.get_chat(model.api)
+            client = self._router._get_http_client(provider)
+            try:
+                return await adapter.complete(
+                    client=client,
+                    provider=provider,
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                    options=options,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if idx == len(chain) - 1:
+                    raise
+        assert last_exc is not None
+        raise last_exc
+
+
+class _RoutedDecisionClient:
+    """绑定槽位的强类型 Decision 客户端（内置 primary -> fallback -> fail_open）。"""
+
+    def __init__(self, router: LlmRouter, slot: str) -> None:
+        self._router = router
+        self._slot = slot
+
+    @property
+    def is_ready(self) -> bool:
+        try:
+            chain, _ = self._router._resolve_chain(self._slot, expected_kind="decision", is_slot=True)
+            return any(m.api != "noop" for _, m in chain)
+        except Exception:
+            return False
+
+    async def decide(
+        self,
+        state: Mapping[str, Any] | str,
+        questions: Mapping[str, DecisionQuestion],
+        *,
+        min_label_mass: float | None = None,
+    ) -> DecisionResult:
+        try:
+            chain, fail_open = self._router._resolve_chain(self._slot, expected_kind="decision", is_slot=True)
+        except SlotNotFoundError:
+            return DecisionResult(ok=False, error_code="DECISION_SLOT_UNCONFIGURED")
+
+        last_res = DecisionResult(ok=False, error_code="DECISION_FAILED")
+        for provider, model in chain:
+            adapter = self._router.wire_registry.get_decision(model.api)
+            client = self._router._get_http_client(provider)
+            res = await adapter.decide(
+                client=client,
+                provider=provider,
+                model=model,
+                state=state,
+                questions=questions,
+                min_label_mass=min_label_mass,
+                router_resolver=self._router.chat_by_model,
+            )
+            if res.ok:
+                return res
+            last_res = res
+
+        if not fail_open:
+            raise LlmError(last_res.error_code or "DECISION_FAILED", "所有决策模型链路均执行失败")
+        return last_res
+
+
+class _RoutedEmbeddingClient:
+    """绑定槽位的强类型 Embedding 客户端。"""
+
+    def __init__(self, router: LlmRouter, slot: str) -> None:
+        self._router = router
+        self._slot = slot
+
+    async def embed(
+        self,
+        texts: Sequence[str],
+        *,
+        dimensions: int | None = None,
+    ) -> EmbeddingResult:
+        chain, _ = self._router._resolve_chain(self._slot, expected_kind="embedding", is_slot=True)
+        last_exc: Exception | None = None
+        for idx, (provider, model) in enumerate(chain):
+            adapter = self._router.wire_registry.get_embedding(model.api)
+            client = self._router._get_http_client(provider)
+            try:
+                return await adapter.embed(
+                    client=client,
+                    provider=provider,
+                    model=model,
+                    texts=texts,
+                    dimensions=dimensions,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if idx == len(chain) - 1:
+                    raise
+        assert last_exc is not None
+        raise last_exc
+
+
+class _RoutedRerankClient:
+    """绑定槽位的强类型 Rerank 客户端（支持降级链与 Fail-Open 原序返回）。"""
+
+    def __init__(self, router: LlmRouter, slot: str) -> None:
+        self._router = router
+        self._slot = slot
+
+    async def rerank(
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        top_n: int | None = None,
+    ) -> RerankResult:
+        try:
+            chain, fail_open = self._router._resolve_chain(self._slot, expected_kind="rerank", is_slot=True)
+        except SlotNotFoundError:
+            limit = len(documents) if top_n is None else max(0, min(top_n, len(documents)))
+            return RerankResult(
+                ok=True,
+                items=tuple(RerankItem(index=i, score=0.0, document=documents[i]) for i in range(limit)),
+                error_code="RERANK_SLOT_UNCONFIGURED",
+                fallback_used=True,
+            )
+
+        last_res = RerankResult(ok=False, error_code="RERANK_FAILED")
+        for provider, model in chain:
+            adapter = self._router.wire_registry.get_rerank(model.api)
+            client = self._router._get_http_client(provider)
+            res = await adapter.rerank(
+                client=client,
+                provider=provider,
+                model=model,
+                query=query,
+                documents=documents,
+                top_n=top_n,
+            )
+            if res.ok:
+                return res
+            last_res = res
+
+        if not fail_open:
+            raise LlmError(last_res.error_code or "RERANK_FAILED", "所有精排模型链路均执行失败")
+        limit = len(documents) if top_n is None else max(0, min(top_n, len(documents)))
+        return RerankResult(
+            ok=True,
+            items=tuple(RerankItem(index=i, score=0.0, document=documents[i]) for i in range(limit)),
+            error_code=last_res.error_code,
+            fallback_used=True,
+        )
+
+
+class LlmRouter:
+    """agent-llm 核心路由器：管理供应商连接池、模型目录、槽位映射与配置热更新。"""
+
+    def __init__(
+        self,
+        config: LlmKitConfig,
+        *,
+        wire_registry: WireApiRegistry | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._config = config
+        self.wire_registry = wire_registry or WireApiRegistry()
+        self._external_http_client = http_client
+        self._owned_clients: dict[str, httpx.AsyncClient] = {}
+        self._unwatch: Any = None
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: Mapping[str, Any],
+        *,
+        environ: Mapping[str, str] | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> LlmRouter:
+        """从配置字典快速构造路由器实例。"""
+        return cls(parse_config_dict(raw, environ=environ), http_client=http_client)
+
+    @classmethod
+    async def from_source(
+        cls,
+        source: ConfigSource,
+        *,
+        watch: bool = False,
+        wire_registry: WireApiRegistry | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> LlmRouter:
+        """从 ConfigSource 加载并可选开启后台热更新监听。"""
+        cfg = await source.load()
+        router = cls(cfg, wire_registry=wire_registry, http_client=http_client)
+        if watch:
+            router._unwatch = source.watch(router.reload)
+        return router
+
+    @property
+    def config(self) -> LlmKitConfig:
+        """返回当前生效的不可变配置快照。"""
+        return self._config
+
+    def _get_http_client(self, provider: ProviderConfig) -> httpx.AsyncClient:
+        if self._external_http_client is not None:
+            return self._external_http_client
+        existing = self._owned_clients.get(provider.id)
+        if existing is not None and not existing.is_closed:
+            return existing
+        kwargs: dict[str, Any] = {"timeout": provider.timeout_ms / 1000.0}
+        if provider.proxy_url:
+            kwargs["proxy"] = provider.proxy_url
+        client = httpx.AsyncClient(**kwargs)
+        self._owned_clients[provider.id] = client
+        return client
+
+    def _resolve_model_pair(self, model_id: str, expected_kind: ModelKind) -> tuple[ProviderConfig, ModelSpec]:
+        model = self._config.models.get(model_id)
+        if model is None or model.kind != expected_kind:
+            raise ModelNotFoundError(model_id)
+        provider = self._config.providers.get(model.provider)
+        if provider is None:
+            raise ModelNotFoundError(model_id)
+        return provider, model
+
+    def _resolve_chain(
+        self,
+        target: str,
+        *,
+        expected_kind: ModelKind,
+        is_slot: bool,
+    ) -> tuple[list[tuple[ProviderConfig, ModelSpec]], bool]:
+        if not is_slot:
+            return [self._resolve_model_pair(target, expected_kind)], False
+
+        binding: SlotBinding | None = self._config.slots.get(target)
+        if binding is None or binding.kind != expected_kind:
+            raise SlotNotFoundError(target, expected_kind)
+
+        chain = [self._resolve_model_pair(binding.primary, expected_kind)]
+        for fb in binding.fallbacks:
+            chain.append(self._resolve_model_pair(fb, expected_kind))
+        return chain, binding.fail_open
+
+    def chat(self, slot: str = "chat.main") -> _RoutedChatClient:
+        """获取绑定到指定对话槽位的强类型 ChatClient。"""
+        return _RoutedChatClient(self, slot, is_slot=True)
+
+    def chat_by_model(self, model_id: str) -> _RoutedChatClient:
+        """直接按 ModelSpec.id 获取 ChatClient（常用于协议桥接或定向调用）。"""
+        return _RoutedChatClient(self, model_id, is_slot=False)
+
+    def decision(self, slot: str = "decision.default") -> _RoutedDecisionClient:
+        """获取绑定到指定决策槽位的强类型 DecisionClient（System 1）。"""
+        return _RoutedDecisionClient(self, slot)
+
+    def embedding(self, slot: str = "embedding.default") -> _RoutedEmbeddingClient:
+        """获取绑定到指定向量槽位的强类型 EmbeddingClient。"""
+        return _RoutedEmbeddingClient(self, slot)
+
+    def rerank(self, slot: str = "rerank.default") -> _RoutedRerankClient:
+        """获取绑定到指定精排槽位的强类型 RerankClient。"""
+        return _RoutedRerankClient(self, slot)
+
+    async def reload(self, config: LlmKitConfig) -> None:
+        """原子替换生效配置快照并清理失效连接池。"""
+        old_providers = self._config.providers
+        self._config = config
+        stale_ids = [
+            pid
+            for pid, p in old_providers.items()
+            if pid not in config.providers or config.providers[pid] != p
+        ]
+        for pid in stale_ids:
+            client = self._owned_clients.pop(pid, None)
+            if client is not None and not client.is_closed:
+                await client.aclose()
+
+    async def aclose(self) -> None:
+        """停止热更新监听并关闭所有内部托管的连接池。"""
+        if callable(self._unwatch):
+            self._unwatch()
+            self._unwatch = None
+        for client in list(self._owned_clients.values()):
+            if not client.is_closed:
+                await client.aclose()
+        self._owned_clients.clear()
