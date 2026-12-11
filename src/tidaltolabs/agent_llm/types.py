@@ -74,6 +74,8 @@ class DecisionCompat:
     max_questions: int = 64
     default_min_label_mass: float = 0.90
     fail_open: bool = True
+    require_diagnostics: bool = False
+    include_model_in_body: bool = True
     target_chat_model: str | None = None
     enable_thinking: bool = False
 
@@ -328,6 +330,18 @@ class RerankResult:
     latency_ms: int = 0
     error_code: str = ""
     fallback_used: bool = False
+
+
+@dataclass(frozen=True)
+class PingResult:
+    """模型端点 `/models` 只读探活返回结构（Fail-Open，绝不回传凭据）。"""
+
+    ok: bool
+    model: str = ""
+    models: tuple[str, ...] = ()
+    model_available: bool = False
+    latency_ms: int = 0
+    error_code: str = ""
 
 
 def coerce_llm_message(item: LlmMessage | Mapping[str, Any] | Any) -> LlmMessage:

@@ -63,6 +63,7 @@ from tidaltolabs.agent_llm.types import (
     LlmMessage,
     ModelKind,
     ModelSpec,
+    PingResult,
     ProviderConfig,
     RerankCompat,
     RerankItem,
@@ -73,7 +74,7 @@ from tidaltolabs.agent_llm.types import (
     coerce_llm_message,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -112,6 +113,7 @@ __all__ = [
     "OpenAiCompletionsAdapter",
     "OpenAiEmbeddingsAdapter",
     "OpenAiResponsesAdapter",
+    "PingResult",
     "ProviderConfig",
     "ProviderConfigError",
     "RerankCompat",

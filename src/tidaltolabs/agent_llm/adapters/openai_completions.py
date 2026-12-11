@@ -98,16 +98,23 @@ class OpenAiCompletionsAdapter:
     def _extract_usage(raw_usage: dict[str, Any] | None) -> TokenUsage:
         if not isinstance(raw_usage, dict):
             return TokenUsage()
+        prompt_tokens = int(raw_usage.get("prompt_tokens") or 0)
+        completion_tokens = int(raw_usage.get("completion_tokens") or 0)
+        total_tokens = int(raw_usage.get("total_tokens") or (prompt_tokens + completion_tokens))
         details = raw_usage.get("prompt_tokens_details")
-        cached = 0
-        if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
-            cached = int(details["cached_tokens"])
-        elif isinstance(raw_usage.get("cached_tokens"), int):
-            cached = int(raw_usage["cached_tokens"])
+        raw_cached: Any = None
+        if isinstance(details, dict) and details.get("cached_tokens") is not None:
+            raw_cached = details.get("cached_tokens")
+        elif raw_usage.get("cached_tokens") is not None:
+            raw_cached = raw_usage.get("cached_tokens")
+        elif raw_usage.get("prompt_cache_hit_tokens") is not None:
+            raw_cached = raw_usage.get("prompt_cache_hit_tokens")
+        cached = int(raw_cached or 0)
+        cached = max(0, min(cached, prompt_tokens)) if prompt_tokens > 0 else max(0, cached)
         return TokenUsage(
-            prompt_tokens=int(raw_usage.get("prompt_tokens") or 0),
-            completion_tokens=int(raw_usage.get("completion_tokens") or 0),
-            total_tokens=int(raw_usage.get("total_tokens") or 0),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
             cached_tokens=cached,
         )
 

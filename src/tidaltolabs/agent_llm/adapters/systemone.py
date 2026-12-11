@@ -53,13 +53,28 @@ class SystemOneAdapter:
         return item
 
     @staticmethod
+    def _map_http_status_error(status_code: int) -> str:
+        if status_code == 401:
+            return "DECISION_UNAUTHORIZED"
+        if status_code == 400:
+            return "DECISION_BAD_REQUEST"
+        if status_code == 404:
+            return "DECISION_NOT_FOUND"
+        if status_code == 429 or status_code >= 500:
+            return "DECISION_UPSTREAM_ERROR"
+        return f"DECISION_HTTP_{status_code}"
+
+    @staticmethod
     def _parse_answer(
         name: str,
         qtype: str,
         raw: Mapping[str, Any],
         min_label_mass: float,
+        *,
+        top_level_diag: Any = None,
+        require_diagnostics: bool = False,
     ) -> DecisionAnswer:
-        diag_raw = raw.get("diagnostics")
+        diag_raw = raw.get("diagnostics") if raw.get("diagnostics") is not None else top_level_diag
         if isinstance(diag_raw, Mapping) and (
             "label_mass" in diag_raw or "argmax_is_label" in diag_raw
         ):
@@ -73,6 +88,10 @@ class SystemOneAdapter:
                 healthy=healthy,
             )
             uncertain = bool(raw.get("uncertain", not healthy))
+        elif require_diagnostics:
+            # 强质检模式下缺失诊断质检对象一律标记为不可信
+            diag = DecisionDiagnostics(diagnostics_available=False, healthy=False)
+            uncertain = True
         else:
             diag = DecisionDiagnostics(diagnostics_available=False, healthy=True)
             uncertain = bool(raw.get("uncertain", False))
@@ -108,42 +127,60 @@ class SystemOneAdapter:
         batch: list[tuple[str, DecisionQuestion]],
         min_label_mass: float,
         model_name: str,
-    ) -> tuple[bool, dict[str, DecisionAnswer], int, str]:
+        include_model: bool,
+        require_diagnostics: bool,
+    ) -> tuple[bool, dict[str, DecisionAnswer], int, str, str]:
         body: dict[str, Any] = {
             "state": state,
             "questions": {k: self._serialize_question(q) for k, q in batch},
         }
+        if include_model and model_name:
+            body["model"] = model_name
         try:
             resp = await client.post(url, headers=headers, params=params, json=body, timeout=timeout_sec)
         except httpx.TimeoutException:
-            return False, {}, 0, "DECISION_TIMEOUT"
+            return False, {}, 0, "DECISION_TIMEOUT", model_name
         except httpx.RequestError:
-            return False, {}, 0, "DECISION_NETWORK_ERROR"
+            return False, {}, 0, "DECISION_NETWORK_ERROR", model_name
 
         if resp.status_code < 200 or resp.status_code >= 300:
-            return False, {}, 0, f"DECISION_HTTP_{resp.status_code}"
+            return False, {}, 0, self._map_http_status_error(resp.status_code), model_name
 
         try:
             data = resp.json()
         except Exception:
-            return False, {}, 0, "DECISION_INVALID_JSON"
+            return False, {}, 0, "DECISION_INVALID_JSON", model_name
 
         if not isinstance(data, Mapping):
-            return False, {}, 0, "DECISION_INVALID_PAYLOAD"
+            return False, {}, 0, "DECISION_INVALID_PAYLOAD", model_name
 
-        raw_answers = data.get("answers") or data.get("results") or {}
+        raw_answers = data.get("answers") or data.get("results")
         if not isinstance(raw_answers, Mapping):
-            return False, {}, 0, "DECISION_MISSING_ANSWERS"
+            return False, {}, 0, "DECISION_MISSING_ANSWERS", model_name
+
+        raw_diag_map = data.get("diagnostics")
+        top_diag_map = raw_diag_map if isinstance(raw_diag_map, Mapping) else {}
 
         answers: dict[str, DecisionAnswer] = {}
         for qname, qdef in batch:
             item = raw_answers.get(qname)
             if isinstance(item, Mapping):
-                answers[qname] = self._parse_answer(qname, qdef.type, item, min_label_mass)
+                answers[qname] = self._parse_answer(
+                    qname,
+                    qdef.type,
+                    item,
+                    min_label_mass,
+                    top_level_diag=top_diag_map.get(qname),
+                    require_diagnostics=require_diagnostics,
+                )
+
+        if not answers:
+            return False, {}, 0, "DECISION_INVALID_RESPONSE", model_name
 
         usage = data.get("usage") or {}
         in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0) if isinstance(usage, Mapping) else 0
-        return True, answers, in_tok, ""
+        resp_model = str(data.get("model") or model_name)
+        return True, answers, in_tok, "", resp_model
 
     async def decide(
         self,
@@ -155,6 +192,7 @@ class SystemOneAdapter:
         questions: Mapping[str, DecisionQuestion],
         min_label_mass: float | None = None,
         router_resolver: Callable[[str], Any] | None = None,
+        timeout_sec: float | None = None,
     ) -> DecisionResult:
         started = time.monotonic()
         if not questions:
@@ -166,10 +204,12 @@ class SystemOneAdapter:
             if min_label_mass is not None
             else model.compat.get("default_min_label_mass", 0.90)
         )
+        include_model = bool(model.compat.get("include_model_in_body", True))
+        require_diag = bool(model.compat.get("require_diagnostics", False))
         url = self._endpoint(provider, model)
         headers = build_request_headers(provider)
         params = provider.auth.build_query_params()
-        timeout_sec = provider.timeout_ms / 1000.0
+        eff_timeout = max(0.2, float(timeout_sec)) if timeout_sec is not None else (provider.timeout_ms / 1000.0)
 
         items = list(questions.items())
         batches = [items[i : i + max_q] for i in range(0, len(items), max_q)]
@@ -180,11 +220,13 @@ class SystemOneAdapter:
                     url=url,
                     headers=headers,
                     params=params,
-                    timeout_sec=timeout_sec,
+                    timeout_sec=eff_timeout,
                     state=state,
                     batch=b,
                     min_label_mass=eff_mass,
                     model_name=model.model_name,
+                    include_model=include_model,
+                    require_diagnostics=require_diag,
                 )
                 for b in batches
             ]
@@ -192,7 +234,10 @@ class SystemOneAdapter:
 
         merged: dict[str, DecisionAnswer] = {}
         total_in_tokens = 0
-        for ok, part_answers, in_tok, err_code in results:
+        resp_model = model.model_name
+        for ok, part_answers, in_tok, err_code, batch_model in results:
+            if batch_model:
+                resp_model = batch_model
             if not ok:
                 return DecisionResult(
                     ok=False,
@@ -200,7 +245,7 @@ class SystemOneAdapter:
                     input_tokens=total_in_tokens,
                     latency_ms=int((time.monotonic() - started) * 1000),
                     error_code=err_code,
-                    model=model.model_name,
+                    model=resp_model,
                     native_probability=True,
                 )
             merged.update(part_answers)
@@ -211,6 +256,6 @@ class SystemOneAdapter:
             answers=merged,
             input_tokens=total_in_tokens,
             latency_ms=int((time.monotonic() - started) * 1000),
-            model=model.model_name,
+            model=resp_model,
             native_probability=True,
         )

@@ -185,3 +185,96 @@ async def test_systemone_fallback_to_chat_and_noop() -> None:
     missing_res = await router.decision("decision.missing").decide("x", {})
     assert missing_res.ok is False and missing_res.error_code == "DECISION_SLOT_UNCONFIGURED"
     await client.aclose()
+
+
+async def test_systemone_top_level_diagnostics_model_field_and_http_errors() -> None:
+    """验证请求体携带 model、顶层 diagnostics 解析、require_diagnostics 严检及 HTTP 精确错误码。"""
+    seen_bodies: list[dict[str, object]] = []
+    mode_holder = {"mode": "ok"}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if mode_holder["mode"] == "401":
+            return httpx.Response(401, json={"error": "bad key"})
+        if mode_holder["mode"] == "400":
+            return httpx.Response(400, json={"error": "bad request"})
+        if mode_holder["mode"] == "404":
+            return httpx.Response(404)
+        if mode_holder["mode"] == "empty":
+            return httpx.Response(200, json={"answers": {"other_q": {"noul": 0.5}}})
+        body = json.loads(req.content.decode("utf-8"))
+        seen_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": "d3-live",
+                "answers": {
+                    "q_ok": {"type": "choice", "choice": "in_scope", "confidence": 0.96},
+                    "q_no_diag": {"type": "noul", "noul": 0.85, "confidence": 0.85},
+                },
+                "diagnostics": {
+                    "q_ok": {"label_mass": 0.97, "argmax_is_label": True},
+                },
+                "usage": {"input_tokens": 55},
+            },
+        )
+
+    cfg = LlmKitConfig(
+        providers={
+            "dec": ProviderConfig(
+                id="dec",
+                base_url="http://decision.local",
+                auth=AuthConfig(type="header", header_name="x-api-key", token="d3-key"),
+            )
+        },
+        models={
+            "dec/d3": ModelSpec(
+                id="dec/d3",
+                provider="dec",
+                model_name="d3",
+                kind="decision",
+                api="systemone",
+                compat={"require_diagnostics": True, "default_min_label_mass": 0.90},
+            )
+        },
+        slots={
+            "decision.strict": SlotBinding(
+                slot="decision.strict",
+                kind="decision",
+                primary="dec/d3",
+                fail_open=True,
+            )
+        },
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LlmRouter(cfg, http_client=client)
+    dec = router.decision("decision.strict")
+
+    res = await dec.decide(
+        {"current_message": "你好"},
+        {
+            "q_ok": DecisionQuestion(type="choice", instructions="判断范围", criteria={"in_scope": "是"}),
+            "q_no_diag": DecisionQuestion(type="noul", instructions="是否注入"),
+        },
+        timeout_sec=2.0,
+    )
+    assert res.ok is True
+    assert res.model == "d3-live"
+    assert res.input_tokens == 55
+    assert seen_bodies[0]["model"] == "d3"
+
+    ans_ok = res.get("q_ok")
+    assert ans_ok is not None and ans_ok.diagnostics.healthy is True and ans_ok.uncertain is False
+    ans_no_diag = res.get("q_no_diag")
+    assert ans_no_diag is not None and ans_no_diag.diagnostics.healthy is False and ans_no_diag.uncertain is True
+
+    for status_str, expected_code in [
+        ("401", "DECISION_UNAUTHORIZED"),
+        ("400", "DECISION_BAD_REQUEST"),
+        ("404", "DECISION_NOT_FOUND"),
+        ("empty", "DECISION_INVALID_RESPONSE"),
+    ]:
+        mode_holder["mode"] = status_str
+        err_res = await dec.decide("s", {"q_ok": DecisionQuestion(type="noul", instructions="?")})
+        assert err_res.ok is False and err_res.error_code == expected_code
+
+    await client.aclose()

@@ -282,3 +282,33 @@ async def test_http_timeout_raises_llm_error() -> None:
         await router.chat("chat.main").complete([LlmMessage.text("user", "hi")])
     assert exc.value.error_code == "LLM_TIMEOUT" and exc.value.retryable is True
     await client.aclose()
+
+
+async def test_openai_completions_prompt_cache_hit_tokens_and_clamping() -> None:
+    """验证 OpenAiCompletionsAdapter 支持 prompt_cache_hit_tokens 并钳位缓存命中不超总提示词数。"""
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen3.8",
+                "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 5,
+                    "prompt_cache_hit_tokens": 180,
+                },
+            },
+        )
+
+    cfg = LlmKitConfig(
+        providers={"p": ProviderConfig(id="p", base_url="https://api.local/v1")},
+        models={"p/m": ModelSpec(id="p/m", provider="p", model_name="qwen3.8", kind="chat", api="openai-completions")},
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LlmRouter(cfg, http_client=client)
+    resp = await router.chat("chat.main").complete([LlmMessage.text("user", "hi")])
+    assert resp.usage.prompt_tokens == 100
+    assert resp.usage.total_tokens == 105
+    assert resp.usage.cached_tokens == 100
+    await client.aclose()

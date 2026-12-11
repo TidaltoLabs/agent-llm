@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -9,6 +11,7 @@ from typing import Any
 import httpx
 
 from tidaltolabs.agent_llm.adapters import WireApiRegistry
+from tidaltolabs.agent_llm.adapters.base import build_request_headers
 from tidaltolabs.agent_llm.config import ConfigSource, load_config_file, parse_config_dict
 from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError
 from tidaltolabs.agent_llm.types import (
@@ -22,6 +25,7 @@ from tidaltolabs.agent_llm.types import (
     LlmMessage,
     ModelKind,
     ModelSpec,
+    PingResult,
     ProviderConfig,
     RerankItem,
     RerankResult,
@@ -106,6 +110,13 @@ class _RoutedChatClient:
         assert last_exc is not None
         raise last_exc
 
+    async def ping(self, *, timeout_sec: float | None = None) -> PingResult:
+        """探测当前绑定 Chat 槽位/模型的 `/models` 可用性（Fail-Open，绝不回传凭据）。"""
+        if self._is_slot:
+            return await self._router.ping(self._target, timeout_sec=timeout_sec)
+        provider, model = self._router._resolve_model_pair(self._target, "chat")
+        return await self._router._ping_pair(provider, model, timeout_sec=timeout_sec)
+
 
 class _RoutedDecisionClient:
     """绑定槽位的强类型 Decision 客户端（内置 primary -> fallback -> fail_open）。"""
@@ -122,12 +133,17 @@ class _RoutedDecisionClient:
         except Exception:
             return False
 
+    async def ping(self, *, timeout_sec: float | None = None) -> PingResult:
+        """探测当前绑定 Decision 槽位主模型的 `/models` 可用性（Fail-Open）。"""
+        return await self._router.ping(self._slot, timeout_sec=timeout_sec)
+
     async def decide(
         self,
         state: Mapping[str, Any] | str,
         questions: Mapping[str, DecisionQuestion],
         *,
         min_label_mass: float | None = None,
+        timeout_sec: float | None = None,
     ) -> DecisionResult:
         try:
             chain, fail_open = self._router._resolve_chain(self._slot, expected_kind="decision", is_slot=True)
@@ -138,6 +154,13 @@ class _RoutedDecisionClient:
         for provider, model in chain:
             adapter = self._router.wire_registry.get_decision(model.api)
             client = self._router._get_http_client(provider)
+            extra_kwargs: dict[str, Any] = {}
+            if timeout_sec is not None:
+                try:
+                    if "timeout_sec" in inspect.signature(adapter.decide).parameters:
+                        extra_kwargs["timeout_sec"] = timeout_sec
+                except (TypeError, ValueError):
+                    pass
             try:
                 res = await adapter.decide(
                     client=client,
@@ -147,6 +170,7 @@ class _RoutedDecisionClient:
                     questions=questions,
                     min_label_mass=min_label_mass,
                     router_resolver=self._router.chat_by_model,
+                    **extra_kwargs,
                 )
             except Exception:
                 last_res = DecisionResult(ok=False, error_code="DECISION_ADAPTER_EXCEPTION", model=model.model_name)
@@ -371,6 +395,91 @@ class LlmRouter:
     def rerank(self, slot: str = "rerank.default") -> _RoutedRerankClient:
         """获取绑定到指定精排槽位的强类型 RerankClient。"""
         return _RoutedRerankClient(self, slot)
+
+    async def _ping_pair(
+        self,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        *,
+        timeout_sec: float | None = None,
+    ) -> PingResult:
+        """对指定 Provider 与 ModelSpec 执行 `/models` 只读探活（Fail-Open）。"""
+        if model.api == "noop":
+            return PingResult(ok=False, model=model.model_name, error_code="MODEL_NOOP")
+        base = provider.base_url.rstrip("/")
+        explicit = model.compat.get("models_endpoint_path")
+        if explicit:
+            path = str(explicit)
+            if not path.startswith("/"):
+                path = f"/{path}"
+        else:
+            path = "/models" if base.endswith("/v1") else "/v1/models"
+        url = f"{base}{path}"
+        headers = build_request_headers(provider)
+        params = provider.auth.build_query_params()
+        eff_timeout = max(0.2, float(timeout_sec)) if timeout_sec is not None else (provider.timeout_ms / 1000.0)
+        client = self._get_http_client(provider)
+        started = time.monotonic()
+        try:
+            resp = await client.get(url, headers=headers, params=params, timeout=eff_timeout)
+        except httpx.TimeoutException:
+            return PingResult(
+                ok=False,
+                model=model.model_name,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                error_code="PING_TIMEOUT",
+            )
+        except httpx.HTTPError:
+            return PingResult(
+                ok=False,
+                model=model.model_name,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                error_code="PING_NETWORK_ERROR",
+            )
+
+        latency_ms = int((time.monotonic() - started) * 1000)
+        if resp.status_code != 200:
+            return PingResult(
+                ok=False,
+                model=model.model_name,
+                latency_ms=latency_ms,
+                error_code=f"PING_HTTP_{resp.status_code}",
+            )
+        try:
+            payload = resp.json()
+        except ValueError:
+            return PingResult(
+                ok=False,
+                model=model.model_name,
+                latency_ms=latency_ms,
+                error_code="PING_INVALID_RESPONSE",
+            )
+
+        raw_data = payload.get("data") if isinstance(payload, Mapping) else None
+        models_list: list[str] = []
+        if isinstance(raw_data, list):
+            for item in raw_data:
+                if isinstance(item, Mapping) and item.get("id"):
+                    models_list.append(str(item["id"]))
+        models_tuple = tuple(models_list)
+        return PingResult(
+            ok=True,
+            model=model.model_name,
+            models=models_tuple,
+            model_available=model.model_name in models_tuple,
+            latency_ms=latency_ms,
+        )
+
+    async def ping(self, slot: str = "chat.main", *, timeout_sec: float | None = None) -> PingResult:
+        """探测指定槽位主模型的 `/models` 可用性（Fail-Open，绝不泄露凭据）。"""
+        binding = self._config.slots.get(slot)
+        if binding is None:
+            return PingResult(ok=False, error_code="SLOT_NOT_FOUND")
+        try:
+            provider, model = self._resolve_model_pair(binding.primary, binding.kind)
+        except ModelNotFoundError:
+            return PingResult(ok=False, error_code="MODEL_NOT_FOUND")
+        return await self._ping_pair(provider, model, timeout_sec=timeout_sec)
 
     async def reload(self, config: LlmKitConfig) -> None:
         """原子替换生效配置快照并清理失效连接池。"""
