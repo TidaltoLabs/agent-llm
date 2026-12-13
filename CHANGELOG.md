@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## [1.0.0-beta.3] - 2026-12-13
+
+### 发布与工程基线
+- 随 `TidaltoLabs/agent-kit` 全生态统一发布 `v1.0.0-beta.3`（PEP 440 `1.0.0b3`），功能实现与 `v1.0.0-beta.2` 保持一致；
+- CI `release.yml` 显式开启 PyPI OIDC PEP 740 `attestations: true`，并为 wheel 隔离烟雾测试增加 `--refresh`。
+
 ## [1.0.0-beta.2] - 2026-12-13
 
 ### 新增与修复
