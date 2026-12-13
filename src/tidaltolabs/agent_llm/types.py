@@ -368,7 +368,7 @@ def coerce_llm_message(item: LlmMessage | Mapping[str, Any] | Any) -> LlmMessage
             blocks = tuple(_coerce_block(b) for b in blocks_raw)
         else:
             blocks_list: list[LlmContentBlock] = []
-            thinking = item.get("thinking")
+            thinking = item.get("thinking") or item.get("reasoning_content") or item.get("reasoning")
             if isinstance(thinking, str) and thinking:
                 blocks_list.append(LlmContentBlock(type="thinking", thinking=thinking))
             content = item.get("content")

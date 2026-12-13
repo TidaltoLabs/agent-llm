@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from tidaltolabs.agent_llm.retry import (
     RetryPolicy,
+    compute_backoff_delay,
     is_retryable_error,
     is_truncated,
     run_with_transient_retry,
@@ -58,6 +59,7 @@ class JudgmentSpec:
     tool_choice: Any = None
     enable_thinking: bool = False
     temperature: float = 0.0
+    chat_options_overrides: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.failure_policy == "fail_closed" and self.fallback is not None:
@@ -186,12 +188,27 @@ async def run_judgment(
                 max_tokens=cur_max_tokens,
                 tool_choice=spec.tool_choice if spec.output == "tool" else None,
             )
+            if spec.chat_options_overrides:
+                allowed_keys = {
+                    "top_p",
+                    "top_k",
+                    "presence_penalty",
+                    "reasoning_effort",
+                    "preserve_thinking",
+                    "extra_params",
+                }
+                allowed = {k: v for k, v in spec.chat_options_overrides.items() if k in allowed_keys}
+                if allowed:
+                    options = replace(options, **allowed)
 
+            # 始终跳过 Router 内层瞬时重试，由 run_judgment 单层掌控重试预算，彻底杜绝乘法放大
             async def _invoke(
                 _msgs: list[LlmMessage] = messages,
                 _tools: list[dict[str, Any]] = tools_schema,
                 _opts: ChatOptions = options,
             ) -> ChatResponse:
+                if "_skip_retry" in inspect.signature(client.complete).parameters:
+                    return await client.complete(_msgs, tools=_tools, options=_opts, _skip_retry=True)
                 return await client.complete(_msgs, tools=_tools, options=_opts)
 
             if spec.retry_policy is not None:
@@ -204,6 +221,8 @@ async def run_judgment(
             result.error = "exception"
             result.exception = exc
             result.tool_call = None
+            result.rejected = None
+            rejected = None
             logger.warning(
                 "[agent_llm.judgment] %s 第 %d/%d 次调用异常：%s",
                 spec.name,
@@ -212,8 +231,20 @@ async def run_judgment(
                 exc,
                 exc_info=True,
             )
-            if not is_retryable_error(exc, policy=spec.retry_policy):
+            # 若已声明 spec.retry_policy，说明瞬时传输重试预算已在内层耗尽，不再被外层 attempt 再次乘法放大
+            if spec.retry_policy is not None:
                 break
+            eff_policy = (
+                router.retry_policy
+                if router.retry_policy.max_attempts > 1
+                else RetryPolicy(max_attempts=spec.max_attempts)
+            )
+            if not is_retryable_error(exc, policy=eff_policy):
+                break
+            if attempt < spec.max_attempts:
+                delay = compute_backoff_delay(attempt, eff_policy, exc=exc)
+                if delay > 0:
+                    await (sleep_fn or asyncio.sleep)(delay)
             continue
 
         result.raw = resp
@@ -222,6 +253,8 @@ async def run_judgment(
         if is_truncated(resp, max_tokens=cur_max_tokens):
             result.error = "truncated"
             result.tool_call = None
+            result.rejected = None
+            rejected = None
             logger.warning(
                 "[agent_llm.judgment] %s 第 %d/%d 次输出触及 max_tokens=%d 截断",
                 spec.name,
@@ -241,6 +274,8 @@ async def run_judgment(
             if not text_val.strip():
                 result.error = "no_output"
                 result.tool_call = None
+                result.rejected = None
+                rejected = None
                 logger.warning(
                     "[agent_llm.judgment] %s 第 %d/%d 次未返回有效文本输出",
                     spec.name,
@@ -259,6 +294,8 @@ async def run_judgment(
             if call is None:
                 result.error = "no_output"
                 result.tool_call = None
+                result.rejected = None
+                rejected = None
                 logger.warning(
                     "[agent_llm.judgment] %s 第 %d/%d 次未命中预期工具 %s（实际 tool_calls=%s）",
                     spec.name,
@@ -292,6 +329,8 @@ async def run_judgment(
                 result.error = "exception"
                 result.exception = exc
                 result.tool_call = None
+                result.rejected = None
+                rejected = None
                 logger.warning(
                     "[agent_llm.judgment] %s 第 %d/%d 次校验器抛出异常：%s",
                     spec.name,
@@ -318,6 +357,7 @@ async def run_judgment(
         result.value = value
         result.attempts = attempts_done
         result.error = None
+        result.rejected = None
         if on_complete is not None:
             await _maybe_await(on_complete(spec.name, result))
         return result

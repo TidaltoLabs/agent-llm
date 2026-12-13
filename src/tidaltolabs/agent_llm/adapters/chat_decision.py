@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
@@ -11,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
     DecisionAnswer,
@@ -84,6 +86,7 @@ class ChatStructuredDecisionAdapter:
         questions: Mapping[str, DecisionQuestion],
         min_label_mass: float | None = None,
         router_resolver: Callable[[str], Any] | None = None,
+        timeout_sec: float | None = None,
     ) -> DecisionResult:
         started = time.monotonic()
         if not questions:
@@ -102,13 +105,32 @@ class ChatStructuredDecisionAdapter:
         try:
             chat_client = router_resolver(target_id)
             enable_thinking = bool(model.compat.get("enable_thinking", False))
-            resp = await chat_client.complete(
+            coro = chat_client.complete(
                 [LlmMessage.text("user", self._build_prompt(state, questions))],
                 options=ChatOptions(
                     enable_thinking=enable_thinking,
                     temperature=0.0,
                     response_format={"type": "json_object"},
                 ),
+            )
+            eff_timeout = max(0.2, float(timeout_sec)) if timeout_sec is not None else None
+            resp = await asyncio.wait_for(coro, timeout=eff_timeout) if eff_timeout is not None else await coro
+        except asyncio.TimeoutError:
+            return DecisionResult(
+                ok=False,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                error_code="DECISION_TIMEOUT",
+                model=target_id,
+                native_probability=False,
+            )
+        except LlmError as exc:
+            err_code = "DECISION_TIMEOUT" if exc.error_code == "LLM_TIMEOUT" else "DECISION_CHAT_FALLBACK_FAILED"
+            return DecisionResult(
+                ok=False,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                error_code=err_code,
+                model=target_id,
+                native_probability=False,
             )
         except Exception:
             return DecisionResult(

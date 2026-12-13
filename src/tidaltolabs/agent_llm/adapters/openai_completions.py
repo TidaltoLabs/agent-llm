@@ -118,14 +118,15 @@ class OpenAiCompletionsAdapter:
                 if opts.reasoning_effort:
                     body["reasoning_effort"] = opts.reasoning_effort
             body["chat_template_kwargs"] = template_kwargs
-            if opts.top_k is not None:
-                body["top_k"] = opts.top_k
             thinking_managed = True
         elif eff_ctrl == "deepseek_thinking" and opts.enable_thinking is not None:
             body["thinking"] = {"type": "enabled" if opts.enable_thinking else "disabled"}
             thinking_managed = True
         elif eff_ctrl == "openai_effort" and opts.reasoning_effort:
             body["reasoning_effort"] = opts.reasoning_effort
+
+        if opts.top_k is not None:
+            body["top_k"] = opts.top_k
 
         if opts.extra_params:
             extra = dict(opts.extra_params)
@@ -227,6 +228,13 @@ class OpenAiCompletionsAdapter:
                         tc_acc.feed_delta(delta["tool_calls"])
         except httpx.TimeoutException as exc:
             raise LlmError("LLM_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
+        except httpx.StreamError as exc:
+            raise LlmError(
+                "LLM_STREAM_ERROR",
+                f"读取 {provider.id} 流式响应中断: {exc}",
+                status_code=503,
+                retryable=True,
+            ) from exc
         except httpx.RequestError as exc:
             raise LlmError(
                 "LLM_NETWORK_ERROR",
@@ -277,6 +285,13 @@ class OpenAiCompletionsAdapter:
             data = resp.json()
         except httpx.TimeoutException as exc:
             raise LlmError("LLM_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
+        except httpx.StreamError as exc:
+            raise LlmError(
+                "LLM_STREAM_ERROR",
+                f"读取 {provider.id} 响应流中断: {exc}",
+                status_code=503,
+                retryable=True,
+            ) from exc
         except httpx.RequestError as exc:
             raise LlmError(
                 "LLM_NETWORK_ERROR",
@@ -284,6 +299,21 @@ class OpenAiCompletionsAdapter:
                 status_code=503,
                 retryable=True,
             ) from exc
+        except ValueError as exc:
+            raise LlmError(
+                "LLM_INVALID_JSON",
+                f"{provider.id} 返回非合法 JSON 响应体: {exc}",
+                status_code=502,
+                retryable=True,
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise LlmError(
+                "LLM_INVALID_JSON",
+                f"{provider.id} 返回非 JSON 对象响应体: {type(data).__name__}",
+                status_code=502,
+                retryable=True,
+            )
 
         choices = data.get("choices") or []
         first = choices[0] if choices else {}

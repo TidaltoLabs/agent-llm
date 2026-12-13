@@ -112,6 +112,11 @@ def parse_config_dict(
         kind: ModelKind = m_item["kind"]
         if kind not in ("chat", "decision", "embedding", "rerank"):
             raise ProviderConfigError(f"不支持的模型类别: {kind!r}")
+        raw_compat = dict(m_item.get("compat") or {})
+        if "context_window" in m_item and m_item["context_window"] is not None:
+            raw_compat.setdefault("context_window", int(m_item["context_window"]))
+        if "max_output_tokens" in m_item and m_item["max_output_tokens"] is not None:
+            raw_compat.setdefault("max_output_tokens", int(m_item["max_output_tokens"]))
         models[mid] = ModelSpec(
             id=mid,
             provider=provider_id,
@@ -121,7 +126,7 @@ def parse_config_dict(
             context_window=int(m_item.get("context_window", 128_000)),
             max_output_tokens=int(m_item.get("max_output_tokens", 16_384)),
             capabilities={str(k): bool(v) for k, v in (m_item.get("capabilities") or {}).items()},
-            compat=dict(m_item.get("compat") or {}),
+            compat=raw_compat,
             cost_per_million_input=float(m_item.get("cost_per_million_input", 0.0)),
             cost_per_million_output=float(m_item.get("cost_per_million_output", 0.0)),
         )

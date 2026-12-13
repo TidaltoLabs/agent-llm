@@ -30,7 +30,9 @@ class NoopDecisionAdapter:
         questions: Mapping[str, DecisionQuestion],
         min_label_mass: float | None = None,
         router_resolver: Callable[[str], Any] | None = None,
+        timeout_sec: float | None = None,
     ) -> DecisionResult:
+        _ = (client, provider, state, questions, min_label_mass, router_resolver, timeout_sec)
         return DecisionResult(ok=False, error_code="DECISION_NOOP", model=model.model_name, native_probability=False)
 
 

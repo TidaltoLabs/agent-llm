@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -65,6 +66,27 @@ class SystemOneAdapter:
         return f"DECISION_HTTP_{status_code}"
 
     @staticmethod
+    def _safe_float(val: Any, default: float | None = None) -> float | None:
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(f):  # 拦截 NaN / inf / -inf
+            return default
+        return f
+
+    @staticmethod
+    def _safe_int(val: Any, default: int = 0) -> int:
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
     def _parse_answer(
         name: str,
         qtype: str,
@@ -78,7 +100,7 @@ class SystemOneAdapter:
         if isinstance(diag_raw, Mapping) and (
             "label_mass" in diag_raw or "argmax_is_label" in diag_raw
         ):
-            label_mass = float(diag_raw.get("label_mass") or 0.0)
+            label_mass = SystemOneAdapter._safe_float(diag_raw.get("label_mass"), 0.0) or 0.0
             argmax_ok = bool(diag_raw.get("argmax_is_label", False))
             healthy = argmax_ok and label_mass >= min_label_mass
             diag = DecisionDiagnostics(
@@ -87,7 +109,8 @@ class SystemOneAdapter:
                 argmax_is_label=argmax_ok,
                 healthy=healthy,
             )
-            uncertain = bool(raw.get("uncertain", not healthy))
+            # 质检硬防线：服务端即使返回 uncertain=False，本地 healthy=False 时仍必须维持 uncertain=True
+            uncertain = bool(raw.get("uncertain", False)) or (not healthy)
         elif require_diagnostics:
             # 强质检模式下缺失诊断质检对象一律标记为不可信
             diag = DecisionDiagnostics(diagnostics_available=False, healthy=False)
@@ -97,7 +120,12 @@ class SystemOneAdapter:
             uncertain = bool(raw.get("uncertain", False))
 
         probs_raw = raw.get("probabilities") or {}
-        probs = {str(k): float(v) for k, v in probs_raw.items()} if isinstance(probs_raw, Mapping) else {}
+        probs: dict[str, float] = {}
+        if isinstance(probs_raw, Mapping):
+            for k, v in probs_raw.items():
+                parsed_v = SystemOneAdapter._safe_float(v)
+                if parsed_v is not None:
+                    probs[str(k)] = parsed_v
         legend_raw = raw.get("legend") or {}
         legend = {str(k): str(v) for k, v in legend_raw.items()} if isinstance(legend_raw, Mapping) else {}
 
@@ -105,9 +133,9 @@ class SystemOneAdapter:
             name=name,
             qtype=qtype,  # type: ignore[arg-type]
             choice=str(raw["choice"]) if raw.get("choice") is not None else None,
-            noul=float(raw["noul"]) if raw.get("noul") is not None else None,
-            score=float(raw["score"]) if raw.get("score") is not None else None,
-            confidence=float(raw.get("confidence") or 0.0),
+            noul=SystemOneAdapter._safe_float(raw.get("noul")),
+            score=SystemOneAdapter._safe_float(raw.get("score")),
+            confidence=SystemOneAdapter._safe_float(raw.get("confidence"), 0.0) or 0.0,
             probabilities=probs,
             legend=legend,
             diagnostics=diag,
@@ -140,7 +168,7 @@ class SystemOneAdapter:
             resp = await client.post(url, headers=headers, params=params, json=body, timeout=timeout_sec)
         except httpx.TimeoutException:
             return False, {}, 0, "DECISION_TIMEOUT", model_name
-        except httpx.RequestError:
+        except (httpx.RequestError, httpx.StreamError):
             return False, {}, 0, "DECISION_NETWORK_ERROR", model_name
 
         if resp.status_code < 200 or resp.status_code >= 300:
@@ -178,7 +206,12 @@ class SystemOneAdapter:
             return False, {}, 0, "DECISION_INVALID_RESPONSE", model_name
 
         usage = data.get("usage") or {}
-        in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0) if isinstance(usage, Mapping) else 0
+        raw_in = (
+            usage.get("prompt_tokens")
+            if isinstance(usage, Mapping) and usage.get("prompt_tokens") is not None
+            else (usage.get("input_tokens") if isinstance(usage, Mapping) else None)
+        )
+        in_tok = self._safe_int(raw_in)
         resp_model = str(data.get("model") or model_name)
         return True, answers, in_tok, "", resp_model
 

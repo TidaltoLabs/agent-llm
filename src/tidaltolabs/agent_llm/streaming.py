@@ -112,14 +112,37 @@ class ToolCallAccumulator:
 
     def __init__(self) -> None:
         self._slots: dict[int, dict[str, str]] = {}
+        self._id_to_slot: dict[str, int] = {}
+        self._last_slot: int | None = None
 
     def feed_delta(self, raw_tool_calls: list[dict[str, Any]]) -> None:
-        """吸收单个 chunk 的 `delta.tool_calls` 列表。"""
+        """吸收单个 chunk 的 `delta.tool_calls` 列表（兼容缺失或非法 index 的并行多工具流）。"""
         for tc in raw_tool_calls:
-            idx = int(tc.get("index", 0))
+            raw_idx = tc.get("index")
+            parsed_idx: int | None = None
+            if raw_idx is not None and not isinstance(raw_idx, bool):
+                try:
+                    parsed_idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    parsed_idx = None
+
+            tc_id = str(tc["id"]) if tc.get("id") else ""
+            if parsed_idx is not None:
+                idx = parsed_idx
+            elif tc_id and tc_id in self._id_to_slot:
+                idx = self._id_to_slot[tc_id]
+            elif tc_id:
+                idx = max(self._slots.keys(), default=-1) + 1
+            elif self._last_slot is not None:
+                idx = self._last_slot
+            else:
+                idx = 0
+
             slot = self._slots.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-            if tc.get("id"):
-                slot["id"] = str(tc["id"])
+            self._last_slot = idx
+            if tc_id:
+                slot["id"] = tc_id
+                self._id_to_slot[tc_id] = idx
             fn = tc.get("function")
             if isinstance(fn, dict):
                 if fn.get("name"):

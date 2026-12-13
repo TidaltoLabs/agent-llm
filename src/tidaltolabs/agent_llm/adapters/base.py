@@ -126,6 +126,7 @@ class DecisionWireAdapter(Protocol):
         questions: Mapping[str, DecisionQuestion],
         min_label_mass: float | None = None,
         router_resolver: Callable[[str], Any] | None = None,
+        timeout_sec: float | None = None,
     ) -> DecisionResult: ...
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import dataclasses
 import inspect
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -114,9 +115,10 @@ class _RoutedChatClient:
         *,
         tools: Sequence[dict[str, Any]] = (),
         options: ChatOptions | None = None,
+        _skip_retry: bool = False,
     ) -> ChatResponse:
         chain, _ = self._resolve_chain()
-        policy = self._router.retry_policy
+        policy = RetryPolicy(max_attempts=1) if _skip_retry else self._router.retry_policy
         sleep = self._router._sleep_fn
         last_exc: Exception | None = None
         for idx, (provider, model) in enumerate(chain):
@@ -562,20 +564,53 @@ class LlmRouter:
             self._slot_overrides.reset(token)
 
     def resolve_capability(self, target: str, *, is_slot: bool = True) -> ResolvedCapability:
-        """解析指定槽位或模型 ID 的运行能力画像（优先结合 ModelSpec 显式声明与能力表）。"""
+        """解析指定槽位或模型 ID 的运行能力画像（优先尊重 override_slot 与 ModelSpec 显式声明）。"""
         if is_slot:
-            binding = self._config.slots.get(target)
-            if binding is None:
-                raise SlotNotFoundError(target)
             overrides = self._slot_overrides.get()
-            model_id = overrides[target] if (overrides and target in overrides) else binding.primary
-            _, model = self._resolve_model_pair(model_id, binding.kind)
+            if overrides and target in overrides:
+                model_id = overrides[target]
+                found = self._config.models.get(model_id)
+                if found is None or found.provider not in self._config.providers:
+                    raise ModelNotFoundError(model_id)
+                model = found
+            else:
+                binding = self._config.slots.get(target)
+                if binding is None:
+                    raise SlotNotFoundError(target)
+                _, model = self._resolve_model_pair(binding.primary, binding.kind)
         else:
             found_model = self._config.models.get(target)
             if found_model is None:
                 raise ModelNotFoundError(target)
             model = found_model
-        return self.capability_registry.resolve(model.model_name)
+        base = self.capability_registry.resolve(model.model_name)
+        compat_fallback = model.compat.get("reasoning_fallback_into_content")
+        compat_ctx = model.compat.get("context_window")
+        compat_max_out = model.compat.get("max_output_tokens")
+
+        # 仅在显式覆写（compat 或非默认 context_window）时覆盖能力表实测/典型窗口，避免默认 128K 盖掉小窗模型实测值
+        if isinstance(compat_ctx, int) and not isinstance(compat_ctx, bool) and compat_ctx > 0:
+            eff_ctx = compat_ctx
+        elif model.context_window > 0 and model.context_window != 128_000:
+            eff_ctx = int(model.context_window)
+        else:
+            eff_ctx = base.context_window
+
+        if isinstance(compat_max_out, int) and not isinstance(compat_max_out, bool) and compat_max_out > 0:
+            eff_max_out: int | None = compat_max_out
+        elif model.max_output_tokens > 0 and (model.max_output_tokens != 16_384 or base.max_output_tokens is None):
+            eff_max_out = int(model.max_output_tokens)
+        else:
+            eff_max_out = base.max_output_tokens
+
+        return dataclasses.replace(
+            base,
+            reasoning_fallback_into_content=(
+                bool(compat_fallback) if compat_fallback is not None else base.reasoning_fallback_into_content
+            ),
+            context_window=eff_ctx,
+            max_output_tokens=eff_max_out,
+        )
 
     def chat(self, slot: str = "chat.main") -> _RoutedChatClient:
         """获取绑定到指定对话槽位的强类型 ChatClient。"""
@@ -672,7 +707,15 @@ class LlmRouter:
         )
 
     async def ping(self, slot: str = "chat.main", *, timeout_sec: float | None = None) -> PingResult:
-        """探测指定槽位主模型的 `/models` 可用性（Fail-Open，绝不泄露凭据）。"""
+        """探测指定槽位主模型的 `/models` 可用性（遵循上下文 override_slot，Fail-Open，绝不泄露凭据）。"""
+        overrides = self._slot_overrides.get()
+        if overrides and slot in overrides:
+            model_id = overrides[slot]
+            model_obj = self._config.models.get(model_id)
+            if model_obj is None or model_obj.provider not in self._config.providers:
+                return PingResult(ok=False, error_code="MODEL_NOT_FOUND")
+            provider = self._config.providers[model_obj.provider]
+            return await self._ping_pair(provider, model_obj, timeout_sec=timeout_sec)
         binding = self._config.slots.get(slot)
         if binding is None:
             return PingResult(ok=False, error_code="SLOT_NOT_FOUND")
