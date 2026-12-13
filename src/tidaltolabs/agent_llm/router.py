@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import inspect
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from tidaltolabs.agent_llm.adapters import WireApiRegistry
+from tidaltolabs.agent_llm.adapters import OpenAiCompletionsAdapter, WireApiRegistry
 from tidaltolabs.agent_llm.adapters.base import build_request_headers
+from tidaltolabs.agent_llm.capabilities import (
+    DEFAULT_CAPABILITY_REGISTRY,
+    ModelCapabilityRegistry,
+    ResolvedCapability,
+)
 from tidaltolabs.agent_llm.config import ConfigSource, load_config_file, parse_config_dict
 from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError
 from tidaltolabs.agent_llm.types import (
@@ -282,13 +289,25 @@ class LlmRouter:
         config: LlmKitConfig,
         *,
         wire_registry: WireApiRegistry | None = None,
+        capability_registry: ModelCapabilityRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._config = config
-        self.wire_registry = wire_registry or WireApiRegistry()
+        self.capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
+        if wire_registry is None:
+            wire_registry = WireApiRegistry()
+            wire_registry.register_chat(
+                "openai-completions",
+                OpenAiCompletionsAdapter(capability_registry=self.capability_registry),
+            )
+        self.wire_registry = wire_registry
         self._external_http_client = http_client
         self._owned_clients: dict[str, httpx.AsyncClient] = {}
         self._unwatch: Any = None
+        self._slot_overrides: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+            "agent_llm_slot_overrides",
+            default=None,
+        )
 
     @classmethod
     def from_dict(
@@ -296,10 +315,15 @@ class LlmRouter:
         raw: Mapping[str, Any],
         *,
         environ: Mapping[str, str] | None = None,
+        capability_registry: ModelCapabilityRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> LlmRouter:
         """从配置字典快速构造路由器实例。"""
-        return cls(parse_config_dict(raw, environ=environ), http_client=http_client)
+        return cls(
+            parse_config_dict(raw, environ=environ),
+            capability_registry=capability_registry,
+            http_client=http_client,
+        )
 
     @classmethod
     def from_file(
@@ -308,11 +332,17 @@ class LlmRouter:
         *,
         environ: Mapping[str, str] | None = None,
         wire_registry: WireApiRegistry | None = None,
+        capability_registry: ModelCapabilityRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> LlmRouter:
         """从本地 YAML 或 JSON 配置文件同步构造路由器实例。"""
         cfg = load_config_file(path, environ=environ)
-        return cls(cfg, wire_registry=wire_registry, http_client=http_client)
+        return cls(
+            cfg,
+            wire_registry=wire_registry,
+            capability_registry=capability_registry,
+            http_client=http_client,
+        )
 
     @classmethod
     async def from_source(
@@ -321,11 +351,17 @@ class LlmRouter:
         *,
         watch: bool = False,
         wire_registry: WireApiRegistry | None = None,
+        capability_registry: ModelCapabilityRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> LlmRouter:
         """从 ConfigSource 加载并可选开启后台热更新监听。"""
         cfg = await source.load()
-        router = cls(cfg, wire_registry=wire_registry, http_client=http_client)
+        router = cls(
+            cfg,
+            wire_registry=wire_registry,
+            capability_registry=capability_registry,
+            http_client=http_client,
+        )
         if watch:
             router._unwatch = source.watch(router.reload)
         return router
@@ -368,6 +404,12 @@ class LlmRouter:
             return [self._resolve_model_pair(target, expected_kind)], False
 
         binding: SlotBinding | None = self._config.slots.get(target)
+        overrides = self._slot_overrides.get()
+        if overrides and target in overrides:
+            override_id = overrides[target]
+            pair = self._resolve_model_pair(override_id, expected_kind)
+            return [pair], (binding.fail_open if binding is not None else False)
+
         if binding is None or binding.kind != expected_kind:
             raise SlotNotFoundError(target, expected_kind)
 
@@ -375,6 +417,91 @@ class LlmRouter:
         for fb in binding.fallbacks:
             chain.append(self._resolve_model_pair(fb, expected_kind))
         return chain, binding.fail_open
+
+    def list_models(self, *, kind: ModelKind | None = None) -> list[ModelSpec]:
+        """列出当前已注册的模型目录（可选按 ModelKind 过滤，供控制台或桌面端选择器使用）。"""
+        models = list(self._config.models.values())
+        if kind is not None:
+            models = [m for m in models if m.kind == kind]
+        return models
+
+    def list_slots(self, *, kind: ModelKind | None = None) -> dict[str, SlotBinding]:
+        """列出当前逻辑槽位映射（可选按 ModelKind 过滤）。"""
+        if kind is None:
+            return dict(self._config.slots)
+        return {k: v for k, v in self._config.slots.items() if v.kind == kind}
+
+    def switch_slot(
+        self,
+        slot: str,
+        primary: str,
+        *,
+        fallbacks: Sequence[str] | None = None,
+        fail_open: bool | None = None,
+    ) -> SlotBinding:
+        """原子切换逻辑槽位的首选模型及降级链（服务端统控与桌面端本地切换共用）。"""
+        target_model = self._config.models.get(primary)
+        if target_model is None or target_model.provider not in self._config.providers:
+            raise ModelNotFoundError(primary)
+
+        existing = self._config.slots.get(slot)
+        expected_kind = existing.kind if existing is not None else target_model.kind
+        if target_model.kind != expected_kind:
+            raise ModelNotFoundError(primary)
+
+        eff_fallbacks = tuple(fallbacks) if fallbacks is not None else (existing.fallbacks if existing else ())
+        for fb_id in eff_fallbacks:
+            self._resolve_model_pair(fb_id, expected_kind)
+
+        eff_fail_open = fail_open if fail_open is not None else (existing.fail_open if existing else False)
+        new_binding = SlotBinding(
+            slot=slot,
+            kind=expected_kind,
+            primary=primary,
+            fallbacks=eff_fallbacks,
+            fail_open=eff_fail_open,
+        )
+        new_slots = dict(self._config.slots)
+        new_slots[slot] = new_binding
+        self._config = LlmKitConfig(
+            providers=self._config.providers,
+            models=self._config.models,
+            slots=new_slots,
+        )
+        return new_binding
+
+    @contextlib.contextmanager
+    def override_slot(self, slot: str, model_id: str) -> Iterator[None]:
+        """在当前协程上下文内临时覆盖指定槽位的目标模型，并发请求互不干扰。"""
+        model = self._config.models.get(model_id)
+        if model is None or model.provider not in self._config.providers:
+            raise ModelNotFoundError(model_id)
+        existing = self._config.slots.get(slot)
+        if existing is not None and model.kind != existing.kind:
+            raise ModelNotFoundError(model_id)
+        current = dict(self._slot_overrides.get() or {})
+        current[slot] = model_id
+        token = self._slot_overrides.set(current)
+        try:
+            yield
+        finally:
+            self._slot_overrides.reset(token)
+
+    def resolve_capability(self, target: str, *, is_slot: bool = True) -> ResolvedCapability:
+        """解析指定槽位或模型 ID 的运行能力画像（优先结合 ModelSpec 显式声明与能力表）。"""
+        if is_slot:
+            binding = self._config.slots.get(target)
+            if binding is None:
+                raise SlotNotFoundError(target)
+            overrides = self._slot_overrides.get()
+            model_id = overrides[target] if (overrides and target in overrides) else binding.primary
+            _, model = self._resolve_model_pair(model_id, binding.kind)
+        else:
+            found_model = self._config.models.get(target)
+            if found_model is None:
+                raise ModelNotFoundError(target)
+            model = found_model
+        return self.capability_registry.resolve(model.model_name)
 
     def chat(self, slot: str = "chat.main") -> _RoutedChatClient:
         """获取绑定到指定对话槽位的强类型 ChatClient。"""

@@ -46,6 +46,16 @@ class GoogleGenAiAdapter:
             gen_cfg["temperature"] = opts.temperature
         if opts.top_p is not None:
             gen_cfg["topP"] = opts.top_p
+        if opts.enable_thinking is not None or opts.thinking_budget_tokens is not None:
+            thinking_cfg: dict[str, Any] = {}
+            if opts.enable_thinking is False:
+                thinking_cfg["includeThoughts"] = False
+                thinking_cfg["thinkingBudget"] = 0
+            else:
+                thinking_cfg["includeThoughts"] = True
+                if opts.thinking_budget_tokens is not None:
+                    thinking_cfg["thinkingBudget"] = int(opts.thinking_budget_tokens)
+            gen_cfg["thinkingConfig"] = thinking_cfg
 
         body: dict[str, Any] = {
             "contents": contents,
@@ -118,7 +128,10 @@ class GoogleGenAiAdapter:
                     content = cand.get("content") or {}
                     for part in content.get("parts") or ():
                         if "text" in part and part["text"]:
-                            yield ChatStreamChunk(kind="content_delta", delta=str(part["text"]))
+                            if part.get("thought"):
+                                yield ChatStreamChunk(kind="thinking_delta", delta=str(part["text"]))
+                            else:
+                                yield ChatStreamChunk(kind="content_delta", delta=str(part["text"]))
                         elif "functionCall" in part:
                             fc = part["functionCall"]
                             args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
@@ -187,10 +200,14 @@ class GoogleGenAiAdapter:
         candidates = data.get("candidates") or []
         cand = candidates[0] if candidates else {}
         texts: list[str] = []
+        thinkings: list[str] = []
         tcs: list[ToolCall] = []
         for part in (cand.get("content") or {}).get("parts") or ():
             if "text" in part:
-                texts.append(str(part["text"] or ""))
+                if part.get("thought"):
+                    thinkings.append(str(part["text"] or ""))
+                else:
+                    texts.append(str(part["text"] or ""))
             elif "functionCall" in part:
                 fc = part["functionCall"]
                 args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
@@ -205,6 +222,7 @@ class GoogleGenAiAdapter:
 
         return ChatResponse(
             content="".join(texts),
+            thinking="\n".join(thinkings),
             tool_calls=tuple(tcs),
             finish_reason=str(cand.get("finishReason") or "stop").lower(),
             model=model.model_name,

@@ -10,6 +10,12 @@ from typing import Any, Literal
 import httpx
 
 from tidaltolabs.agent_llm.adapters.base import build_request_headers, raise_for_http_error
+from tidaltolabs.agent_llm.capabilities import (
+    DEFAULT_CAPABILITY_REGISTRY,
+    ModelCapabilityRegistry,
+    ResolvedCapability,
+    strip_thinking_keys,
+)
 from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.handoff import to_openai_completions_messages
 from tidaltolabs.agent_llm.streaming import (
@@ -31,7 +37,26 @@ from tidaltolabs.agent_llm.types import (
 
 
 class OpenAiCompletionsAdapter:
-    """标准 `/chat/completions` 适配器，吸收 thinking 控制与推理流字段差异。"""
+    """标准 `/chat/completions` 适配器，吸收 thinking 控制、能力表自动推导与推理流字段差异。"""
+
+    def __init__(self, *, capability_registry: ModelCapabilityRegistry | None = None) -> None:
+        self._capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
+
+    def _resolve_capability(self, model: ModelSpec) -> ResolvedCapability:
+        return self._capability_registry.resolve(model.model_name)
+
+    @staticmethod
+    def _extract_reasoning_text(obj: dict[str, Any], field_mode: str) -> str:
+        if field_mode == "reasoning_content":
+            val = obj.get("reasoning_content")
+            return val if isinstance(val, str) else ""
+        if field_mode == "reasoning":
+            val = obj.get("reasoning")
+            return val if isinstance(val, str) else ""
+        if field_mode == "both":
+            val = obj.get("reasoning_content") or obj.get("reasoning")
+            return val if isinstance(val, str) else ""
+        return ""
 
     def _endpoint(self, provider: ProviderConfig, model: ModelSpec) -> str:
         path = str(model.compat.get("endpoint_path") or "/chat/completions")
@@ -74,9 +99,13 @@ class OpenAiCompletionsAdapter:
             if opts.tool_choice is not None:
                 body["tool_choice"] = opts.tool_choice
 
-        # 按 compat.thinking_control 注入各家思维链参数
-        thinking_ctrl = str(model.compat.get("thinking_control") or "none")
-        if thinking_ctrl == "qwen_vllm":
+        # 按 compat.thinking_control 或能力表自动推导各家思维链参数
+        raw_ctrl = model.compat.get("thinking_control")
+        resolved = self._resolve_capability(model)
+        eff_ctrl = str(raw_ctrl) if raw_ctrl not in (None, "", "auto") else resolved.thinking_toggle
+        thinking_managed = False
+
+        if raw_ctrl == "qwen_vllm" or (eff_ctrl == "qwen_chat_template" and opts.enable_thinking is not None):
             eff_thinking = True if opts.enable_thinking is None else bool(opts.enable_thinking)
             template_kwargs: dict[str, Any] = {"enable_thinking": eff_thinking}
             if eff_thinking:
@@ -87,11 +116,18 @@ class OpenAiCompletionsAdapter:
             body["chat_template_kwargs"] = template_kwargs
             if opts.top_k is not None:
                 body["top_k"] = opts.top_k
-        elif thinking_ctrl == "openai_effort" and opts.reasoning_effort:
+            thinking_managed = True
+        elif eff_ctrl == "deepseek_thinking" and opts.enable_thinking is not None:
+            body["thinking"] = {"type": "enabled" if opts.enable_thinking else "disabled"}
+            thinking_managed = True
+        elif eff_ctrl == "openai_effort" and opts.reasoning_effort:
             body["reasoning_effort"] = opts.reasoning_effort
 
         if opts.extra_params:
-            body.update(opts.extra_params)
+            extra = dict(opts.extra_params)
+            if thinking_managed and bool(model.compat.get("strip_conflicting_thinking_keys", True)):
+                extra = strip_thinking_keys(extra, source=f"model:{model.id}")
+            body.update(extra)
         return body
 
     @staticmethod
@@ -139,6 +175,10 @@ class OpenAiCompletionsAdapter:
         usage = TokenUsage()
         finish_reason = "stop"
         extract_mode = str(model.compat.get("reasoning_extract") or "auto")
+        resolved_cap = self._resolve_capability(model)
+        eff_reasoning_field = (
+            resolved_cap.reasoning_field if extract_mode == "auto" else extract_mode
+        )
 
         try:
             async with client.stream(
@@ -164,8 +204,8 @@ class OpenAiCompletionsAdapter:
                     delta = choice.get("delta") or {}
 
                     if extract_mode != "none":
-                        r_delta = delta.get("reasoning_content") or delta.get("reasoning")
-                        if isinstance(r_delta, str) and r_delta:
+                        r_delta = self._extract_reasoning_text(delta, eff_reasoning_field)
+                        if r_delta:
                             yield ChatStreamChunk(kind="thinking_delta", delta=r_delta)
 
                     c_delta = delta.get("content")
@@ -245,7 +285,14 @@ class OpenAiCompletionsAdapter:
         first = choices[0] if choices else {}
         msg = first.get("message") or {}
         raw_content = str(msg.get("content") or "")
-        raw_reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        extract_mode = str(model.compat.get("reasoning_extract") or "auto")
+        resolved_cap = self._resolve_capability(model)
+        eff_reasoning_field = (
+            resolved_cap.reasoning_field if extract_mode == "auto" else extract_mode
+        )
+        raw_reasoning = (
+            "" if extract_mode == "none" else self._extract_reasoning_text(msg, eff_reasoning_field)
+        )
         tag_thinking, clean_content = split_think_content(raw_content)
         thinking = raw_reasoning or tag_thinking
 
@@ -269,6 +316,15 @@ class OpenAiCompletionsAdapter:
                     raw_arguments=raw_args,
                 )
             )
+
+        compat_fallback = model.compat.get("reasoning_fallback_into_content")
+        allow_fallback = (
+            bool(compat_fallback)
+            if compat_fallback is not None
+            else resolved_cap.reasoning_fallback_into_content
+        )
+        if not clean_content and not parsed_calls and thinking and allow_fallback:
+            clean_content = thinking
 
         return ChatResponse(
             content=clean_content,

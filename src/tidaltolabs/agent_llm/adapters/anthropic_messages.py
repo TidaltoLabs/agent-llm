@@ -70,6 +70,8 @@ class AnthropicMessagesAdapter:
                     "input_schema": fn.get("parameters", {"type": "object", "properties": {}}),
                 })
             body["tools"] = mapped
+        if opts.extra_params:
+            body.update(opts.extra_params)
         return body
 
     @staticmethod

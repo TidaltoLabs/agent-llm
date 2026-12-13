@@ -59,11 +59,22 @@ class ChatCompat:
     """对话模型协议兼容声明，消除不同供应商微差异。"""
 
     reasoning_extract: Literal["auto", "reasoning_content", "reasoning", "think_tag", "none"] = "auto"
-    thinking_control: Literal["none", "qwen_vllm", "openai_effort", "anthropic_budget", "gemini_budget"] = "none"
+    thinking_control: Literal[
+        "auto",
+        "none",
+        "deepseek_thinking",
+        "qwen_vllm",
+        "qwen_chat_template",
+        "openai_effort",
+        "anthropic_budget",
+        "gemini_budget",
+    ] = "auto"
     cache_strategy: Literal["none", "prefix_append_only", "anthropic_cache_control"] = "prefix_append_only"
     max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     supports_strict_tools: bool = True
     endpoint_path: str | None = None
+    reasoning_fallback_into_content: bool | None = None
+    strip_conflicting_thinking_keys: bool = True
 
 
 @dataclass(frozen=True)
@@ -138,9 +149,9 @@ class LlmKitConfig:
 
 @dataclass(frozen=True)
 class LlmContentBlock:
-    """与 agent-protocol Canonical ContentBlock 同构的轻量内部块模型。"""
+    """与 agent-protocol Canonical ContentBlock 同构的轻量内部块模型（支持多模态）。"""
 
-    type: Literal["text", "thinking", "tool_call", "tool_result", "image"]
+    type: Literal["text", "thinking", "tool_call", "tool_result", "image", "audio", "file"]
     text: str = ""
     thinking: str = ""
     signature: str | None = None
@@ -152,6 +163,8 @@ class LlmContentBlock:
     url: str | None = None
     base64: str | None = None
     mime_type: str = "image/png"
+    filename: str | None = None
+    audio_format: str | None = None
 
 
 @dataclass(frozen=True)
@@ -359,7 +372,40 @@ def coerce_llm_message(item: LlmMessage | Mapping[str, Any] | Any) -> LlmMessage
             if isinstance(thinking, str) and thinking:
                 blocks_list.append(LlmContentBlock(type="thinking", thinking=thinking))
             content = item.get("content")
-            if isinstance(content, str) and content:
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, Mapping):
+                        ptype = str(part.get("type") or "")
+                        if ptype == "text":
+                            blocks_list.append(LlmContentBlock(type="text", text=str(part.get("text") or "")))
+                        elif ptype == "image_url":
+                            img_obj = part.get("image_url")
+                            url = img_obj.get("url") if isinstance(img_obj, Mapping) else None
+                            if isinstance(url, str) and url:
+                                blocks_list.append(LlmContentBlock(type="image", url=url))
+                        elif ptype == "input_audio":
+                            aud = part.get("input_audio")
+                            if isinstance(aud, Mapping):
+                                blocks_list.append(
+                                    LlmContentBlock(
+                                        type="audio",
+                                        base64=aud.get("data"),
+                                        audio_format=str(aud.get("format") or "wav"),
+                                        mime_type=f"audio/{aud.get('format') or 'wav'}",
+                                    )
+                                )
+                        elif ptype == "file":
+                            fobj = part.get("file")
+                            if isinstance(fobj, Mapping):
+                                blocks_list.append(
+                                    LlmContentBlock(
+                                        type="file",
+                                        base64=fobj.get("file_data"),
+                                        filename=fobj.get("filename"),
+                                        mime_type="application/pdf",
+                                    )
+                                )
+            elif isinstance(content, str) and content:
                 if role == "tool":
                     blocks_list.append(
                         LlmContentBlock(
@@ -433,6 +479,8 @@ def _coerce_block(b: Any) -> LlmContentBlock:
             url=b.get("url"),
             base64=b.get("base64"),
             mime_type=str(b.get("mime_type") or b.get("mimeType") or "image/png"),
+            filename=b.get("filename"),
+            audio_format=b.get("audio_format") or b.get("audioFormat"),
         )
     btype = str(getattr(b, "type", "text"))
     return LlmContentBlock(
@@ -448,4 +496,6 @@ def _coerce_block(b: Any) -> LlmContentBlock:
         url=getattr(b, "url", None),
         base64=getattr(b, "base64", None),
         mime_type=str(getattr(b, "mime_type", "image/png")),
+        filename=getattr(b, "filename", None),
+        audio_format=getattr(b, "audio_format", None),
     )

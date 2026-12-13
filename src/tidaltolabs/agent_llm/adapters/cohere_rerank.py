@@ -102,7 +102,7 @@ class CohereRerankAdapter:
             return RerankResult(ok=False, error_code=code, model=model.model_name)
 
         data = resp.json()
-        raw_results = data.get("results") or []
+        raw_results = data.get("results") or data.get("data") or []
         parsed: list[RerankItem] = []
         for entry in raw_results:
             idx = int(entry.get("index", 0))

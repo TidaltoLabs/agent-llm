@@ -13,6 +13,16 @@ from tidaltolabs.agent_llm.types import ToolCall
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 
+#: 工具参数 JSON 解析失败时在 ToolCall.arguments 中保留的原文键名
+MALFORMED_ARGS_KEYS: tuple[str, ...] = ("_raw", "__malformed_arguments__")
+
+
+def is_malformed_tool_args(arguments: dict[str, Any] | None) -> bool:
+    """判断解析后的工具参数字典是否包含畸形 JSON 原文标记。"""
+    if not arguments:
+        return False
+    return any(k in arguments for k in MALFORMED_ARGS_KEYS)
+
 
 class ThinkTagStreamParser:
     """流式 `<think>...</think>` 与正文分离解析器，兼容跨分片标签截断。"""

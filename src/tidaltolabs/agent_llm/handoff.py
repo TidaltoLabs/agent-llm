@@ -1,20 +1,141 @@
 """跨供应商无损上下文转换器（Cross-Provider Context Handoff）。
 
 将统一的 `LlmMessage` 历史序列转换为各底层 Wire API 所需的消息格式，
-同时支持在同类模型上保持前缀结构稳定以最大化 KV Cache 命中率。
+支持类 `pi-ai` 的跨模型 Thinking 安全降级、工具调用 ID 规范化、多模态投影与不支持模态降级。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Sequence
-from typing import Any
+import re
+from collections.abc import Iterable, Sequence
+from typing import Any, Literal
 
-from tidaltolabs.agent_llm.types import LlmMessage, coerce_llm_message
+from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, normalize_model_name
+from tidaltolabs.agent_llm.errors import LlmError
+from tidaltolabs.agent_llm.types import LlmContentBlock, LlmMessage, coerce_llm_message
+
+_VALID_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MODALITY_LABELS: dict[str, str] = {
+    "image": "图片",
+    "audio": "音频",
+    "file": "文件",
+}
+
+
+def _normalize_call_id(raw_id: str, mapping: dict[str, str]) -> str:
+    """将跨协议可能含非法字符或超长的 call_id 一致性映射为安全紧凑标识符。"""
+    if raw_id and _VALID_CALL_ID_RE.fullmatch(raw_id):
+        return raw_id
+    if raw_id in mapping:
+        return mapping[raw_id]
+    digest = hashlib.sha1((raw_id or f"empty_{len(mapping)}").encode("utf-8")).hexdigest()[:16]
+    normalized = f"tc_{digest}"
+    mapping[raw_id] = normalized
+    return normalized
+
+
+def _degrade_modality_block(block: LlmContentBlock) -> LlmContentBlock:
+    label = _MODALITY_LABELS.get(block.type, block.type)
+    extra = f"（{block.filename}）" if block.filename else ""
+    return LlmContentBlock(type="text", text=f"[附件{label}{extra}：当前模型不支持该模态输入，已降级]")
+
+
+def prepare_handoff_messages(
+    messages: Sequence[LlmMessage | Any],
+    *,
+    target_model: str = "",
+    target_api: str = "",
+    source_model: str | None = None,
+    supported_modalities: Iterable[str] | None = None,
+    unsupported_modality_policy: Literal["degrade_to_text", "drop", "raise"] = "degrade_to_text",
+    thinking_policy: Literal["auto", "preserve", "strip", "as_text"] = "auto",
+    normalize_tool_call_ids: bool = True,
+) -> list[LlmMessage]:
+    """在跨模型 / 跨协议切换前预处理消息序列（类 pi-ai `transformMessages`）。
+
+    处理三类切换兼容性问题：
+    1. **Thinking / Signature 切换保护**：同模型保留原生 `thinking`，跨模型自动剥离或转写；
+    2. **多模态降级**：目标模型不支持 `image`/`audio`/`file` 时按策略降级占位、丢弃或报错；
+    3. **Tool Call ID 规范化**：将非 `[A-Za-z0-9_-]` 或超长 ID 同步映射，确保配对不破坏。
+    """
+    eff_modalities: frozenset[str] | None = None
+    if supported_modalities is not None:
+        eff_modalities = frozenset(supported_modalities)
+    elif target_model:
+        eff_modalities = DEFAULT_CAPABILITY_REGISTRY.resolve(target_model).input_modalities
+
+    same_model = bool(
+        source_model
+        and target_model
+        and normalize_model_name(source_model) == normalize_model_name(target_model)
+    )
+    id_map: dict[str, str] = {}
+    out: list[LlmMessage] = []
+
+    for raw in messages:
+        msg = coerce_llm_message(raw)
+        new_blocks: list[LlmContentBlock] = []
+
+        for blk in msg.blocks:
+            if blk.type == "thinking":
+                if thinking_policy == "strip":
+                    continue
+                if thinking_policy == "as_text":
+                    if blk.thinking:
+                        new_blocks.append(LlmContentBlock(type="text", text=f"<thinking>{blk.thinking}</thinking>"))
+                    continue
+                if thinking_policy == "auto":
+                    # 跨模型切换时剥离异构 thinking；切往 Anthropic 若缺 signature 同样剥离防 400
+                    if source_model is not None and not same_model:
+                        continue
+                    if target_api == "anthropic-messages" and not blk.signature:
+                        continue
+                new_blocks.append(blk)
+                continue
+
+            if blk.type in ("image", "audio", "file") and eff_modalities is not None and blk.type not in eff_modalities:
+                if unsupported_modality_policy == "raise":
+                    raise LlmError(
+                        "UNSUPPORTED_MODALITY",
+                        f"目标模型 {target_model or target_api or 'unknown'} 不支持模态 {blk.type!r}",
+                        status_code=400,
+                        retryable=False,
+                    )
+                if unsupported_modality_policy == "degrade_to_text":
+                    new_blocks.append(_degrade_modality_block(blk))
+                continue
+
+            if normalize_tool_call_ids and blk.type in ("tool_call", "tool_result"):
+                norm_id = _normalize_call_id(blk.call_id, id_map)
+                if norm_id != blk.call_id:
+                    blk = LlmContentBlock(
+                        type=blk.type,
+                        text=blk.text,
+                        thinking=blk.thinking,
+                        signature=blk.signature,
+                        call_id=norm_id,
+                        name=blk.name,
+                        arguments=blk.arguments,
+                        content=blk.content,
+                        is_error=blk.is_error,
+                        url=blk.url,
+                        base64=blk.base64,
+                        mime_type=blk.mime_type,
+                        filename=blk.filename,
+                        audio_format=blk.audio_format,
+                    )
+            new_blocks.append(blk)
+
+        if not new_blocks and msg.role in ("user", "assistant"):
+            new_blocks.append(LlmContentBlock(type="text", text=""))
+        out.append(LlmMessage(role=msg.role, blocks=tuple(new_blocks), metadata=dict(msg.metadata)))
+    return out
 
 
 def to_openai_completions_messages(messages: Sequence[LlmMessage | Any]) -> list[dict[str, Any]]:
-    """转换为 OpenAI Chat Completions 消息列表。"""
+    """转换为 OpenAI Chat Completions 消息列表（支持 text / image / audio / file 多模态）。"""
     out: list[dict[str, Any]] = []
     for raw in messages:
         msg = coerce_llm_message(raw)
@@ -32,21 +153,41 @@ def to_openai_completions_messages(messages: Sequence[LlmMessage | Any]) -> list
 
         text_parts: list[str] = []
         content_parts: list[dict[str, Any]] = []
-        has_image = False
+        has_multimodal = False
         tool_calls: list[dict[str, Any]] = []
         thinking_parts: list[str] = []
 
         for b in msg.blocks:
             if b.type == "text":
                 text_parts.append(b.text)
-                content_parts.append({"type": "text", "text": b.text})
+                if b.text:
+                    content_parts.append({"type": "text", "text": b.text})
             elif b.type == "thinking":
                 thinking_parts.append(b.thinking)
             elif b.type == "image":
-                has_image = True
                 url = b.url or (f"data:{b.mime_type};base64,{b.base64}" if b.base64 else "")
                 if url:
+                    has_multimodal = True
                     content_parts.append({"type": "image_url", "image_url": {"url": url}})
+            elif b.type == "audio":
+                if b.base64:
+                    has_multimodal = True
+                    fmt = b.audio_format or (b.mime_type.split("/", 1)[-1] if "/" in b.mime_type else "wav")
+                    content_parts.append({
+                        "type": "input_audio",
+                        "input_audio": {"data": b.base64, "format": fmt},
+                    })
+            elif b.type == "file":
+                if b.base64 or b.url:
+                    has_multimodal = True
+                    file_obj: dict[str, Any] = {}
+                    if b.filename:
+                        file_obj["filename"] = b.filename
+                    if b.base64:
+                        file_obj["file_data"] = f"data:{b.mime_type};base64,{b.base64}"
+                    elif b.url:
+                        file_obj["file_url"] = b.url
+                    content_parts.append({"type": "file", "file": file_obj})
             elif b.type == "tool_call":
                 tool_calls.append({
                     "id": b.call_id,
@@ -58,7 +199,7 @@ def to_openai_completions_messages(messages: Sequence[LlmMessage | Any]) -> list
                 })
 
         item: dict[str, Any] = {"role": msg.role}
-        if has_image:
+        if has_multimodal:
             item["content"] = content_parts
         else:
             joined = "".join(text_parts)
@@ -72,7 +213,7 @@ def to_openai_completions_messages(messages: Sequence[LlmMessage | Any]) -> list
 
 
 def to_openai_responses_input(messages: Sequence[LlmMessage | Any]) -> tuple[str | None, list[dict[str, Any]]]:
-    """转换为 OpenAI Responses API 的 `(instructions, input_items)`。"""
+    """转换为 OpenAI Responses API 的 `(instructions, input_items)`（支持多模态）。"""
     instructions: list[str] = []
     items: list[dict[str, Any]] = []
     for raw in messages:
@@ -90,12 +231,29 @@ def to_openai_responses_input(messages: Sequence[LlmMessage | Any]) -> tuple[str
                     })
             continue
 
-        text = msg.plain_text()
-        if text:
-            items.append({
-                "role": msg.role,
-                "content": [{"type": "input_text" if msg.role == "user" else "output_text", "text": text}],
-            })
+        content_items: list[dict[str, Any]] = []
+        text_kind = "input_text" if msg.role == "user" else "output_text"
+        for b in msg.blocks:
+            if b.type == "text" and b.text:
+                content_items.append({"type": text_kind, "text": b.text})
+            elif b.type == "image" and msg.role == "user":
+                url = b.url or (f"data:{b.mime_type};base64,{b.base64}" if b.base64 else "")
+                if url:
+                    content_items.append({"type": "input_image", "image_url": url})
+            elif b.type == "file" and msg.role == "user":
+                if b.base64:
+                    f_item: dict[str, Any] = {
+                        "type": "input_file",
+                        "file_data": f"data:{b.mime_type};base64,{b.base64}",
+                    }
+                    if b.filename:
+                        f_item["filename"] = b.filename
+                    content_items.append(f_item)
+                elif b.url:
+                    content_items.append({"type": "input_file", "file_url": b.url})
+        if content_items:
+            items.append({"role": msg.role, "content": content_items})
+
         for b in msg.blocks:
             if b.type == "tool_call":
                 items.append({
@@ -112,7 +270,7 @@ def to_anthropic_messages(
     *,
     enable_cache_control: bool = False,
 ) -> tuple[list[dict[str, Any]] | str | None, list[dict[str, Any]]]:
-    """转换为 Anthropic Messages API 的 `(system, messages)`，支持 `cache_control` 断点。"""
+    """转换为 Anthropic Messages API 的 `(system, messages)`，支持 `cache_control` 断点与多模态。"""
     system_texts: list[str] = []
     out: list[dict[str, Any]] = []
 
@@ -152,11 +310,31 @@ def to_anthropic_messages(
                     "name": b.name,
                     "input": b.arguments,
                 })
-            elif b.type == "image" and b.base64:
-                blocks.append({
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": b.mime_type, "data": b.base64},
-                })
+            elif b.type == "image":
+                if b.base64:
+                    blocks.append({
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": b.mime_type, "data": b.base64},
+                    })
+                elif b.url:
+                    blocks.append({
+                        "type": "image",
+                        "source": {"type": "url", "url": b.url},
+                    })
+            elif b.type == "file":
+                if b.base64:
+                    doc_blk: dict[str, Any] = {
+                        "type": "document",
+                        "source": {"type": "base64", "media_type": b.mime_type, "data": b.base64},
+                    }
+                    if b.filename:
+                        doc_blk["title"] = b.filename
+                    blocks.append(doc_blk)
+                elif b.url:
+                    blocks.append({
+                        "type": "document",
+                        "source": {"type": "url", "url": b.url},
+                    })
         if blocks:
             out.append({"role": msg.role, "content": blocks})
 
@@ -173,7 +351,7 @@ def to_anthropic_messages(
 def to_google_genai_contents(
     messages: Sequence[LlmMessage | Any],
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """转换为 Google Gemini `generateContent` 的 `(systemInstruction, contents)`。"""
+    """转换为 Google Gemini `generateContent` 的 `(systemInstruction, contents)`（支持多模态）。"""
     system_texts: list[str] = []
     contents: list[dict[str, Any]] = []
     for raw in messages:
@@ -196,8 +374,11 @@ def to_google_genai_contents(
                         "response": {"content": b.content, "isError": b.is_error},
                     }
                 })
-            elif b.type == "image" and b.base64:
-                parts.append({"inlineData": {"mimeType": b.mime_type, "data": b.base64}})
+            elif b.type in ("image", "audio", "file"):
+                if b.base64:
+                    parts.append({"inlineData": {"mimeType": b.mime_type, "data": b.base64}})
+                elif b.url:
+                    parts.append({"fileData": {"mimeType": b.mime_type, "fileUri": b.url}})
         if parts:
             contents.append({"role": role, "parts": parts})
 
