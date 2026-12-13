@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [1.0.0-beta.1] - 2026-12-13
+
+### 新增与改进
+- **声明式判断型单步调用契约（`judgment.py`）**：新增 `JudgmentSpec`（强制声明无默认 `failure_policy` 与正整数 `max_tokens`，禁止 `fail_closed` 声明 `fallback`）、`Verdict`、`JudgmentInput`、`JudgmentResult`、`build_judgment_messages()`（恒产 2 条消息避免历史对话诱发接话）、`pick_forced_tool_call()`（单工具名漂移容错）与 `run_judgment()`（有界语义重试与状态回调）；
+- **传输层退避与截断翻倍重试（`retry.py` & `LlmRouter`）**：新增 `RetryPolicy`、`is_retryable_error()`（429/5xx/超时/传输重试，普通 4xx 绝不重试）、`run_with_transient_retry()`、`is_truncated()`（同步识别 `finish_reason` 与 `completion_tokens >= max_tokens` 以捕获 `tool_calls` 截断）与 `complete_with_truncation_retry()`；`LlmRouter` 支持同模型指数退避后再切换降级链，流式已吐字后绝不静默切换拼接；
+- **双口令真实上下文窗口探针（`probe.py`）**：新增 `build_window_probe_messages()` 与 `probe_context_window()`（开头+正中双随机口令识别静默截中间 + 时间戳种子破缓存 + 关思考），用于校准 `ModelCapabilityRegistry`；
+- **预发布流水线支持**：升级版本为 `1.0.0b1`（对应 tag `v1.0.0-beta.1`），`.github/scripts/release_check.py` 与工作流支持预发布版本校验与 GitHub Prerelease。
+
 ## [0.3.0] - 2026-12-13
 
 ### 新增与改进

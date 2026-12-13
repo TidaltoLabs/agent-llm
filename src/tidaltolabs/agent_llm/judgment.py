@@ -1,0 +1,295 @@
+"""声明式判断型单步调用契约（JudgmentSpec + run_judgment）：填补纯分类器与 ReAct 主循环之间的空白。"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from tidaltolabs.agent_llm.retry import RetryPolicy, is_truncated, run_with_transient_retry
+from tidaltolabs.agent_llm.router import LlmRouter
+from tidaltolabs.agent_llm.types import ChatOptions, ChatResponse, LlmMessage, ToolCall
+
+logger = logging.getLogger(__name__)
+
+FailurePolicy = Literal["fail_open", "fail_closed"]
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """语义校验返回裁决：`feedback` 在 `ok=False` 时会直接传入下一次尝试的 `make_input`。"""
+
+    ok: bool
+    feedback: Any = None
+
+
+@dataclass(frozen=True)
+class JudgmentInput:
+    """单步判断型调用输入（任务说明、具名只读材料与显式执行指令）。"""
+
+    instruction: str
+    materials: Sequence[tuple[str, str | None]] = ()
+    directive: str = ""
+
+
+@dataclass(frozen=True)
+class JudgmentSpec:
+    """判断型单步 LLM 调用的强制声明契约（无默认 `failure_policy` 与无默认 `max_tokens`）。"""
+
+    name: str
+    output: Literal["tool", "text"]
+    max_attempts: int
+    failure_policy: FailurePolicy
+    max_tokens: int
+    output_tool: Sequence[dict[str, Any]] | Callable[[], Sequence[dict[str, Any]]] | None = None
+    fallback: Callable[[], Any] | None = None
+    validate: Callable[[Any], Verdict] | None = None
+    retry_policy: RetryPolicy | None = None
+    tolerate_name_drift: bool = True
+    tool_choice: Any = None
+    enable_thinking: bool = False
+    temperature: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.failure_policy == "fail_closed" and self.fallback is not None:
+            raise ValueError(
+                f"判断型能力 {self.name!r} 声明为 fail_closed，严禁设置 fallback——失败必须保持拦截态"
+            )
+        if self.failure_policy not in ("fail_open", "fail_closed"):
+            raise ValueError(f"判断型能力 {self.name!r} 的 failure_policy 非法：{self.failure_policy!r}")
+        if self.max_attempts < 1:
+            raise ValueError(f"判断型能力 {self.name!r} 的 max_attempts 必须 >= 1")
+        if isinstance(self.max_tokens, bool) or not isinstance(self.max_tokens, int) or self.max_tokens < 1:
+            raise ValueError(f"判断型能力 {self.name!r} 的 max_tokens 必须为正整数：{self.max_tokens!r}")
+        if self.output not in ("tool", "text"):
+            raise ValueError(f"判断型能力 {self.name!r} 的 output 非法：{self.output!r}")
+
+
+@dataclass
+class JudgmentResult:
+    """`run_judgment()` 结构化执行结果；正常业务异常不外抛，均体现于 `outcome` 与 `error`。"""
+
+    outcome: Literal["ok", "fallback", "failed"]
+    value: Any = None
+    attempts: int = 0
+    error: Literal["exception", "no_output", "rejected", "truncated"] | None = None
+    exception: BaseException | None = None
+    raw: ChatResponse | None = None
+    tool_call: ToolCall | None = None
+    rejected: Any = None
+
+
+def build_judgment_messages(
+    instruction: str,
+    materials: Sequence[tuple[str, str | None]],
+    directive: str,
+) -> list[LlmMessage]:
+    """判断型调用唯一消息构造原语：恒产 2 条消息（system=说明+具名材料，user=指令），避免对话历史诱发接话。"""
+    sections = [instruction.strip()]
+    for name, content in materials:
+        text = (content or "").strip()
+        if text:
+            sections.append(f"## {name}\n{text}")
+    return [
+        LlmMessage.text("system", "\n\n".join(sections)),
+        LlmMessage.text("user", directive.strip() or "请直接输出符合要求的判断结果。"),
+    ]
+
+
+def pick_forced_tool_call(
+    response: ChatResponse,
+    expected_name: str,
+    *,
+    tolerate_name_drift: bool = True,
+) -> ToolCall | None:
+    """从单工具强制调用响应中提取工具调用，可在单返回且开启容错时兼容开源模型参数名漂移。"""
+    calls = response.tool_calls
+    if not calls:
+        return None
+    exact = next((c for c in calls if c.name == expected_name), None)
+    if exact is not None:
+        return exact
+    if tolerate_name_drift and len(calls) == 1:
+        return calls[0]
+    return None
+
+
+async def _maybe_await(res: Awaitable[None] | None) -> None:
+    if inspect.isawaitable(res):
+        await res
+
+
+async def run_judgment(
+    spec: JudgmentSpec,
+    make_input: Callable[[int, Any], JudgmentInput],
+    *,
+    router: LlmRouter,
+    slot: str | None = None,
+    model_id: str | None = None,
+    on_attempt: Callable[[str, int], Awaitable[None] | None] | None = None,
+    on_complete: Callable[[str, JudgmentResult], Awaitable[None] | None] | None = None,
+    sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
+) -> JudgmentResult:
+    """按声明契约执行判断型单步调用：构造两条消息 -> 有界重试 -> 输出校验 -> 明确兜底或拒绝。"""
+    if spec.output == "tool" and spec.output_tool is None:
+        raise ValueError(f"判断型能力 {spec.name!r} 为 tool 输出但未声明 output_tool")
+
+    target = model_id if model_id is not None else (slot or "chat.main")
+    is_slot = model_id is None
+    client = router.chat_by_model(model_id) if model_id is not None else router.chat(target)
+    cap = router.resolve_capability(target, is_slot=is_slot)
+
+    result = JudgmentResult(outcome="failed")
+    rejected: Any = None
+    attempts_done = 0
+
+    for attempt in range(1, spec.max_attempts + 1):
+        attempts_done = attempt
+        if on_attempt is not None:
+            await _maybe_await(on_attempt(spec.name, attempt))
+
+        j_input = make_input(attempt, rejected)
+        messages = build_judgment_messages(j_input.instruction, j_input.materials, j_input.directive)
+        options = ChatOptions(
+            enable_thinking=spec.enable_thinking,
+            temperature=spec.temperature,
+            max_tokens=spec.max_tokens,
+            tool_choice=spec.tool_choice if spec.output == "tool" else None,
+        )
+
+        try:
+            tools_schema = (
+                list(spec.output_tool() if callable(spec.output_tool) else (spec.output_tool or ()))
+                if spec.output == "tool"
+                else []
+            )
+            expected_name = ""
+            if spec.output == "tool":
+                if not tools_schema:
+                    raise ValueError(f"判断型能力 {spec.name!r} 的 output_tool 解析为空")
+                first_tool = tools_schema[0]
+                fn_meta = first_tool.get("function") if isinstance(first_tool, dict) else None
+                if isinstance(fn_meta, dict) and fn_meta.get("name"):
+                    expected_name = str(fn_meta["name"])
+                elif isinstance(first_tool, dict) and first_tool.get("name"):
+                    expected_name = str(first_tool["name"])
+                if not expected_name:
+                    raise ValueError(f"判断型能力 {spec.name!r} 的 output_tool 缺少工具名称")
+
+            async def _invoke(
+                _msgs: list[LlmMessage] = messages,
+                _tools: list[dict[str, Any]] = tools_schema,
+                _opts: ChatOptions = options,
+            ) -> ChatResponse:
+                return await client.complete(_msgs, tools=_tools, options=_opts)
+
+            if spec.retry_policy is not None:
+                resp = await run_with_transient_retry(_invoke, policy=spec.retry_policy, sleep_fn=sleep_fn)
+            else:
+                resp = await _invoke()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            result.error = "exception"
+            result.exception = exc
+            result.tool_call = None
+            logger.warning(
+                "[agent_llm.judgment] %s 第 %d/%d 次调用异常：%s",
+                spec.name,
+                attempt,
+                spec.max_attempts,
+                exc,
+                exc_info=True,
+            )
+            continue
+
+        result.raw = resp
+        result.exception = None
+
+        if is_truncated(resp, max_tokens=spec.max_tokens):
+            result.error = "truncated"
+            result.tool_call = None
+            logger.warning(
+                "[agent_llm.judgment] %s 第 %d/%d 次输出触及 max_tokens=%d 截断",
+                spec.name,
+                attempt,
+                spec.max_attempts,
+                spec.max_tokens,
+            )
+            continue
+
+        value: Any
+        if spec.output == "text":
+            text_val = resp.content or ""
+            if not text_val and cap.reasoning_fallback_into_content and resp.thinking:
+                text_val = resp.thinking
+            if not text_val:
+                result.error = "no_output"
+                result.tool_call = None
+                logger.warning(
+                    "[agent_llm.judgment] %s 第 %d/%d 次未返回有效文本输出",
+                    spec.name,
+                    attempt,
+                    spec.max_attempts,
+                )
+                continue
+            value = text_val
+            result.tool_call = None
+        else:
+            call = pick_forced_tool_call(
+                resp,
+                expected_name,
+                tolerate_name_drift=spec.tolerate_name_drift,
+            )
+            if call is None:
+                result.error = "no_output"
+                result.tool_call = None
+                logger.warning(
+                    "[agent_llm.judgment] %s 第 %d/%d 次未命中预期工具 %s（实际 tool_calls=%s）",
+                    spec.name,
+                    attempt,
+                    spec.max_attempts,
+                    expected_name,
+                    [c.name for c in resp.tool_calls] or "无",
+                )
+                continue
+            value = dict(call.arguments)
+            result.tool_call = call
+
+        if spec.validate is not None:
+            verdict = spec.validate(value)
+            if not verdict.ok:
+                result.error = "rejected"
+                rejected = verdict.feedback
+                result.rejected = verdict.feedback
+                logger.warning(
+                    "[agent_llm.judgment] %s 第 %d/%d 次输出被校验器拒绝：%r",
+                    spec.name,
+                    attempt,
+                    spec.max_attempts,
+                    verdict.feedback,
+                )
+                continue
+
+        result.outcome = "ok"
+        result.value = value
+        result.attempts = attempts_done
+        result.error = None
+        if on_complete is not None:
+            await _maybe_await(on_complete(spec.name, result))
+        return result
+
+    result.attempts = attempts_done
+    if spec.failure_policy == "fail_open":
+        result.outcome = "fallback"
+        result.value = spec.fallback() if spec.fallback is not None else None
+    else:
+        result.outcome = "failed"
+        result.value = None
+
+    if on_complete is not None:
+        await _maybe_await(on_complete(spec.name, result))
+    return result

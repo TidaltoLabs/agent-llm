@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import inspect
 import time
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from tidaltolabs.agent_llm.capabilities import (
 )
 from tidaltolabs.agent_llm.config import ConfigSource, load_config_file, parse_config_dict
 from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError
+from tidaltolabs.agent_llm.retry import RetryPolicy, is_retryable_error, run_with_transient_retry
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
     ChatResponse,
@@ -64,28 +66,40 @@ class _RoutedChatClient:
         options: ChatOptions | None = None,
     ) -> AsyncIterator[ChatStreamChunk]:
         chain, _ = self._resolve_chain()
+        policy = self._router.retry_policy
+        sleep = self._router._sleep_fn or asyncio.sleep
         last_exc: Exception | None = None
         for idx, (provider, model) in enumerate(chain):
             adapter = self._router.wire_registry.get_chat(model.api)
             client = self._router._get_http_client(provider)
-            emitted_any = False
-            try:
-                async for chunk in adapter.stream(
-                    client=client,
-                    provider=provider,
-                    model=model,
-                    messages=messages,
-                    tools=tools,
-                    options=options,
-                ):
-                    emitted_any = True
-                    yield chunk
-                return
-            except Exception as exc:
-                last_exc = exc
-                # 一旦已经开始向调用方吐字，绝不静默切换模型重头拼接，直接上抛
-                if emitted_any or idx == len(chain) - 1:
+            for attempt in range(1, policy.max_attempts + 1):
+                emitted_any = False
+                try:
+                    async for chunk in adapter.stream(
+                        client=client,
+                        provider=provider,
+                        model=model,
+                        messages=messages,
+                        tools=tools,
+                        options=options,
+                    ):
+                        emitted_any = True
+                        yield chunk
+                    return
+                except asyncio.CancelledError:
                     raise
+                except Exception as exc:
+                    last_exc = exc
+                    # 一旦已经开始向调用方吐字，绝不静默切换模型重头拼接，直接上抛
+                    if emitted_any:
+                        raise
+                    if attempt < policy.max_attempts and is_retryable_error(exc, policy=policy):
+                        delay = min(policy.base_delay_seconds * (2 ** (attempt - 1)), policy.max_delay_seconds)
+                        await sleep(delay)
+                        continue
+                    if idx == len(chain) - 1:
+                        raise
+                    break
         if last_exc is not None:
             raise last_exc
 
@@ -97,19 +111,33 @@ class _RoutedChatClient:
         options: ChatOptions | None = None,
     ) -> ChatResponse:
         chain, _ = self._resolve_chain()
+        policy = self._router.retry_policy
+        sleep = self._router._sleep_fn
         last_exc: Exception | None = None
         for idx, (provider, model) in enumerate(chain):
             adapter = self._router.wire_registry.get_chat(model.api)
             client = self._router._get_http_client(provider)
-            try:
-                return await adapter.complete(
-                    client=client,
-                    provider=provider,
-                    model=model,
+
+            async def _call_one(
+                _adapter: Any = adapter,
+                _client: Any = client,
+                _provider: ProviderConfig = provider,
+                _model: ModelSpec = model,
+            ) -> ChatResponse:
+                res: ChatResponse = await _adapter.complete(
+                    client=_client,
+                    provider=_provider,
+                    model=_model,
                     messages=messages,
                     tools=tools,
                     options=options,
                 )
+                return res
+
+            try:
+                return await run_with_transient_retry(_call_one, policy=policy, sleep_fn=sleep)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 last_exc = exc
                 if idx == len(chain) - 1:
@@ -291,6 +319,8 @@ class LlmRouter:
         wire_registry: WireApiRegistry | None = None,
         capability_registry: ModelCapabilityRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
+        retry_policy: RetryPolicy | None = None,
+        sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> None:
         self._config = config
         self.capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
@@ -301,6 +331,8 @@ class LlmRouter:
                 OpenAiCompletionsAdapter(capability_registry=self.capability_registry),
             )
         self.wire_registry = wire_registry
+        self.retry_policy = retry_policy or RetryPolicy()
+        self._sleep_fn = sleep_fn
         self._external_http_client = http_client
         self._owned_clients: dict[str, httpx.AsyncClient] = {}
         self._unwatch: Any = None
@@ -317,12 +349,14 @@ class LlmRouter:
         environ: Mapping[str, str] | None = None,
         capability_registry: ModelCapabilityRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> LlmRouter:
         """从配置字典快速构造路由器实例。"""
         return cls(
             parse_config_dict(raw, environ=environ),
             capability_registry=capability_registry,
             http_client=http_client,
+            retry_policy=retry_policy,
         )
 
     @classmethod
@@ -334,6 +368,7 @@ class LlmRouter:
         wire_registry: WireApiRegistry | None = None,
         capability_registry: ModelCapabilityRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> LlmRouter:
         """从本地 YAML 或 JSON 配置文件同步构造路由器实例。"""
         cfg = load_config_file(path, environ=environ)
@@ -342,6 +377,7 @@ class LlmRouter:
             wire_registry=wire_registry,
             capability_registry=capability_registry,
             http_client=http_client,
+            retry_policy=retry_policy,
         )
 
     @classmethod
@@ -353,6 +389,7 @@ class LlmRouter:
         wire_registry: WireApiRegistry | None = None,
         capability_registry: ModelCapabilityRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> LlmRouter:
         """从 ConfigSource 加载并可选开启后台热更新监听。"""
         cfg = await source.load()
@@ -361,6 +398,7 @@ class LlmRouter:
             wire_registry=wire_registry,
             capability_registry=capability_registry,
             http_client=http_client,
+            retry_policy=retry_policy,
         )
         if watch:
             router._unwatch = source.watch(router.reload)

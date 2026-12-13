@@ -64,6 +64,30 @@ from tidaltolabs.agent_llm.handoff import (
     to_openai_completions_messages,
     to_openai_responses_input,
 )
+from tidaltolabs.agent_llm.judgment import (
+    FailurePolicy,
+    JudgmentInput,
+    JudgmentResult,
+    JudgmentSpec,
+    Verdict,
+    build_judgment_messages,
+    pick_forced_tool_call,
+    run_judgment,
+)
+from tidaltolabs.agent_llm.probe import (
+    WindowProbeReport,
+    WindowProbeStep,
+    build_window_probe_messages,
+    probe_context_window,
+)
+from tidaltolabs.agent_llm.retry import (
+    TRUNCATED_FINISH_REASONS,
+    RetryPolicy,
+    complete_with_truncation_retry,
+    is_retryable_error,
+    is_truncated,
+    run_with_transient_retry,
+)
 from tidaltolabs.agent_llm.router import LlmRouter
 from tidaltolabs.agent_llm.streaming import (
     MALFORMED_ARGS_KEYS,
@@ -101,7 +125,7 @@ from tidaltolabs.agent_llm.types import (
     coerce_llm_message,
 )
 
-__version__ = "0.3.0"
+__version__ = "1.0.0b1"
 
 __all__ = [
     "__version__",
@@ -114,6 +138,7 @@ __all__ = [
     "DEFAULT_THINKING_TOGGLE",
     "MALFORMED_ARGS_KEYS",
     "THINKING_EXTRA_BODY_KEYS",
+    "TRUNCATED_FINISH_REASONS",
     "AnthropicMessagesAdapter",
     "AuthConfig",
     "CallbackConfigSource",
@@ -134,8 +159,12 @@ __all__ = [
     "EmbeddingCompat",
     "EmbeddingResult",
     "EmbeddingWireAdapter",
+    "FailurePolicy",
     "FileConfigSource",
     "GoogleGenAiAdapter",
+    "JudgmentInput",
+    "JudgmentResult",
+    "JudgmentSpec",
     "LlmContentBlock",
     "LlmError",
     "LlmKitConfig",
@@ -162,6 +191,7 @@ __all__ = [
     "RerankResult",
     "RerankWireAdapter",
     "ResolvedCapability",
+    "RetryPolicy",
     "SlotBinding",
     "SlotNotFoundError",
     "StaticConfigSource",
@@ -172,18 +202,30 @@ __all__ = [
     "ToolCall",
     "ToolCallAccumulator",
     "UnsupportedWireApiError",
+    "Verdict",
+    "WindowProbeReport",
+    "WindowProbeStep",
     "WindowSource",
     "WireApiRegistry",
+    "build_judgment_messages",
+    "build_window_probe_messages",
     "capability_for",
     "coerce_llm_message",
+    "complete_with_truncation_retry",
     "context_window_for",
     "has_window_row",
     "is_malformed_tool_args",
+    "is_retryable_error",
+    "is_truncated",
     "load_config_file",
     "normalize_model_name",
     "parse_config_dict",
+    "pick_forced_tool_call",
     "prepare_handoff_messages",
+    "probe_context_window",
     "resolve_env_placeholders",
+    "run_judgment",
+    "run_with_transient_retry",
     "split_think_content",
     "strip_thinking_keys",
     "thinking_extra_body",
