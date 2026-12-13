@@ -65,11 +65,15 @@ class ResolvedCapability:
     matched: tuple[str, ...]
     context_window: int
     window_source: WindowSource | None = None
+    max_output_tokens: int | None = None
 
 
 def normalize_model_name(model_name: str | None) -> str:
-    """归一化模型名称（去首尾空白 + 转小写），统一窗口与行为字段匹配口径。"""
-    return (model_name or "").strip().lower()
+    """归一化模型名称（剥离常见 `org/model` 厂商前缀、去首尾空白并转小写）。"""
+    cleaned = (model_name or "").strip().lower()
+    if "/" in cleaned:
+        cleaned = cleaned.rsplit("/", 1)[-1].strip()
+    return cleaned
 
 
 #: 内置公开模型家族与主流公开型号能力表（宿主可通过 ModelCapabilityRegistry.register 覆盖或追加私有部署事实）。
@@ -318,6 +322,7 @@ class ModelCapabilityRegistry:
             matched=tuple(f"{r.kind}:{r.match}" for r in chain),
             context_window=ctx_window,
             window_source=win_source,
+            max_output_tokens=_pick("max_output_tokens", None),
         )
 
     def context_window_for(self, model_name: str | None) -> int:

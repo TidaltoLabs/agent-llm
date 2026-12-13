@@ -9,8 +9,14 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from tidaltolabs.agent_llm.retry import RetryPolicy, is_truncated, run_with_transient_retry
+from tidaltolabs.agent_llm.retry import (
+    RetryPolicy,
+    is_retryable_error,
+    is_truncated,
+    run_with_transient_retry,
+)
 from tidaltolabs.agent_llm.router import LlmRouter
+from tidaltolabs.agent_llm.streaming import is_malformed_tool_args
 from tidaltolabs.agent_llm.types import ChatOptions, ChatResponse, LlmMessage, ToolCall
 
 logger = logging.getLogger(__name__)
@@ -60,8 +66,8 @@ class JudgmentSpec:
             )
         if self.failure_policy not in ("fail_open", "fail_closed"):
             raise ValueError(f"判断型能力 {self.name!r} 的 failure_policy 非法：{self.failure_policy!r}")
-        if self.max_attempts < 1:
-            raise ValueError(f"判断型能力 {self.name!r} 的 max_attempts 必须 >= 1")
+        if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int) or self.max_attempts < 1:
+            raise ValueError(f"判断型能力 {self.name!r} 的 max_attempts 必须为正整数：{self.max_attempts!r}")
         if isinstance(self.max_tokens, bool) or not isinstance(self.max_tokens, int) or self.max_tokens < 1:
             raise ValueError(f"判断型能力 {self.name!r} 的 max_tokens 必须为正整数：{self.max_tokens!r}")
         if self.output not in ("tool", "text"):
@@ -137,10 +143,30 @@ async def run_judgment(
     if spec.output == "tool" and spec.output_tool is None:
         raise ValueError(f"判断型能力 {spec.name!r} 为 tool 输出但未声明 output_tool")
 
+    # 在进入重试循环前预先校验工具声明，避免把配置错误吞成业务失败
+    tools_schema: list[dict[str, Any]] = []
+    expected_name = ""
+    if spec.output == "tool":
+        tools_schema = list(spec.output_tool() if callable(spec.output_tool) else (spec.output_tool or ()))
+        if not tools_schema:
+            raise ValueError(f"判断型能力 {spec.name!r} 的 output_tool 解析为空")
+        first_tool = tools_schema[0]
+        fn_meta = first_tool.get("function") if isinstance(first_tool, dict) else None
+        if isinstance(fn_meta, dict) and fn_meta.get("name"):
+            expected_name = str(fn_meta["name"])
+        elif isinstance(first_tool, dict) and first_tool.get("name"):
+            expected_name = str(first_tool["name"])
+        if not expected_name:
+            raise ValueError(f"判断型能力 {spec.name!r} 的 output_tool 缺少工具名称")
+
     target = model_id if model_id is not None else (slot or "chat.main")
     is_slot = model_id is None
     client = router.chat_by_model(model_id) if model_id is not None else router.chat(target)
     cap = router.resolve_capability(target, is_slot=is_slot)
+
+    cap_output = cap.max_output_tokens if cap.max_output_tokens and cap.max_output_tokens > 0 else 32_768
+    max_tokens_cap = max(spec.max_tokens, min(32_768, cap_output))
+    cur_max_tokens = spec.max_tokens
 
     result = JudgmentResult(outcome="failed")
     rejected: Any = None
@@ -151,33 +177,15 @@ async def run_judgment(
         if on_attempt is not None:
             await _maybe_await(on_attempt(spec.name, attempt))
 
-        j_input = make_input(attempt, rejected)
-        messages = build_judgment_messages(j_input.instruction, j_input.materials, j_input.directive)
-        options = ChatOptions(
-            enable_thinking=spec.enable_thinking,
-            temperature=spec.temperature,
-            max_tokens=spec.max_tokens,
-            tool_choice=spec.tool_choice if spec.output == "tool" else None,
-        )
-
         try:
-            tools_schema = (
-                list(spec.output_tool() if callable(spec.output_tool) else (spec.output_tool or ()))
-                if spec.output == "tool"
-                else []
+            j_input = make_input(attempt, rejected)
+            messages = build_judgment_messages(j_input.instruction, j_input.materials, j_input.directive)
+            options = ChatOptions(
+                enable_thinking=spec.enable_thinking,
+                temperature=spec.temperature,
+                max_tokens=cur_max_tokens,
+                tool_choice=spec.tool_choice if spec.output == "tool" else None,
             )
-            expected_name = ""
-            if spec.output == "tool":
-                if not tools_schema:
-                    raise ValueError(f"判断型能力 {spec.name!r} 的 output_tool 解析为空")
-                first_tool = tools_schema[0]
-                fn_meta = first_tool.get("function") if isinstance(first_tool, dict) else None
-                if isinstance(fn_meta, dict) and fn_meta.get("name"):
-                    expected_name = str(fn_meta["name"])
-                elif isinstance(first_tool, dict) and first_tool.get("name"):
-                    expected_name = str(first_tool["name"])
-                if not expected_name:
-                    raise ValueError(f"判断型能力 {spec.name!r} 的 output_tool 缺少工具名称")
 
             async def _invoke(
                 _msgs: list[LlmMessage] = messages,
@@ -204,12 +212,14 @@ async def run_judgment(
                 exc,
                 exc_info=True,
             )
+            if not is_retryable_error(exc, policy=spec.retry_policy):
+                break
             continue
 
         result.raw = resp
         result.exception = None
 
-        if is_truncated(resp, max_tokens=spec.max_tokens):
+        if is_truncated(resp, max_tokens=cur_max_tokens):
             result.error = "truncated"
             result.tool_call = None
             logger.warning(
@@ -217,8 +227,10 @@ async def run_judgment(
                 spec.name,
                 attempt,
                 spec.max_attempts,
-                spec.max_tokens,
+                cur_max_tokens,
             )
+            # 截断后对下一轮自动倍增输出预算，上限受模型能力与硬上限约束
+            cur_max_tokens = min(max_tokens_cap, cur_max_tokens * 2)
             continue
 
         value: Any
@@ -226,7 +238,7 @@ async def run_judgment(
             text_val = resp.content or ""
             if not text_val and cap.reasoning_fallback_into_content and resp.thinking:
                 text_val = resp.thinking
-            if not text_val:
+            if not text_val.strip():
                 result.error = "no_output"
                 result.tool_call = None
                 logger.warning(
@@ -256,11 +268,39 @@ async def run_judgment(
                     [c.name for c in resp.tool_calls] or "无",
                 )
                 continue
+            if is_malformed_tool_args(call.arguments):
+                result.error = "rejected"
+                result.tool_call = None
+                rejected = "工具参数 JSON 解析失败，请重新调用工具并输出合法 JSON 对象"
+                result.rejected = rejected
+                logger.warning(
+                    "[agent_llm.judgment] %s 第 %d/%d 次工具参数解析失败（保留 _raw），已拒绝采信",
+                    spec.name,
+                    attempt,
+                    spec.max_attempts,
+                )
+                continue
             value = dict(call.arguments)
             result.tool_call = call
 
         if spec.validate is not None:
-            verdict = spec.validate(value)
+            try:
+                verdict = spec.validate(value)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                result.error = "exception"
+                result.exception = exc
+                result.tool_call = None
+                logger.warning(
+                    "[agent_llm.judgment] %s 第 %d/%d 次校验器抛出异常：%s",
+                    spec.name,
+                    attempt,
+                    spec.max_attempts,
+                    exc,
+                    exc_info=True,
+                )
+                continue
             if not verdict.ok:
                 result.error = "rejected"
                 rejected = verdict.feedback

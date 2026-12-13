@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -57,9 +58,21 @@ class ChatStructuredDecisionAdapter:
             text = match.group(1).strip()
         try:
             loaded = json.loads(text)
-            return loaded if isinstance(loaded, dict) else None
+            if isinstance(loaded, dict):
+                return loaded
         except json.JSONDecodeError:
-            return None
+            pass
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(text):
+            if ch != "{":
+                continue
+            try:
+                loaded, _ = decoder.raw_decode(text[idx:])
+                if isinstance(loaded, dict):
+                    return loaded
+            except json.JSONDecodeError:
+                continue
+        return None
 
     async def decide(
         self,
@@ -117,21 +130,53 @@ class ChatStructuredDecisionAdapter:
                 native_probability=False,
             )
 
+        def _parse_opt_float(val: Any) -> float | None:
+            if val is None:
+                return None
+            if isinstance(val, bool):
+                raise ValueError("布尔值不能作为数值字段")
+            num = float(val)
+            if not math.isfinite(num):
+                raise ValueError(f"非有限浮点数：{val!r}")
+            return num
+
         answers: dict[str, DecisionAnswer] = {}
-        for qname, qdef in questions.items():
-            item = parsed.get(qname)
-            if not isinstance(item, Mapping):
-                continue
-            conf = float(item.get("confidence") or 0.7)
-            answers[qname] = DecisionAnswer(
-                name=qname,
-                qtype=qdef.type,
-                choice=str(item["choice"]) if item.get("choice") is not None else None,
-                noul=float(item["noul"]) if item.get("noul") is not None else None,
-                score=float(item["score"]) if item.get("score") is not None else None,
-                confidence=conf,
-                diagnostics=DecisionDiagnostics(diagnostics_available=False, healthy=True),
-                uncertain=conf < 0.6,
+        try:
+            for qname, qdef in questions.items():
+                item = parsed.get(qname)
+                if not isinstance(item, Mapping):
+                    continue
+                parsed_conf = _parse_opt_float(item.get("confidence"))
+                conf = parsed_conf if parsed_conf is not None else 0.7
+                answers[qname] = DecisionAnswer(
+                    name=qname,
+                    qtype=qdef.type,
+                    choice=str(item["choice"]) if item.get("choice") is not None else None,
+                    noul=_parse_opt_float(item.get("noul")),
+                    score=_parse_opt_float(item.get("score")),
+                    confidence=conf,
+                    diagnostics=DecisionDiagnostics(diagnostics_available=False, healthy=True),
+                    uncertain=conf < 0.6,
+                    native_probability=False,
+                )
+        except (TypeError, ValueError):
+            return DecisionResult(
+                ok=False,
+                input_tokens=resp.usage.prompt_tokens,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                error_code="DECISION_CHAT_INVALID_JSON",
+                model=target_id,
+                native_probability=False,
+            )
+
+        if questions and not answers:
+            return DecisionResult(
+                ok=False,
+                answers={},
+                input_tokens=resp.usage.prompt_tokens,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                error_code="DECISION_CHAT_INVALID_JSON",
+                model=target_id,
                 native_probability=False,
             )
 

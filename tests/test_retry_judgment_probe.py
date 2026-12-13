@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -12,8 +13,10 @@ import pytest
 from tidaltolabs.agent_llm import (
     ChatOptions,
     ChatResponse,
+    DecisionQuestion,
     JudgmentInput,
     JudgmentSpec,
+    LlmContentBlock,
     LlmError,
     LlmMessage,
     LlmRouter,
@@ -23,12 +26,17 @@ from tidaltolabs.agent_llm import (
     Verdict,
     build_judgment_messages,
     complete_with_truncation_retry,
+    compute_backoff_delay,
+    is_malformed_tool_args,
     is_retryable_error,
     is_truncated,
+    normalize_model_name,
     pick_forced_tool_call,
     probe_context_window,
     run_judgment,
     run_with_transient_retry,
+    to_anthropic_messages,
+    to_google_genai_contents,
 )
 
 
@@ -128,7 +136,7 @@ async def test_transient_retry_router_backoff_fallback_and_stream() -> None:
     router = LlmRouter.from_dict(
         _router_cfg(fallbacks=["backup_m"]),
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_recover)),
-        retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.2, max_delay_seconds=0.3),
+        retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.2, max_delay_seconds=0.3, jitter_ratio=0.0),
     )
     router._sleep_fn = fake_sleep
     try:
@@ -568,3 +576,590 @@ async def test_probe_context_window_double_secret() -> None:
         assert report.probes[1].recalled is False
     finally:
         await router_p.aclose()
+
+
+@pytest.mark.asyncio
+async def test_m01_judgment_malformed_json_truncation_double_and_4xx_stop() -> None:
+    """验证 M01 修复：畸形 tool JSON 拒收、截断自动翻倍预算、配置错误立即抛出、4xx 不浪费重试。"""
+    bad_schema_spec = JudgmentSpec(
+        name="bad_cfg",
+        output="tool",
+        output_tool=[],
+        max_attempts=2,
+        failure_policy="fail_closed",
+        max_tokens=64,
+    )
+    router_noop = LlmRouter.from_dict(_router_cfg())
+    try:
+        with pytest.raises(ValueError, match="output_tool 解析为空"):
+            await run_judgment(
+                bad_schema_spec,
+                lambda _a, _r: JudgmentInput("指令", [], "输出"),
+                router=router_noop,
+            )
+    finally:
+        await router_noop.aclose()
+
+    tool_schema = [{"type": "function", "function": {"name": "judge", "parameters": {"type": "object"}}}]
+    seen_max_tokens: list[int | None] = []
+    call_idx = 0
+
+    def handler_mixed(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_max_tokens.append(body.get("max_tokens"))
+        if call_idx == 1:
+            # 第一次返回畸形 tool arguments，应被 is_malformed_tool_args 拦截而不能直接返回 ok
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [{"id": "c1", "function": {"name": "judge", "arguments": "{bad json"}}],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                },
+            )
+        if call_idx == 2:
+            # 第二次模拟 length 截断，应触发下轮 max_tokens 翻倍
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "cut"}, "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 64},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{"id": "c2", "function": {"name": "judge", "arguments": '{"ok": true}'}}],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 12},
+            },
+        )
+
+    router_m = LlmRouter.from_dict(
+        _router_cfg(),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_mixed)),
+    )
+    try:
+        res = await run_judgment(
+            JudgmentSpec(
+                name="repair_tool",
+                output="tool",
+                output_tool=tool_schema,
+                max_attempts=3,
+                max_tokens=64,
+                failure_policy="fail_closed",
+            ),
+            lambda _a, _r: JudgmentInput("指令", [], "输出"),
+            router=router_m,
+        )
+        assert res.outcome == "ok"
+        assert res.value == {"ok": True}
+        assert seen_max_tokens == [64, 64, 128]
+    finally:
+        await router_m.aclose()
+
+    # 400 不可重试错误应立即中止循环，不再浪费尝试次数
+    attempts_400 = 0
+
+    def handler_400(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempts_400
+        attempts_400 += 1
+        return httpx.Response(400, json={"error": {"message": "invalid schema"}})
+
+    router_400 = LlmRouter.from_dict(
+        _router_cfg(),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_400)),
+        retry_policy=RetryPolicy(max_attempts=1),
+    )
+    try:
+        res_400 = await run_judgment(
+            JudgmentSpec(name="bad_req", output="text", max_attempts=3, failure_policy="fail_closed", max_tokens=64),
+            lambda _a, _r: JudgmentInput("指令", [], "输出"),
+            router=router_400,
+        )
+        assert res_400.outcome == "failed"
+        assert res_400.error == "exception"
+        assert attempts_400 == 1
+    finally:
+        await router_400.aclose()
+
+
+@pytest.mark.asyncio
+async def test_m01_retry_jitter_retry_after_and_stream_error_body() -> None:
+    """验证 jitter、Retry-After 头解析、状态码覆盖及流式未读错误体安全读取。"""
+    policy = RetryPolicy(max_attempts=3, base_delay_seconds=1.0, max_delay_seconds=10.0, jitter_ratio=0.25)
+    for _ in range(10):
+        d = compute_backoff_delay(1, policy=policy)
+        assert 0.75 <= d <= 1.25
+
+    err_ra = LlmError("RATE", "429", status_code=429, retryable=True, retry_after=3.5)
+    assert compute_backoff_delay(
+        1,
+        policy=RetryPolicy(max_attempts=3, base_delay_seconds=1.0, max_delay_seconds=10.0, jitter_ratio=0.0),
+        exc=err_ra,
+    ) == pytest.approx(3.5)
+    assert 3.5 * 0.75 <= compute_backoff_delay(1, policy=policy, exc=err_ra) <= 3.5 * 1.25
+    # 即使构造函数误设 retryable=True，显式 policy.retry_status_codes 仍以 400 为不可重试
+    assert is_retryable_error(LlmError("BAD", "400", status_code=400, retryable=True), policy=policy) is False
+
+    # 流式端点返回 429 AsyncByteStream + Retry-After，验证 raise_for_http_error_async 能完整读体而不报错
+    class _Stream429(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'{"error":{"message":"rate limit exceeded"}}'
+
+    def handler_stream_429(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "2"}, stream=_Stream429())
+
+    router_s = LlmRouter.from_dict(
+        _router_cfg(),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_stream_429)),
+        retry_policy=RetryPolicy(max_attempts=1),
+    )
+    try:
+        with pytest.raises(LlmError) as exc_info:
+            async for _chunk in router_s.chat("chat.main").stream([LlmMessage.text("user", "hi")]):
+                pass
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.retry_after == pytest.approx(2.0)
+        assert "rate limit exceeded" in str(exc_info.value)
+    finally:
+        await router_s.aclose()
+
+
+@pytest.mark.asyncio
+async def test_m01_reload_defers_close_chat_decision_zero_conf_handoff_and_probe_isolation() -> None:
+    """验证热重载延迟退役、confidence=0.0 保留、跨 Wire tool 合并与探针不切 fallback。"""
+    # 1. ChatStructuredDecisionAdapter 保留 confidence=0.0
+    cfg = _router_cfg()
+    cfg["models"]["dec_m"] = {
+        "provider": "ds",
+        "model_name": "deepseek-chat",
+        "kind": "decision",
+        "api": "chat-structured-decision",
+        "compat": {"target_chat_model": "primary_m"},
+    }
+    cfg["slots"]["decision.default"] = {"kind": "decision", "primary": "dec_m"}
+
+    def handler_dec_zero(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"q1":{"choice":"no","confidence":0.0}}'}}]},
+        )
+
+    router_dec = LlmRouter.from_dict(
+        cfg,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_dec_zero)),
+    )
+    try:
+        dec_res = await router_dec.decision("decision.default").decide(
+            "ctx",
+            {"q1": DecisionQuestion(type="choice", instructions="ok?", criteria=["yes", "no"])},
+        )
+        assert dec_res.ok is True
+        assert dec_res.answers["q1"].confidence == 0.0
+    finally:
+        await router_dec.aclose()
+
+    # 2. LlmRouter.reload() 在流式借用期间延迟退役旧客户端，退出后才关闭
+    router_owned = LlmRouter.from_dict(_router_cfg())
+    try:
+        p = router_owned.config.providers["ds"]
+        async with router_owned._borrow_http_client(p) as old_client:
+            new_cfg = _router_cfg()
+            new_cfg["providers"]["ds"]["timeout_ms"] = 12345
+            from tidaltolabs.agent_llm import parse_config_dict
+
+            await router_owned.reload(parse_config_dict(new_cfg))
+            assert not old_client.is_closed
+        assert old_client.is_closed
+    finally:
+        await router_owned.aclose()
+
+    # 3. 连续 tool 消息在 Anthropic / Google Wire 合并为同一 user 轮次 + org/ 前缀归一化
+    msgs = [
+        LlmMessage.text("user", "hi"),
+        LlmMessage(
+            role="assistant",
+            blocks=(
+                LlmContentBlock(type="tool_call", call_id="t1", name="search", arguments={"q": "a"}),
+                LlmContentBlock(type="tool_call", call_id="t2", name="calc", arguments={"x": 1}),
+            ),
+        ),
+        LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="t1", name="search", content="res1"),),
+        ),
+        LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="t2", name="calc", content="res2"),),
+        ),
+    ]
+    _, anth = to_anthropic_messages(msgs)
+    assert len(anth) == 3
+    assert anth[2]["role"] == "user"
+    assert len(anth[2]["content"]) == 2
+    _, g_contents = to_google_genai_contents(msgs)
+    assert len(g_contents) == 3
+    assert g_contents[2]["role"] == "user"
+    assert len(g_contents[2]["parts"]) == 2
+    assert normalize_model_name("deepseek-ai/DeepSeek-V3") == "deepseek-v3"
+    assert is_malformed_tool_args({"_raw": "{broken"}) is True
+
+    # 4. probe_context_window 仅探测主模型（不切 fallback）且遇到 400 立即停测并统计 total_prompt_tokens
+    probed_models: list[str] = []
+
+    def handler_probe_iso(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        probed_models.append(body["model"])
+        return httpx.Response(400, json={"error": {"message": "context length exceeded"}})
+
+    router_iso = LlmRouter.from_dict(
+        _router_cfg(fallbacks=["backup_m"]),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_probe_iso)),
+    )
+    try:
+        rep = await probe_context_window(
+            router_iso,
+            slot="chat.main",
+            sizes=(32_000, 64_000),
+            transient_attempts=3,
+        )
+        assert probed_models == ["deepseek-chat"]
+        assert len(rep.probes) == 1
+        assert rep.probes[0].attempts == 1
+        assert rep.total_prompt_tokens == 0
+    finally:
+        await router_iso.aclose()
+
+
+async def test_m01_review_fixes_retry_adapters_handoff_and_loopback_stream() -> None:
+    """复审回归：RetryPolicy 语义、Responses incomplete、Anthropic 截断/同角合并、file 往返与真实 TCP 流式测试。"""
+    from tidaltolabs.agent_llm import (
+        ChatResponse,
+        ChatStructuredDecisionAdapter,
+        DecisionQuestion,
+        LlmError,
+        ModelSpec,
+        OpenAiResponsesAdapter,
+        coerce_llm_message,
+        parse_config_dict,
+        to_openai_completions_messages,
+    )
+    from tidaltolabs.agent_llm.adapters.anthropic_messages import AnthropicMessagesAdapter
+
+    # 1. is_retryable_error 绝不误重试 retryable=False 的 LlmError，且保留 408 与网络超时
+    det_err = LlmError("BAD_SCHEMA", "deterministic", status_code=500, retryable=False)
+    assert is_retryable_error(det_err) is False
+    assert is_retryable_error(det_err, policy=RetryPolicy(max_attempts=3)) is False
+    err_408 = LlmError("UPSTREAM_HTTP_408", "timeout", status_code=408, retryable=True)
+    assert is_retryable_error(err_408, policy=RetryPolicy(max_attempts=3)) is True
+    err_net = LlmError("LLM_TIMEOUT", "net", status_code=504, retryable=True)
+    assert is_retryable_error(err_net, policy=RetryPolicy(retry_status_codes=frozenset({429}))) is True
+
+    # 2. OpenAiResponsesAdapter: response.incomplete 无 status 字段仍识别 incomplete_details
+    assert (
+        OpenAiResponsesAdapter._resolve_finish_reason(
+            {"incomplete_details": {"reason": "max_output_tokens"}},
+            [],
+            force_incomplete=True,
+        )
+        == "max_output_tokens"
+    )
+
+    # 3. AnthropicMessagesAdapter: 流式未闭合 tool_use 块 flush + 非流式非 dict input 保留 _raw
+    anth_sse = (
+        'event: content_block_start\n'
+        'data: {"type":"content_block_start","index":0,'
+        '"content_block":{"type":"tool_use","id":"tu_1","name":"search"}}\n\n'
+        'event: content_block_delta\n'
+        'data: {"type":"content_block_delta","index":0,'
+        '"delta":{"type":"input_json_delta","partial_json":"{\\"q\\": 1"}}\n\n'
+        'event: message_delta\n'
+        'data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}\n\n'
+    )
+    anth_adapter = AnthropicMessagesAdapter()
+    cfg_anth = parse_config_dict(
+        {
+            "providers": {"ant": {"id": "ant", "base_url": "http://mock.local"}},
+            "models": {
+                "c": {"id": "c", "provider": "ant", "model_name": "c", "kind": "chat", "api": "anthropic-messages"}
+            },
+            "slots": {"chat.main": {"slot": "chat.main", "kind": "chat", "primary": "c"}},
+        }
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=anth_sse.encode())
+        )
+    ) as hc:
+        chunks = [
+            c
+            async for c in anth_adapter.stream(
+                client=hc,
+                provider=cfg_anth.providers["ant"],
+                model=cfg_anth.models["c"],
+                messages=[LlmMessage.text("user", "hi")],
+            )
+        ]
+    assert chunks[-1].kind == "done" and chunks[-1].finish_reason == "max_tokens"
+    assert chunks[-1].tool_calls and chunks[-1].tool_calls[0].arguments == {"_raw": '{"q": 1'}
+
+    # 4. Anthropic tool -> user 连续同角色合并 + file data URI 剥离不双重包装 + chat_decision 非法浮点容错
+    _, anth_merged = to_anthropic_messages(
+        [
+            LlmMessage.text("user", "q1"),
+            LlmMessage(
+                role="assistant",
+                blocks=(LlmContentBlock(type="tool_call", call_id="c1", name="t", arguments={}),),
+            ),
+            LlmMessage(role="tool", blocks=(LlmContentBlock(type="tool_result", call_id="c1", name="t", content="r"),)),
+            LlmMessage.text("user", "follow-up"),
+        ]
+    )
+    assert [m["role"] for m in anth_merged] == ["user", "assistant", "user"]
+    assert len(anth_merged[2]["content"]) == 2
+
+    round_file = coerce_llm_message(
+        {
+            "role": "user",
+            "content": [
+                {"type": "file", "file": {"filename": "a.txt", "file_data": "data:text/plain;base64,SGVsbG8="}}
+            ],
+        }
+    )
+    assert round_file.blocks[0].base64 == "SGVsbG8=" and round_file.blocks[0].mime_type == "text/plain"
+    wire_file = to_openai_completions_messages([round_file])[0]["content"][0]
+    assert wire_file["file"]["file_data"] == "data:text/plain;base64,SGVsbG8="
+
+    non_dict_tc = coerce_llm_message(
+        {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "f", "arguments": "[1,2]"}}]}
+    )
+    assert non_dict_tc.blocks[0].arguments == {"_raw": "[1,2]"}
+
+    class _StubChat:
+        async def complete(self, *_args: Any, **_kwargs: Any) -> ChatResponse:
+            return ChatResponse(content='{"q1":{"confidence":"bad"}}', model="c")
+
+    dec_model = ModelSpec(
+        id="dec",
+        provider="ant",
+        model_name="dec",
+        kind="decision",
+        api="chat-structured-decision",
+        compat={"target_chat_model": "c"},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={}))
+    ) as dc_hc:
+        dec_res = await ChatStructuredDecisionAdapter().decide(
+            client=dc_hc,
+            provider=cfg_anth.providers["ant"],
+            model=dec_model,
+            state="hi",
+            questions={"q1": DecisionQuestion(type="noul", instructions="ok?")},
+            router_resolver=lambda _id: _StubChat(),
+        )
+    assert dec_res.ok is False and dec_res.error_code == "DECISION_CHAT_INVALID_JSON"
+
+    # 5. 首字吐出后中途失败绝不重试或切备选 + 真实 TCP loopback 流式错误读体
+    seen_models: list[str] = []
+    got_first = asyncio.Event()
+
+    async def handle_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        raw = await reader.readuntil(b"\r\n\r\n")
+        len_hdr = next((ln for ln in raw.decode().split("\r\n") if ln.lower().startswith("content-length:")), "")
+        clen = int(len_hdr.split(":", 1)[1].strip()) if len_hdr else 0
+        body_bytes = await reader.readexactly(clen)
+        req_json = json.loads(body_bytes.decode())
+        seen_models.append(str(req_json.get("model", "")))
+        prompt = str(req_json["messages"][0]["content"])
+        if "mid_drop" in prompt:
+            payload = (
+                b'data: {"choices":[{"delta":{"content":"hello world stream!"}}]}\n\n'
+                b'data: {"choices":[{"delta":{"content":"more"}}]}\n\n'
+            )
+            chunk_hdr = f"{len(payload):x}\r\n".encode()
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+            writer.write(chunk_hdr + payload + b"\r\n")
+            await writer.drain()
+            await asyncio.wait_for(got_first.wait(), timeout=2.0)
+            writer.close()
+        else:
+            err_body = b'{"error":{"message":"real tcp 503"}}'
+            hdr = (
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(err_body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode()
+            writer.write(hdr)
+            writer.write(err_body)
+            await writer.drain()
+            writer.close()
+
+    server = await asyncio.start_server(handle_tcp, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    tcp_cfg = parse_config_dict(
+        {
+            "providers": {"tcp": {"id": "tcp", "base_url": f"http://127.0.0.1:{port}/v1"}},
+            "models": {
+                "p1": {"id": "p1", "provider": "tcp", "model_name": "m1", "kind": "chat", "api": "openai-completions"},
+                "p2": {"id": "p2", "provider": "tcp", "model_name": "m2", "kind": "chat", "api": "openai-completions"},
+            },
+            "slots": {"chat.main": {"slot": "chat.main", "kind": "chat", "primary": "p1", "fallbacks": ["p2"]}},
+        }
+    )
+    tcp_hc = httpx.AsyncClient(trust_env=False)
+    tcp_router = LlmRouter(
+        tcp_cfg,
+        http_client=tcp_hc,
+        retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0.01),
+    )
+    try:
+        got_chunks: list[str] = []
+        with pytest.raises((httpx.HTTPError, LlmError)):
+            async for ch in tcp_router.chat("chat.main").stream([LlmMessage.text("user", "mid_drop")]):
+                if ch.delta:
+                    got_chunks.append(ch.delta)
+                    got_first.set()
+        assert "hello world stream!" in "".join(got_chunks)
+        assert seen_models == ["m1"]
+
+        with pytest.raises(LlmError, match="real tcp 503"):
+            async for _ in tcp_router.chat("chat.main").stream([LlmMessage.text("user", "err_503")]):
+                pass
+    finally:
+        await tcp_router.aclose()
+        await tcp_hc.aclose()
+        server.close()
+        await server.wait_closed()
+
+    # 6. 第二轮复审回归：reload 竞态不污染 _owned_clients、run_judgment 透传 retry_policy 等
+    from tidaltolabs.agent_llm.adapters.anthropic_messages import _parse_anthropic_tool_input
+    from tidaltolabs.agent_llm.adapters.base import _parse_retry_after
+    from tidaltolabs.agent_llm.types import DecisionResult
+
+    assert _parse_retry_after(httpx.Response(429, headers={"Retry-After": "inf"})) is None
+    assert _parse_anthropic_tool_input(0) == ({"_raw": "0"}, "0")
+    assert _parse_anthropic_tool_input(False) == ({"_raw": "false"}, "false")
+
+    with pytest.raises(ValueError):
+        JudgmentSpec(
+            name="bool_attempts",
+            output="text",
+            failure_policy="fail_closed",
+            max_tokens=50,
+            max_attempts=True,
+        )
+
+    # chat_decision 拒绝 {} / NaN / bool 置信度
+    async def _check_bad_decision_payload(payload_text: str) -> DecisionResult:
+        class _BadDecisionChat:
+            async def complete(self, *_args: Any, **_kwargs: Any) -> ChatResponse:
+                return ChatResponse(content=payload_text, usage=TokenUsage(prompt_tokens=3, completion_tokens=3))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={}))) as hc:
+            return await ChatStructuredDecisionAdapter().decide(
+                client=hc,
+                provider=cfg_anth.providers["ant"],
+                model=dec_model,
+                state="check",
+                questions={"q1": DecisionQuestion(type="noul", instructions="ok?")},
+                router_resolver=lambda _id: _BadDecisionChat(),
+            )
+
+    for bad_json in (
+        "{}",
+        '{"q1":{"choice":"yes","confidence":"NaN"}}',
+        '{"q1":{"choice":"yes","confidence":false}}',
+    ):
+        bad_res = await _check_bad_decision_payload(bad_json)
+        assert bad_res.ok is False and bad_res.error_code == "DECISION_CHAT_INVALID_JSON"
+
+    # run_judgment 外层按 spec.retry_policy 判断 is_retryable_error（503 不在 {429} 内应只尝试 1 次即中止）
+    outer_hits = 0
+
+    def _handler_503(_request: httpx.Request) -> httpx.Response:
+        nonlocal outer_hits
+        outer_hits += 1
+        return httpx.Response(503, json={"error": {"message": "busy"}})
+
+    router_503 = LlmRouter.from_dict(
+        {
+            "providers": {"p": {"id": "p", "base_url": "https://mock.local/v1"}},
+            "models": {
+                "m": {"id": "m", "provider": "p", "model_name": "m", "kind": "chat", "api": "openai-completions"}
+            },
+            "slots": {"chat.main": {"slot": "chat.main", "kind": "chat", "primary": "m"}},
+        },
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler_503)),
+    )
+    try:
+        spec_narrow = JudgmentSpec(
+            name="narrow_retry",
+            output="text",
+            max_attempts=3,
+            max_tokens=100,
+            failure_policy="fail_closed",
+            retry_policy=RetryPolicy(max_attempts=1, retry_status_codes=frozenset({429})),
+        )
+        res_narrow = await run_judgment(
+            spec_narrow,
+            lambda _a, _r: JudgmentInput("inst", [], "do"),
+            router=router_503,
+            slot="chat.main",
+        )
+        assert res_narrow.outcome == "failed" and outer_hits == 1
+    finally:
+        await router_503.aclose()
+
+    # router.reload() 与重试竞态：旧 ProviderConfig 重试借用不回写污染新 _owned_clients
+    cfg_v1 = parse_config_dict(
+        {
+            "providers": {"ds": {"id": "ds", "base_url": "https://old.example/v1", "timeout_ms": 1111}},
+            "models": {
+                "m": {"id": "m", "provider": "ds", "model_name": "m", "kind": "chat", "api": "openai-completions"}
+            },
+            "slots": {"chat.main": {"slot": "chat.main", "kind": "chat", "primary": "m"}},
+        }
+    )
+    cfg_v2 = parse_config_dict(
+        {
+            "providers": {"ds": {"id": "ds", "base_url": "https://new.example/v1", "timeout_ms": 9999}},
+            "models": {
+                "m": {"id": "m", "provider": "ds", "model_name": "m", "kind": "chat", "api": "openai-completions"}
+            },
+            "slots": {"chat.main": {"slot": "chat.main", "kind": "chat", "primary": "m"}},
+        }
+    )
+    race_router = LlmRouter(cfg_v1)
+    try:
+        old_p = cfg_v1.providers["ds"]
+        await race_router.reload(cfg_v2)
+        async with race_router._borrow_http_client(old_p) as borrowed:
+            assert borrowed.timeout.read == pytest.approx(1.111)
+            assert "ds" not in race_router._owned_clients
+        # 退出借用后临时客户端已关闭并移出退役池
+        assert len(race_router._retired_clients) == 0
+        # 后续请求用新配置应拿到 9.999 超时
+        new_p = race_router.config.providers["ds"]
+        async with race_router._borrow_http_client(new_p) as fresh_c:
+            assert fresh_c.timeout.read == pytest.approx(9.999)
+    finally:
+        await race_router.aclose()

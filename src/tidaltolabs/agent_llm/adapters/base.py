@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any, Protocol
 
@@ -32,23 +33,58 @@ def build_request_headers(provider: ProviderConfig, *, extra: Mapping[str, str] 
     return headers
 
 
+def _parse_retry_after(response: httpx.Response) -> float | None:
+    """解析上游 Retry-After 响应头（仅支持非负数值秒数）。"""
+    raw = response.headers.get("Retry-After") or response.headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return None
+    if math.isfinite(val) and val >= 0:
+        return val
+    return None
+
+
+def _build_http_error(response: httpx.Response, provider_id: str, api_name: str, snippet: str) -> LlmError:
+    status = response.status_code
+    retryable = status in (408, 429, 500, 502, 503, 504)
+    return LlmError(
+        f"UPSTREAM_HTTP_{status}",
+        f"供应商 {provider_id}（{api_name}）返回 HTTP {status}: {snippet}",
+        status_code=status,
+        retryable=retryable,
+        retry_after=_parse_retry_after(response),
+    )
+
+
 def raise_for_http_error(response: httpx.Response, provider_id: str, api_name: str) -> None:
     """将上游非 2xx HTTP 状态码映射为结构化 LlmError（不含敏感头）。"""
     if 200 <= response.status_code < 300:
         return
-    status = response.status_code
-    retryable = status in (408, 429, 500, 502, 503, 504)
     snippet = ""
     try:
         snippet = response.text[:240]
     except Exception:
         snippet = ""
-    raise LlmError(
-        f"UPSTREAM_HTTP_{status}",
-        f"供应商 {provider_id}（{api_name}）返回 HTTP {status}: {snippet}",
-        status_code=status,
-        retryable=retryable,
-    )
+    raise _build_http_error(response, provider_id, api_name, snippet)
+
+
+async def raise_for_http_error_async(response: httpx.Response, provider_id: str, api_name: str) -> None:
+    """异步安全版 HTTP 错误映射：先读取流式响应体，避免 ResponseNotRead 吞掉上游报错细节。"""
+    if 200 <= response.status_code < 300:
+        return
+    try:
+        await response.aread()
+    except Exception:
+        pass
+    snippet = ""
+    try:
+        snippet = response.text[:240]
+    except Exception:
+        snippet = ""
+    raise _build_http_error(response, provider_id, api_name, snippet)
 
 
 class ChatWireAdapter(Protocol):

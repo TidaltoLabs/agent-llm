@@ -8,6 +8,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from tidaltolabs.agent_llm.retry import is_retryable_error
 from tidaltolabs.agent_llm.router import LlmRouter
 from tidaltolabs.agent_llm.types import ChatOptions, LlmMessage
 
@@ -38,6 +39,7 @@ class WindowProbeReport:
     model: str
     best_recalled_prompt_tokens: int
     probes: tuple[WindowProbeStep, ...]
+    total_prompt_tokens: int = 0
 
 
 def build_window_probe_messages(
@@ -72,19 +74,27 @@ async def probe_context_window(
     max_tokens: int = 200,
     transient_attempts: int = 2,
     seed: str | None = None,
+    refine_binary_search: bool = False,
+    max_total_tokens: int | None = None,
 ) -> WindowProbeReport:
-    """阶梯式实测模型真实可用上下文窗口，关闭思考防小预算空输出并用时间戳种子破除缓存。"""
-    client = router.chat_by_model(model_id) if model_id is not None else router.chat(slot or "chat.main")
+    """阶梯式实测模型真实可用上下文窗口，定向直测主模型防降级链串台，关闭思考并支持预算与二分细化。"""
+    if model_id is not None:
+        client = router.chat_by_model(model_id)
+    else:
+        primary_model_id = router.chat(slot or "chat.main").model.id
+        client = router.chat_by_model(primary_model_id)
     model_name = client.model.model_name
     rng = random.Random(seed or f"{model_name}-{time.time_ns()}")
     steps: list[WindowProbeStep] = []
     best_tokens = 0
+    total_prompt_tokens = 0
     max_tries = max(1, int(transient_attempts))
 
-    for size in sizes:
+    async def _run_one(size: int) -> WindowProbeStep:
+        nonlocal best_tokens, total_prompt_tokens
         head = f"K{rng.randrange(10**6):06d}X"
         mid = f"M{rng.randrange(10**6):06d}Y"
-        msgs = build_window_probe_messages(int(size), head, mid, rng=rng)
+        msgs = build_window_probe_messages(size, head, mid, rng=rng)
         options = ChatOptions(enable_thinking=False, temperature=0.0, max_tokens=max_tokens)
 
         t0 = time.monotonic()
@@ -104,6 +114,8 @@ async def probe_context_window(
                 )
                 combined = (resp.content or "") + "\n" + (resp.thinking or "")
                 used_tokens = resp.usage.prompt_tokens or None
+                if used_tokens is not None:
+                    total_prompt_tokens += used_tokens
                 head_ok = head in combined
                 mid_ok = mid in combined
                 recalled = head_ok and mid_ok
@@ -113,13 +125,15 @@ async def probe_context_window(
                 raise
             except Exception as exc:
                 error_msg = f"{type(exc).__name__}: {str(exc)[:200]}"
+                if not (is_retryable_error(exc) or isinstance(exc, asyncio.TimeoutError)):
+                    break
 
         elapsed = round(time.monotonic() - t0, 2)
         if recalled and used_tokens is not None:
             best_tokens = max(best_tokens, used_tokens)
 
         step = WindowProbeStep(
-            target_tokens=int(size),
+            target_tokens=size,
             prompt_tokens=used_tokens,
             head_ok=head_ok,
             mid_ok=mid_ok,
@@ -129,11 +143,36 @@ async def probe_context_window(
             error=error_msg,
         )
         steps.append(step)
-        if error_msg is not None or not recalled:
+        return step
+
+    last_ok_size: int | None = None
+    first_fail_size: int | None = None
+    for raw_size in sizes:
+        size = int(raw_size)
+        if max_total_tokens is not None and total_prompt_tokens >= max_total_tokens:
             break
+        step = await _run_one(size)
+        if step.error is None and step.recalled:
+            last_ok_size = size
+        else:
+            first_fail_size = size
+            break
+
+    if refine_binary_search and last_ok_size is not None and first_fail_size is not None:
+        low, high = last_ok_size, first_fail_size
+        while high - low > 4096:
+            if max_total_tokens is not None and total_prompt_tokens >= max_total_tokens:
+                break
+            mid_size = (low + high) // 2
+            step = await _run_one(mid_size)
+            if step.error is None and step.recalled:
+                low = mid_size
+            else:
+                high = mid_size
 
     return WindowProbeReport(
         model=model_name,
         best_recalled_prompt_tokens=best_tokens,
         probes=tuple(steps),
+        total_prompt_tokens=total_prompt_tokens,
     )

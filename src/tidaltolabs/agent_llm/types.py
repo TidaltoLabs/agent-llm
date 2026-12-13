@@ -397,12 +397,22 @@ def coerce_llm_message(item: LlmMessage | Mapping[str, Any] | Any) -> LlmMessage
                         elif ptype == "file":
                             fobj = part.get("file")
                             if isinstance(fobj, Mapping):
+                                raw_fdata = fobj.get("file_data")
+                                b64_val: str | None = str(raw_fdata) if raw_fdata else None
+                                mime_val = str(fobj.get("mime_type") or "application/pdf")
+                                if b64_val and b64_val.startswith("data:") and ";base64," in b64_val:
+                                    header, b64_payload = b64_val.split(";base64,", 1)
+                                    parsed_mime = header[5:].strip()
+                                    if parsed_mime:
+                                        mime_val = parsed_mime
+                                    b64_val = b64_payload
                                 blocks_list.append(
                                     LlmContentBlock(
                                         type="file",
-                                        base64=fobj.get("file_data"),
+                                        url=str(fobj["file_url"]) if fobj.get("file_url") else None,
+                                        base64=b64_val,
                                         filename=fobj.get("filename"),
-                                        mime_type="application/pdf",
+                                        mime_type=mime_val,
                                     )
                                 )
             elif isinstance(content, str) and content:
@@ -433,8 +443,7 @@ def coerce_llm_message(item: LlmMessage | Mapping[str, Any] | Any) -> LlmMessage
 
                             try:
                                 parsed = json.loads(raw_args)
-                                if isinstance(parsed, dict):
-                                    args_dict = parsed
+                                args_dict = parsed if isinstance(parsed, dict) else {"_raw": raw_args}
                             except json.JSONDecodeError:
                                 args_dict = {"_raw": raw_args}
                         blocks_list.append(

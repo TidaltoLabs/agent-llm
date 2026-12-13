@@ -139,6 +139,8 @@ class ToolCallAccumulator:
                     loaded = json.loads(raw_args)
                     if isinstance(loaded, dict):
                         parsed_args = loaded
+                    else:
+                        parsed_args = {"_raw": raw_args}
                 except json.JSONDecodeError:
                     parsed_args = {"_raw": raw_args}
             out.append(

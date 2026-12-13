@@ -84,6 +84,7 @@ from tidaltolabs.agent_llm.retry import (
     TRUNCATED_FINISH_REASONS,
     RetryPolicy,
     complete_with_truncation_retry,
+    compute_backoff_delay,
     is_retryable_error,
     is_truncated,
     run_with_transient_retry,
@@ -125,7 +126,7 @@ from tidaltolabs.agent_llm.types import (
     coerce_llm_message,
 )
 
-__version__ = "1.0.0b1"
+__version__ = "1.0.0b2"
 
 __all__ = [
     "__version__",
@@ -212,6 +213,7 @@ __all__ = [
     "capability_for",
     "coerce_llm_message",
     "complete_with_truncation_retry",
+    "compute_backoff_delay",
     "context_window_for",
     "has_window_row",
     "is_malformed_tool_args",

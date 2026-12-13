@@ -9,7 +9,11 @@ from typing import Any, Literal
 
 import httpx
 
-from tidaltolabs.agent_llm.adapters.base import build_request_headers, raise_for_http_error
+from tidaltolabs.agent_llm.adapters.base import (
+    build_request_headers,
+    raise_for_http_error,
+    raise_for_http_error_async,
+)
 from tidaltolabs.agent_llm.capabilities import (
     DEFAULT_CAPABILITY_REGISTRY,
     ModelCapabilityRegistry,
@@ -189,7 +193,7 @@ class OpenAiCompletionsAdapter:
                 json=body,
                 timeout=provider.timeout_ms / 1000.0,
             ) as resp:
-                raise_for_http_error(resp, provider.id, model.api)
+                await raise_for_http_error_async(resp, provider.id, model.api)
                 async for _, payload in iter_sse_events(resp):
                     if payload.get("_done"):
                         break
@@ -293,7 +297,10 @@ class OpenAiCompletionsAdapter:
         raw_reasoning = (
             "" if extract_mode == "none" else self._extract_reasoning_text(msg, eff_reasoning_field)
         )
-        tag_thinking, clean_content = split_think_content(raw_content)
+        if extract_mode in ("auto", "think_tag"):
+            tag_thinking, clean_content = split_think_content(raw_content)
+        else:
+            tag_thinking, clean_content = "", raw_content
         thinking = raw_reasoning or tag_thinking
 
         parsed_calls: list[ToolCall] = []
@@ -306,6 +313,8 @@ class OpenAiCompletionsAdapter:
                     loaded = json.loads(raw_args)
                     if isinstance(loaded, dict):
                         args_dict = loaded
+                    else:
+                        args_dict = {"_raw": raw_args}
                 except json.JSONDecodeError:
                     args_dict = {"_raw": raw_args}
             parsed_calls.append(

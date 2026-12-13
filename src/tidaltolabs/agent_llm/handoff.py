@@ -291,7 +291,10 @@ def to_anthropic_messages(
                         "is_error": b.is_error,
                     })
             if blocks:
-                out.append({"role": "user", "content": blocks})
+                if out and out[-1]["role"] == "user" and isinstance(out[-1].get("content"), list):
+                    out[-1]["content"].extend(blocks)
+                else:
+                    out.append({"role": "user", "content": blocks})
             continue
 
         for b in msg.blocks:
@@ -336,7 +339,10 @@ def to_anthropic_messages(
                         "source": {"type": "url", "url": b.url},
                     })
         if blocks:
-            out.append({"role": msg.role, "content": blocks})
+            if out and out[-1]["role"] == msg.role and isinstance(out[-1].get("content"), list):
+                out[-1]["content"].extend(blocks)
+            else:
+                out.append({"role": msg.role, "content": blocks})
 
     system_payload: list[dict[str, Any]] | str | None = None
     if system_texts:
@@ -370,7 +376,7 @@ def to_google_genai_contents(
             elif b.type == "tool_result":
                 parts.append({
                     "functionResponse": {
-                        "name": b.name,
+                        "name": b.name or "tool",
                         "response": {"content": b.content, "isError": b.is_error},
                     }
                 })
@@ -380,7 +386,10 @@ def to_google_genai_contents(
                 elif b.url:
                     parts.append({"fileData": {"mimeType": b.mime_type, "fileUri": b.url}})
         if parts:
-            contents.append({"role": role, "parts": parts})
+            if contents and contents[-1]["role"] == role:
+                contents[-1]["parts"].extend(parts)
+            else:
+                contents.append({"role": role, "parts": parts})
 
     sys_inst = {"parts": [{"text": "\n\n".join(system_texts)}]} if system_texts else None
     return sys_inst, contents

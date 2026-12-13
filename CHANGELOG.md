@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## [1.0.0-beta.2] - 2026-12-13
+
+### 新增与修复
+- **路由器热重载与重试语义加固（`router.py` / `retry.py` / `adapters/base.py`）**：
+  - `LlmRouter.reload()` 新增连接池引用计数与延迟退役机制（`_inflight_counts` + `_retired_clients`），并发在途流式请求不断流，`aclose()` 一并收口释放全部退役客户端；
+  - `RetryPolicy` 新增可控抖动系数 `jitter_ratio` 与 `respect_retry_after` 响应头退避；`is_retryable_error()` 将 HTTP `408` 纳入默认重试码，确保 `retryable=False` 确定性 `LlmError` 绝不误重试，而传输超时/断连（`LLM_TIMEOUT` / `LLM_NETWORK_ERROR`）在自定义收窄 `retry_status_codes` 下仍可重试；
+  - 所有适配器统一调用 `raise_for_http_error_async()` 先异步读取流式错误体再抛出 `LlmError`；
+- **多协议适配器与消息兼容加固（`adapters/` / `handoff.py` / `types.py` / `capabilities.py` / `probe.py`）**：
+  - `coerce_llm_message()` 剥离 OpenAI `file_data` 已有 `data:<mime>;base64,` 前缀防往返双重包装，非字典 `tool_calls.arguments` 保留 `{"_raw": ...}`；
+  - `AnthropicMessagesAdapter` 在流式截断未发 `content_block_stop` 时自动 flush 未闭合 `tool_use` 块，非流式非字典 `input` 保留 `_raw`，兼容连续 `tool` 消息合并与 `cache_creation_input_tokens`；`to_anthropic_messages()` 合并连续同角色消息防止角色交替校验失败；
+  - `OpenAiResponsesAdapter` 修复 `response.incomplete` 缺少 `status` 字段时的截断原因提取；`ChatStructuredDecisionAdapter` 对 `confidence=0.0` 及非法非数值置信度容错；
+  - `normalize_model_name()` 剥离 `org/` 命名空间前缀、`is_malformed_tool_args()` 覆盖多类畸形参数、`probe_context_window()` 严格隔离测试主模型避免误切 fallback。
+
 ## [1.0.0-beta.1] - 2026-12-13
 
 ### 新增与改进

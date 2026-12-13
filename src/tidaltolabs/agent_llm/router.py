@@ -22,7 +22,12 @@ from tidaltolabs.agent_llm.capabilities import (
 )
 from tidaltolabs.agent_llm.config import ConfigSource, load_config_file, parse_config_dict
 from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError
-from tidaltolabs.agent_llm.retry import RetryPolicy, is_retryable_error, run_with_transient_retry
+from tidaltolabs.agent_llm.retry import (
+    RetryPolicy,
+    compute_backoff_delay,
+    is_retryable_error,
+    run_with_transient_retry,
+)
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
     ChatResponse,
@@ -71,20 +76,20 @@ class _RoutedChatClient:
         last_exc: Exception | None = None
         for idx, (provider, model) in enumerate(chain):
             adapter = self._router.wire_registry.get_chat(model.api)
-            client = self._router._get_http_client(provider)
             for attempt in range(1, policy.max_attempts + 1):
                 emitted_any = False
                 try:
-                    async for chunk in adapter.stream(
-                        client=client,
-                        provider=provider,
-                        model=model,
-                        messages=messages,
-                        tools=tools,
-                        options=options,
-                    ):
-                        emitted_any = True
-                        yield chunk
+                    async with self._router._borrow_http_client(provider) as client:
+                        async for chunk in adapter.stream(
+                            client=client,
+                            provider=provider,
+                            model=model,
+                            messages=messages,
+                            tools=tools,
+                            options=options,
+                        ):
+                            emitted_any = True
+                            yield chunk
                     return
                 except asyncio.CancelledError:
                     raise
@@ -94,7 +99,7 @@ class _RoutedChatClient:
                     if emitted_any:
                         raise
                     if attempt < policy.max_attempts and is_retryable_error(exc, policy=policy):
-                        delay = min(policy.base_delay_seconds * (2 ** (attempt - 1)), policy.max_delay_seconds)
+                        delay = compute_backoff_delay(attempt, policy=policy, exc=exc)
                         await sleep(delay)
                         continue
                     if idx == len(chain) - 1:
@@ -116,23 +121,22 @@ class _RoutedChatClient:
         last_exc: Exception | None = None
         for idx, (provider, model) in enumerate(chain):
             adapter = self._router.wire_registry.get_chat(model.api)
-            client = self._router._get_http_client(provider)
 
             async def _call_one(
                 _adapter: Any = adapter,
-                _client: Any = client,
                 _provider: ProviderConfig = provider,
                 _model: ModelSpec = model,
             ) -> ChatResponse:
-                res: ChatResponse = await _adapter.complete(
-                    client=_client,
-                    provider=_provider,
-                    model=_model,
-                    messages=messages,
-                    tools=tools,
-                    options=options,
-                )
-                return res
+                async with self._router._borrow_http_client(_provider) as client:
+                    res: ChatResponse = await _adapter.complete(
+                        client=client,
+                        provider=_provider,
+                        model=_model,
+                        messages=messages,
+                        tools=tools,
+                        options=options,
+                    )
+                    return res
 
             try:
                 return await run_with_transient_retry(_call_one, policy=policy, sleep_fn=sleep)
@@ -188,7 +192,6 @@ class _RoutedDecisionClient:
         last_res = DecisionResult(ok=False, error_code="DECISION_FAILED")
         for provider, model in chain:
             adapter = self._router.wire_registry.get_decision(model.api)
-            client = self._router._get_http_client(provider)
             extra_kwargs: dict[str, Any] = {}
             if timeout_sec is not None:
                 try:
@@ -197,16 +200,17 @@ class _RoutedDecisionClient:
                 except (TypeError, ValueError):
                     pass
             try:
-                res = await adapter.decide(
-                    client=client,
-                    provider=provider,
-                    model=model,
-                    state=state,
-                    questions=questions,
-                    min_label_mass=min_label_mass,
-                    router_resolver=self._router.chat_by_model,
-                    **extra_kwargs,
-                )
+                async with self._router._borrow_http_client(provider) as client:
+                    res = await adapter.decide(
+                        client=client,
+                        provider=provider,
+                        model=model,
+                        state=state,
+                        questions=questions,
+                        min_label_mass=min_label_mass,
+                        router_resolver=self._router.chat_by_model,
+                        **extra_kwargs,
+                    )
             except Exception:
                 last_res = DecisionResult(ok=False, error_code="DECISION_ADAPTER_EXCEPTION", model=model.model_name)
                 continue
@@ -236,15 +240,15 @@ class _RoutedEmbeddingClient:
         last_exc: Exception | None = None
         for idx, (provider, model) in enumerate(chain):
             adapter = self._router.wire_registry.get_embedding(model.api)
-            client = self._router._get_http_client(provider)
             try:
-                return await adapter.embed(
-                    client=client,
-                    provider=provider,
-                    model=model,
-                    texts=texts,
-                    dimensions=dimensions,
-                )
+                async with self._router._borrow_http_client(provider) as client:
+                    return await adapter.embed(
+                        client=client,
+                        provider=provider,
+                        model=model,
+                        texts=texts,
+                        dimensions=dimensions,
+                    )
             except Exception as exc:
                 last_exc = exc
                 if idx == len(chain) - 1:
@@ -281,16 +285,16 @@ class _RoutedRerankClient:
         last_res = RerankResult(ok=False, error_code="RERANK_FAILED")
         for provider, model in chain:
             adapter = self._router.wire_registry.get_rerank(model.api)
-            client = self._router._get_http_client(provider)
             try:
-                res = await adapter.rerank(
-                    client=client,
-                    provider=provider,
-                    model=model,
-                    query=query,
-                    documents=documents,
-                    top_n=top_n,
-                )
+                async with self._router._borrow_http_client(provider) as client:
+                    res = await adapter.rerank(
+                        client=client,
+                        provider=provider,
+                        model=model,
+                        query=query,
+                        documents=documents,
+                        top_n=top_n,
+                    )
             except Exception:
                 last_res = RerankResult(ok=False, error_code="RERANK_ADAPTER_EXCEPTION", model=model.model_name)
                 continue
@@ -335,6 +339,8 @@ class LlmRouter:
         self._sleep_fn = sleep_fn
         self._external_http_client = http_client
         self._owned_clients: dict[str, httpx.AsyncClient] = {}
+        self._inflight_counts: dict[int, int] = {}
+        self._retired_clients: dict[int, httpx.AsyncClient] = {}
         self._unwatch: Any = None
         self._slot_overrides: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
             "agent_llm_slot_overrides",
@@ -409,18 +415,48 @@ class LlmRouter:
         """返回当前生效的不可变配置快照。"""
         return self._config
 
-    def _get_http_client(self, provider: ProviderConfig) -> httpx.AsyncClient:
-        if self._external_http_client is not None:
-            return self._external_http_client
-        existing = self._owned_clients.get(provider.id)
-        if existing is not None and not existing.is_closed:
-            return existing
+    def _build_provider_http_client(self, provider: ProviderConfig) -> httpx.AsyncClient:
         kwargs: dict[str, Any] = {"timeout": provider.timeout_ms / 1000.0}
         if provider.proxy_url:
             kwargs["proxy"] = provider.proxy_url
-        client = httpx.AsyncClient(**kwargs)
-        self._owned_clients[provider.id] = client
-        return client
+        return httpx.AsyncClient(**kwargs)
+
+    def _get_http_client(self, provider: ProviderConfig) -> httpx.AsyncClient:
+        if self._external_http_client is not None:
+            return self._external_http_client
+        current = self._config.providers.get(provider.id)
+        if current == provider:
+            existing = self._owned_clients.get(provider.id)
+            if existing is not None and not existing.is_closed:
+                return existing
+            client = self._build_provider_http_client(provider)
+            self._owned_clients[provider.id] = client
+            return client
+        # 热重载期间若持有的仍是旧 ProviderConfig：分配临时客户端并直接挂入退役池，退出借用即释放且不污染当前池
+        temp_client = self._build_provider_http_client(provider)
+        self._retired_clients[id(temp_client)] = temp_client
+        return temp_client
+
+    @contextlib.asynccontextmanager
+    async def _borrow_http_client(self, provider: ProviderConfig) -> AsyncIterator[httpx.AsyncClient]:
+        """借用连接池并记录在途引用计数；配置热重载退役的旧连接池会在最后一次请求退出后关闭。"""
+        if self._external_http_client is not None:
+            yield self._external_http_client
+            return
+        client = self._get_http_client(provider)
+        cid = id(client)
+        self._inflight_counts[cid] = self._inflight_counts.get(cid, 0) + 1
+        try:
+            yield client
+        finally:
+            remaining = self._inflight_counts.get(cid, 0) - 1
+            if remaining <= 0:
+                self._inflight_counts.pop(cid, None)
+                retired = self._retired_clients.pop(cid, None)
+                if retired is not None and not retired.is_closed:
+                    await retired.aclose()
+            else:
+                self._inflight_counts[cid] = remaining
 
     def _resolve_model_pair(self, model_id: str, expected_kind: ModelKind) -> tuple[ProviderConfig, ModelSpec]:
         model = self._config.models.get(model_id)
@@ -583,10 +619,10 @@ class LlmRouter:
         headers = build_request_headers(provider)
         params = provider.auth.build_query_params()
         eff_timeout = max(0.2, float(timeout_sec)) if timeout_sec is not None else (provider.timeout_ms / 1000.0)
-        client = self._get_http_client(provider)
         started = time.monotonic()
         try:
-            resp = await client.get(url, headers=headers, params=params, timeout=eff_timeout)
+            async with self._borrow_http_client(provider) as client:
+                resp = await client.get(url, headers=headers, params=params, timeout=eff_timeout)
         except httpx.TimeoutException:
             return PingResult(
                 ok=False,
@@ -647,7 +683,7 @@ class LlmRouter:
         return await self._ping_pair(provider, model, timeout_sec=timeout_sec)
 
     async def reload(self, config: LlmKitConfig) -> None:
-        """原子替换生效配置快照并清理失效连接池。"""
+        """原子替换生效配置快照并回收或延迟退役失效连接池。"""
         old_providers = self._config.providers
         self._config = config
         stale_ids = [
@@ -658,10 +694,15 @@ class LlmRouter:
         for pid in stale_ids:
             client = self._owned_clients.pop(pid, None)
             if client is not None and not client.is_closed:
-                await client.aclose()
+                cid = id(client)
+                if self._inflight_counts.get(cid, 0) > 0:
+                    # 仍有在途流式或长耗时请求，先挂入退役池等待最后一个借用退出后关闭
+                    self._retired_clients[cid] = client
+                else:
+                    await client.aclose()
 
     async def aclose(self) -> None:
-        """停止热更新监听并关闭所有内部托管的连接池。"""
+        """停止热更新监听并关闭所有内部托管的连接池（含延迟退役池）。"""
         if callable(self._unwatch):
             self._unwatch()
             self._unwatch = None
@@ -669,3 +710,8 @@ class LlmRouter:
             if not client.is_closed:
                 await client.aclose()
         self._owned_clients.clear()
+        for retired in list(self._retired_clients.values()):
+            if not retired.is_closed:
+                await retired.aclose()
+        self._retired_clients.clear()
+        self._inflight_counts.clear()

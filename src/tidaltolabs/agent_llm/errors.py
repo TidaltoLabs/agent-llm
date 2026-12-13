@@ -13,11 +13,13 @@ class LlmError(RuntimeError):
         *,
         status_code: int = 500,
         retryable: bool = False,
+        retry_after: float | None = None,
     ) -> None:
         """初始化模型异常实例。"""
         self.error_code = error_code
         self.status_code = status_code
         self.retryable = retryable
+        self.retry_after = retry_after
         super().__init__(f"[{error_code}] {message}")
 
 

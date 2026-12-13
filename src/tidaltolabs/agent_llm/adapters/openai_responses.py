@@ -9,7 +9,11 @@ from typing import Any
 
 import httpx
 
-from tidaltolabs.agent_llm.adapters.base import build_request_headers, raise_for_http_error
+from tidaltolabs.agent_llm.adapters.base import (
+    build_request_headers,
+    raise_for_http_error,
+    raise_for_http_error_async,
+)
 from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.handoff import to_openai_responses_input
 from tidaltolabs.agent_llm.streaming import iter_sse_events
@@ -55,6 +59,8 @@ class OpenAiResponsesAdapter:
             body["instructions"] = instructions
         if opts.temperature is not None:
             body["temperature"] = opts.temperature
+        if opts.top_p is not None:
+            body["top_p"] = opts.top_p
         if opts.reasoning_effort:
             body["reasoning"] = {"effort": opts.reasoning_effort}
         if tools:
@@ -69,20 +75,42 @@ class OpenAiResponsesAdapter:
                     "parameters": fn.get("parameters", {}),
                 })
             body["tools"] = mapped_tools
+            if opts.tool_choice is not None:
+                body["tool_choice"] = opts.tool_choice
+        if opts.extra_params:
+            body.update(opts.extra_params)
         return body
 
     @staticmethod
     def _extract_usage(raw: dict[str, Any] | None) -> TokenUsage:
         if not isinstance(raw, dict):
             return TokenUsage()
+        prompt_tokens = int(raw.get("input_tokens") or 0)
+        completion_tokens = int(raw.get("output_tokens") or 0)
+        total_tokens = int(raw.get("total_tokens") or (prompt_tokens + completion_tokens))
         details = raw.get("input_tokens_details")
         cached = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+        cached = max(0, min(cached, prompt_tokens)) if prompt_tokens > 0 else max(0, cached)
         return TokenUsage(
-            prompt_tokens=int(raw.get("input_tokens") or 0),
-            completion_tokens=int(raw.get("output_tokens") or 0),
-            total_tokens=int(raw.get("total_tokens") or 0),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
             cached_tokens=cached,
         )
+
+    @staticmethod
+    def _resolve_finish_reason(
+        resp_obj: dict[str, Any],
+        tool_calls: list[ToolCall],
+        *,
+        force_incomplete: bool = False,
+    ) -> str:
+        status = str(resp_obj.get("status") or "").lower()
+        if force_incomplete or status == "incomplete":
+            details = resp_obj.get("incomplete_details")
+            reason = str(details.get("reason") or "") if isinstance(details, dict) else ""
+            return reason or "max_output_tokens"
+        return "tool_calls" if tool_calls else "stop"
 
     async def stream(
         self,
@@ -97,19 +125,22 @@ class OpenAiResponsesAdapter:
         started = time.monotonic()
         url = self._endpoint(provider, model)
         headers = build_request_headers(provider)
+        params = provider.auth.build_query_params()
         body = self._build_body(model, messages, tools, options, stream=True)
         usage = TokenUsage()
         tool_calls: list[ToolCall] = []
+        finish_reason_override: str | None = None
 
         try:
             async with client.stream(
                 "POST",
                 url,
                 headers=headers,
+                params=params,
                 json=body,
                 timeout=provider.timeout_ms / 1000.0,
             ) as resp:
-                raise_for_http_error(resp, provider.id, model.api)
+                await raise_for_http_error_async(resp, provider.id, model.api)
                 async for ev_name, payload in iter_sse_events(resp):
                     if payload.get("_done"):
                         break
@@ -135,9 +166,15 @@ class OpenAiResponsesAdapter:
                                     raw_arguments=raw_args,
                                 )
                             )
-                    elif etype == "response.completed":
+                    elif etype in ("response.completed", "response.incomplete"):
                         resp_obj = payload.get("response") or {}
                         usage = self._extract_usage(resp_obj.get("usage"))
+                        if etype == "response.incomplete" or str(resp_obj.get("status") or "").lower() == "incomplete":
+                            finish_reason_override = self._resolve_finish_reason(
+                                resp_obj,
+                                tool_calls,
+                                force_incomplete=(etype == "response.incomplete"),
+                            )
         except httpx.TimeoutException as exc:
             raise LlmError("LLM_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
         except httpx.RequestError as exc:
@@ -151,7 +188,7 @@ class OpenAiResponsesAdapter:
         yield ChatStreamChunk(
             kind="done",
             tool_calls=tuple(tool_calls),
-            finish_reason="tool_calls" if tool_calls else "stop",
+            finish_reason=finish_reason_override or ("tool_calls" if tool_calls else "stop"),
             usage=usage,
             latency_ms=int((time.monotonic() - started) * 1000),
         )
@@ -169,10 +206,17 @@ class OpenAiResponsesAdapter:
         started = time.monotonic()
         url = self._endpoint(provider, model)
         headers = build_request_headers(provider)
+        params = provider.auth.build_query_params()
         body = self._build_body(model, messages, tools, options, stream=False)
 
         try:
-            resp = await client.post(url, headers=headers, json=body, timeout=provider.timeout_ms / 1000.0)
+            resp = await client.post(
+                url,
+                headers=headers,
+                params=params,
+                json=body,
+                timeout=provider.timeout_ms / 1000.0,
+            )
             raise_for_http_error(resp, provider.id, model.api)
             data = resp.json()
         except httpx.TimeoutException as exc:
@@ -207,7 +251,7 @@ class OpenAiResponsesAdapter:
         return ChatResponse(
             content="".join(texts),
             tool_calls=tuple(tcs),
-            finish_reason="tool_calls" if tcs else "stop",
+            finish_reason=self._resolve_finish_reason(data, tcs),
             model=str(data.get("model") or model.model_name),
             usage=self._extract_usage(data.get("usage")),
             latency_ms=int((time.monotonic() - started) * 1000),
@@ -219,6 +263,6 @@ def _safe_json_dict(raw: str) -> dict[str, Any]:
         return {}
     try:
         loaded = json.loads(raw)
-        return loaded if isinstance(loaded, dict) else {}
+        return loaded if isinstance(loaded, dict) else {"_raw": raw}
     except json.JSONDecodeError:
         return {"_raw": raw}

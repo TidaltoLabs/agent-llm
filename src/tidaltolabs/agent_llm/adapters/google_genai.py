@@ -9,7 +9,11 @@ from typing import Any
 
 import httpx
 
-from tidaltolabs.agent_llm.adapters.base import build_request_headers, raise_for_http_error
+from tidaltolabs.agent_llm.adapters.base import (
+    build_request_headers,
+    raise_for_http_error,
+    raise_for_http_error_async,
+)
 from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.handoff import to_google_genai_contents
 from tidaltolabs.agent_llm.streaming import iter_sse_events
@@ -115,7 +119,7 @@ class GoogleGenAiAdapter:
                 json=body,
                 timeout=provider.timeout_ms / 1000.0,
             ) as resp:
-                raise_for_http_error(resp, provider.id, model.api)
+                await raise_for_http_error_async(resp, provider.id, model.api)
                 async for _, payload in iter_sse_events(resp):
                     if isinstance(payload.get("usageMetadata"), dict):
                         usage = self._extract_usage(payload["usageMetadata"])

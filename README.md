@@ -6,16 +6,16 @@
 
 ## 安装
 
-当前稳定线为 `0.3.0`，`v1.0.0-beta.1` 已作为 PEP 440 预发布版（`1.0.0b1`）上线 PyPI：
+当前稳定线为 `0.3.0`，`v1.0.0-beta.2` 已作为 PEP 440 预发布版（`1.0.0b2`）发布：
 
 ```bash
-# 安装 v1.0.0-beta.1 预发布版（推荐联调使用）
-pip install "tidaltolabs-agent-llm==1.0.0b1"
+# 安装 v1.0.0-beta.2 预发布版（推荐联调使用）
+pip install "tidaltolabs-agent-llm==1.0.0b2"
 # 或开启预发布解析
 pip install --pre tidaltolabs-agent-llm
 
 # uv 项目中添加预发布依赖
-uv add --prerelease=allow "tidaltolabs-agent-llm>=1.0.0b1"
+uv add --prerelease=allow "tidaltolabs-agent-llm>=1.0.0b2"
 ```
 
 ## 支持的协议矩阵
@@ -33,7 +33,7 @@ uv add --prerelease=allow "tidaltolabs-agent-llm>=1.0.0b1"
 | `rerank` | `cohere-rerank` | 通用 `/v1/rerank` 精排（兼容 Cohere / BGE-Reranker / Jina / vLLM / SiliconFlow） |
 | `rerank` | `noop` | Fail-Open 原序返回占位 |
 
-## 核心特性（`v0.3.0` ~ `v1.0.0-beta.1`）
+## 核心特性（`v0.3.0` ~ `v1.0.0-beta.2`）
 
 1. **声明式单步判断契约（`JudgmentSpec` + `run_judgment`）**：
    - 填补 `DecisionWireAdapter`（轻量分类打分）与完整 ReAct 循环之间的空白，统一承接上下文压缩、语义安全复核、入参修复、出口语言改写等单步结构化判定；
