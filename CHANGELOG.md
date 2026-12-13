@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## [1.0.0-beta.4] - 2026-12-13
+
+### 修复与加固
+- **Qwen 思维链契约坚守**：严格保持 Qwen `reasoning_field="reasoning_content"` 与 `reasoning_extract="auto"`，移除 OpenAI 兼容层 Qwen 分支的冗余 `top_k` 注入并补捕流式读取 `httpx.StreamError`；
+- **模型窗口与决策可靠性**：`LlmRouter.resolve_capability()` 合并 `_slot_overrides`（`ContextVar`）与显式 `ModelSpec` 字段；`SystemOneAdapter` 强制 `uncertain = bool(raw.get("uncertain", False)) or (not healthy)`；`run_judgment` 消除多层级指数退避放大。
+
 ## [1.0.0-beta.3] - 2026-12-13
 
 ### 发布与工程基线
