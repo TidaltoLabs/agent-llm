@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.3.0] - 2026-12-13
+
+### 新增与改进
+- **声明式模型能力注册表（`capabilities.py`）**：新增 `ModelCapability`、`ResolvedCapability`、`ModelCapabilityRegistry`（精确行 > 更长前缀 > 保守 32K 兜底）、`thinking_extra_body()`（统一翻译 `deepseek` 与 `qwen` 思考开关协议）及 `strip_thinking_keys()`（防配置级 `extra_body` 漂移）；
+- **统一多模态内容块与跨模型 Handoff（`handoff.py`）**：`LlmContentBlock` 扩展支持 `audio` / `file`，补全四大协议转换器多模态投影；新增类 `pi-ai` 的 `prepare_handoff_messages()` 处理跨模型切换时的异构 `thinking`/`signature` 安全剥离、`tool_call_id` 合法化映射与不支持模态降级策略；
+- **多协议适配器对齐**：`OpenAiCompletionsAdapter` 支持 `thinking_control="auto"` 自动查表与受控空 `content` 推理兜底；`GoogleGenAiAdapter` 支持 `thinkingConfig` 与 `thought` 分块分离；`CohereRerankAdapter` 兼容 `data` 响应变体；`streaming.py` 导出 `MALFORMED_ARGS_KEYS` 与 `is_malformed_tool_args()`；
+- **运行时模型切换一等公民原语（`LlmRouter`）**：新增 `switch_slot()`、`override_slot()`（`ContextVar` 并发隔离）、`list_models()`、`list_slots()` 与 `resolve_capability()`。
+
 ## [0.2.0] - 2026-12-11
 
 ### 新增与修复
