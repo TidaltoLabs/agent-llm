@@ -14,6 +14,7 @@ from tidaltolabs.agent_llm.adapters.base import (
     parse_json_object,
     raise_for_http_error,
     raise_for_http_error_async,
+    raise_for_inline_error,
 )
 from tidaltolabs.agent_llm.assembly import (
     DEFAULT_TRANSFORM_REGISTRY,
@@ -159,6 +160,7 @@ class OpenAiCompletionsAdapter:
                 async for _, payload in iter_sse_events(resp):
                     if payload.get("_done"):
                         break
+                    raise_for_inline_error(payload, provider.id, model.api)
                     if isinstance(payload.get("usage"), dict):
                         usage = self._extract_usage(payload["usage"])
                     choices = payload.get("choices") or []
@@ -235,6 +237,7 @@ class OpenAiCompletionsAdapter:
             )
             raise_for_http_error(resp, provider.id, model.api)
             data = parse_json_object(resp, provider.id)
+            raise_for_inline_error(data, provider.id, model.api)
 
         choices = data.get("choices") or []
         first = choices[0] if choices else {}

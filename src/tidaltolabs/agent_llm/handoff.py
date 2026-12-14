@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal
 
 from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, normalize_model_name
@@ -139,7 +139,13 @@ def prepare_handoff_messages(
 
         if not new_blocks and msg.role in ("user", "assistant"):
             new_blocks.append(LlmContentBlock(type="text", text=""))
-        out.append(LlmMessage(role=msg.role, blocks=tuple(new_blocks), metadata=dict(msg.metadata)))
+        out_meta = dict(msg.metadata)
+        raw_sigs = out_meta.get("thought_signatures")
+        if isinstance(raw_sigs, Mapping) and id_map:
+            out_meta["thought_signatures"] = {
+                str(id_map.get(k, k)): v for k, v in raw_sigs.items()
+            }
+        out.append(LlmMessage(role=msg.role, blocks=tuple(new_blocks), metadata=out_meta))
     return out
 
 

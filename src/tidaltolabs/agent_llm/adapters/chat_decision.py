@@ -176,14 +176,24 @@ class ChatStructuredDecisionAdapter:
                 item = parsed.get(qname)
                 if not isinstance(item, Mapping):
                     continue
+                choice_val = str(item["choice"]).strip() if item.get("choice") is not None else None
+                noul_val = _parse_opt_float(item.get("noul"))
+                score_val = _parse_opt_float(item.get("score"))
+                # 按题目类型校验必须字段有效，缺失对应结果键时跳过（避免把空 {} 当作高置信度放行）
+                if qdef.type == "choice" and not choice_val:
+                    continue
+                if qdef.type == "noul" and noul_val is None:
+                    continue
+                if qdef.type == "score" and score_val is None:
+                    continue
                 parsed_conf = _parse_opt_float(item.get("confidence"))
                 conf = parsed_conf if parsed_conf is not None else 0.7
                 answers[qname] = DecisionAnswer(
                     name=qname,
                     qtype=qdef.type,
-                    choice=str(item["choice"]) if item.get("choice") is not None else None,
-                    noul=_parse_opt_float(item.get("noul")),
-                    score=_parse_opt_float(item.get("score")),
+                    choice=choice_val,
+                    noul=noul_val,
+                    score=score_val,
                     confidence=conf,
                     diagnostics=DecisionDiagnostics(diagnostics_available=False, healthy=True),
                     uncertain=conf < 0.6,

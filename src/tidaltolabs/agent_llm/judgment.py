@@ -228,6 +228,7 @@ async def run_judgment(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            result.raw = None
             result.error = "exception"
             result.exception = exc
             result.tool_call = None

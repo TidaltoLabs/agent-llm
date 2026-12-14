@@ -99,11 +99,16 @@ def parse_config_dict(
         if not raw_base_url:
             raise ProviderConfigError("provider 配置必须包含 id 与 base_url（或包含默认地址的有效 preset）")
         auth_raw = p_item.get("auth") or {}
+        if not isinstance(auth_raw, Mapping):
+            raise ProviderConfigError(f"provider {p_item['id']} 的 auth 必须为字典映射")
         default_auth_type = preset_obj.default_auth_type if preset_obj else "bearer"
+        raw_auth_type = auth_raw.get("type", default_auth_type)
+        if raw_auth_type not in ("none", "bearer", "header", "query"):
+            raise ProviderConfigError(f"provider {p_item['id']} 使用了不支持的 auth.type: {raw_auth_type!r}")
         default_header_name = preset_obj.default_auth_header if preset_obj else "Authorization"
         default_query_param = preset_obj.default_query_param if preset_obj else "key"
         auth = AuthConfig(
-            type=auth_raw.get("type", default_auth_type),
+            type=raw_auth_type,
             token=str(auth_raw.get("token") or p_item.get("api_key") or ""),
             header_name=str(auth_raw.get("header_name") or default_header_name),
             query_param=str(auth_raw.get("query_param") or default_query_param),
@@ -116,11 +121,18 @@ def parse_config_dict(
         elif preset_obj and preset_obj.api_version_default:
             extra_opts.setdefault("api_version", preset_obj.api_version_default)
         pid = str(p_item["id"])
+        raw_timeout = p_item.get("timeout_ms", 60_000)
+        try:
+            timeout_ms = int(raw_timeout)
+        except (TypeError, ValueError) as exc:
+            raise ProviderConfigError(f"provider {pid} 的 timeout_ms 必须为正整数: {raw_timeout!r}") from exc
+        if isinstance(raw_timeout, bool) or timeout_ms <= 0:
+            raise ProviderConfigError(f"provider {pid} 的 timeout_ms 必须大于 0: {raw_timeout!r}")
         providers[pid] = ProviderConfig(
             id=pid,
             base_url=str(raw_base_url).rstrip("/"),
             auth=auth,
-            timeout_ms=int(p_item.get("timeout_ms", 60_000)),
+            timeout_ms=timeout_ms,
             default_headers=headers,
             proxy_url=p_item.get("proxy_url"),
             preset=str(raw_preset_id).strip().lower() if raw_preset_id else None,
@@ -142,6 +154,22 @@ def parse_config_dict(
         raw_compat = dict(m_item.get("compat") or {})
         raw_ctx = m_item.get("context_window")
         raw_max_out = m_item.get("max_output_tokens")
+        parsed_ctx: int | None = None
+        if raw_ctx is not None:
+            try:
+                parsed_ctx = int(raw_ctx)
+            except (TypeError, ValueError) as exc:
+                raise ProviderConfigError(f"模型 {mid} 的 context_window 必须为正整数: {raw_ctx!r}") from exc
+            if isinstance(raw_ctx, bool) or parsed_ctx <= 0:
+                raise ProviderConfigError(f"模型 {mid} 的 context_window 必须大于 0: {raw_ctx!r}")
+        parsed_max_out: int | None = None
+        if raw_max_out is not None:
+            try:
+                parsed_max_out = int(raw_max_out)
+            except (TypeError, ValueError) as exc:
+                raise ProviderConfigError(f"模型 {mid} 的 max_output_tokens 必须为正整数: {raw_max_out!r}") from exc
+            if isinstance(raw_max_out, bool) or parsed_max_out <= 0:
+                raise ProviderConfigError(f"模型 {mid} 的 max_output_tokens 必须大于 0: {raw_max_out!r}")
         provider_obj = providers[provider_id]
         preset_for_model = DEFAULT_PRESET_REGISTRY.get(provider_obj.preset) if provider_obj.preset else None
         raw_api = m_item.get("api") or (preset_for_model.default_api if preset_for_model and kind == "chat" else "")
@@ -153,8 +181,8 @@ def parse_config_dict(
             model_name=str(m_item.get("model_name") or mid.split("/", 1)[-1]),
             kind=kind,
             api=str(raw_api),
-            context_window=int(raw_ctx) if raw_ctx is not None else None,
-            max_output_tokens=int(raw_max_out) if raw_max_out is not None else None,
+            context_window=parsed_ctx,
+            max_output_tokens=parsed_max_out,
             compat=raw_compat,
             cost_per_million_input=float(m_item.get("cost_per_million_input", 0.0)),
             cost_per_million_output=float(m_item.get("cost_per_million_output", 0.0)),
@@ -202,7 +230,10 @@ def load_config_file(path: str | Path, *, environ: Mapping[str, str] | None = No
     if not target.exists():
         raise ProviderConfigError(f"配置文件不存在: {target}")
     raw_text = target.read_text(encoding="utf-8")
-    data = json.loads(raw_text) if target.suffix.lower() == ".json" else yaml.safe_load(raw_text)
+    try:
+        data = json.loads(raw_text) if target.suffix.lower() == ".json" else yaml.safe_load(raw_text)
+    except (json.JSONDecodeError, yaml.YAMLError, ValueError) as exc:
+        raise ProviderConfigError(f"配置文件语法解析失败 ({target}): {exc}") from exc
     if not isinstance(data, Mapping):
         raise ProviderConfigError(f"配置文件格式无效: {target}")
     return parse_config_dict(data, environ=environ)

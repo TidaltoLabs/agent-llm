@@ -31,6 +31,22 @@ Modality = Literal["text", "image", "audio", "file"]
 #: 未命中任何精确窗口行时的保守默认值，避免触发上下文溢出或延误压缩
 DEFAULT_CONTEXT_WINDOW = 32_000
 DEFAULT_THINKING_TOGGLE: ThinkingToggle = "none"
+VALID_THINKING_TOGGLES: frozenset[str] = frozenset(
+    {
+        "none",
+        "deepseek_thinking",
+        "qwen_chat_template",
+        "dashscope",
+        "zai",
+        "volcengine",
+        "minimax",
+        "openrouter",
+        "ollama",
+        "openai_effort",
+        "anthropic_budget",
+        "gemini_budget",
+    }
+)
 DEFAULT_REASONING_FIELD: ReasoningField = "both"
 DEFAULT_REASONING_FALLBACK = False
 DEFAULT_INPUT_MODALITIES: frozenset[Modality] = frozenset({"text"})
@@ -721,7 +737,7 @@ class ModelCapabilityRegistry:
 
         # 网关×模型特化匹配链（provider_preset == eff_preset）：exact > longer prefix > wildcard
         preset_chain: list[ModelCapability] = []
-        if eff_preset and eff_preset != "generic":
+        if eff_preset:
             p_exact = [
                 r for r in self._rows if r.provider_preset == eff_preset and r.kind == "exact" and r.match == name
             ]
@@ -800,10 +816,36 @@ class ModelCapabilityRegistry:
         if model_compat:
             matched_labels.append("model:compat_override")
 
-        eff_thinking: ThinkingToggle = _pick("thinking_toggle", DEFAULT_THINKING_TOGGLE)
-        raw_tc = merged_compat.get("thinking_control")
-        if isinstance(raw_tc, str) and raw_tc not in ("", "auto"):
-            eff_thinking = raw_tc  # type: ignore[assignment]
+        def _extract_compat_tc(compat_map: Mapping[str, Any] | None) -> ThinkingToggle | None:
+            if not compat_map:
+                return None
+            raw = compat_map.get("thinking_control")
+            if raw is None or raw == "" or raw == "auto":
+                return None
+            if not isinstance(raw, str) or raw not in VALID_THINKING_TOGGLES:
+                raise ValueError(f"不支持的 thinking_control 枚举值: {raw!r}")
+            return raw  # type: ignore[return-value]
+
+        # 严格四层优先级解析 thinking_toggle：model_compat > preset_chain > gen_chain > preset_compat > default
+        eff_thinking: ThinkingToggle = DEFAULT_THINKING_TOGGLE
+        tc_l4 = _extract_compat_tc(model_compat)
+        if tc_l4 is not None:
+            eff_thinking = tc_l4
+        else:
+            resolved_from_rows: ThinkingToggle | None = None
+            for row in (*preset_chain, *gen_chain):
+                row_tc = _extract_compat_tc(row.compat) or row.thinking_toggle
+                if row_tc is not None:
+                    resolved_from_rows = row_tc
+                    break
+            if resolved_from_rows is not None:
+                eff_thinking = resolved_from_rows
+            else:
+                tc_l1 = _extract_compat_tc(preset_compat)
+                if tc_l1 is not None:
+                    eff_thinking = tc_l1
+        if "thinking_control" in merged_compat:
+            merged_compat["thinking_control"] = eff_thinking
 
         raw_re = merged_compat.get("reasoning_extract")
         eff_reasoning_field: ReasoningField = _pick("reasoning_field", DEFAULT_REASONING_FIELD)

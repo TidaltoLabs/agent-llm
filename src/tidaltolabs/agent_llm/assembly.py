@@ -484,9 +484,14 @@ def _assemble_openai_completions(
     if eff_ctrl == "zai" and compat.get("zai_tool_stream") and ctx.stream and tools:
         body["tool_stream"] = True
 
-    # vLLM / SGLang / llama.cpp 等 top-level 推理预算字段投影
+    # vLLM / SGLang / llama.cpp 等 top-level 推理预算字段投影（显式关闭思考时不注入冲突预算）
     budget_field = str(compat.get("thinking_budget_field") or "none")
-    if opts.thinking_budget_tokens is not None and budget_field != "none" and budget_field not in body:
+    if (
+        opts.enable_thinking is not False
+        and opts.thinking_budget_tokens is not None
+        and budget_field != "none"
+        and budget_field not in body
+    ):
         body[budget_field] = int(opts.thinking_budget_tokens)
 
     # 采样参数 + 分级裁剪/钳制
@@ -664,6 +669,11 @@ def _assemble_openai_responses(
         extra = dict(opts.extra_params)
         if thinking_managed and bool(ctx.resolved.compat.get("strip_conflicting_thinking_keys", True)):
             extra = strip_thinking_keys(extra, source=f"model:{ctx.model.id}")
+        extra_gen_cfg = extra.pop("generationConfig", None)
+        if isinstance(extra_gen_cfg, Mapping) and isinstance(body.get("generationConfig"), dict):
+            body["generationConfig"] = {**body["generationConfig"], **dict(extra_gen_cfg)}
+        elif extra_gen_cfg is not None:
+            body["generationConfig"] = extra_gen_cfg
         body.update(extra)
     return body
 
@@ -772,15 +782,33 @@ def _assemble_anthropic_messages(
             if opts.tool_choice == "auto":
                 body["tool_choice"] = {"type": "auto"}
             elif opts.tool_choice == "required":
-                body["tool_choice"] = {"type": "any"}
+                if thinking_on:
+                    _record_diagnostic(
+                        ctx.policy,
+                        diagnostics,
+                        "downgraded_anthropic_tool_choice_with_thinking",
+                        "Anthropic 启用扩展思考时不支持 forced tool_choice='required'，已降级为 auto",
+                    )
+                    body["tool_choice"] = {"type": "auto"}
+                else:
+                    body["tool_choice"] = {"type": "any"}
             elif opts.tool_choice == "none":
                 body["tool_choice"] = {"type": "none"}
-            elif isinstance(opts.tool_choice, dict):
+            elif isinstance(opts.tool_choice, Mapping):
                 fn_meta = opts.tool_choice.get("function")
-                if isinstance(fn_meta, dict) and fn_meta.get("name"):
-                    body["tool_choice"] = {"type": "tool", "name": str(fn_meta["name"])}
+                if isinstance(fn_meta, Mapping) and fn_meta.get("name"):
+                    if thinking_on:
+                        _record_diagnostic(
+                            ctx.policy,
+                            diagnostics,
+                            "downgraded_anthropic_tool_choice_with_thinking",
+                            f"Anthropic 启用扩展思考时不支持指定工具 {fn_meta['name']!r}，已降级为 auto",
+                        )
+                        body["tool_choice"] = {"type": "auto"}
+                    else:
+                        body["tool_choice"] = {"type": "tool", "name": str(fn_meta["name"])}
                 else:
-                    body["tool_choice"] = opts.tool_choice
+                    body["tool_choice"] = dict(opts.tool_choice)
 
     if opts.extra_params:
         extra = dict(opts.extra_params)
@@ -880,6 +908,11 @@ def _assemble_google_genai(
         extra = dict(opts.extra_params)
         if thinking_managed and bool(ctx.resolved.compat.get("strip_conflicting_thinking_keys", True)):
             extra = strip_thinking_keys(extra, source=f"model:{ctx.model.id}")
+        extra_gen_cfg = extra.pop("generationConfig", None)
+        if isinstance(extra_gen_cfg, Mapping) and isinstance(body.get("generationConfig"), dict):
+            body["generationConfig"] = {**body["generationConfig"], **dict(extra_gen_cfg)}
+        elif extra_gen_cfg is not None:
+            body["generationConfig"] = extra_gen_cfg
         body.update(extra)
     return body
 

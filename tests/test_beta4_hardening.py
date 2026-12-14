@@ -538,3 +538,241 @@ async def test_b6_rc_llm_fixes_handoff_thinking_streaming_and_router() -> None:
                 client=ac2, provider=oa_provider, model=oa_resp_model, messages=[{"role": "user", "content": "hi"}]
             ):
                 pass
+
+
+async def test_b6_r2_llm_adapters_capabilities_router_fixes(tmp_path: Any) -> None:
+    """验证 b6-r2：HTTP200 内联 error、关闭思考不注预算、能力层优先级、路由覆盖、Gemini ping 与配置/handoff 边界。"""
+    import httpx
+    import pytest
+
+    from tidaltolabs.agent_llm import (
+        DEFAULT_CAPABILITY_REGISTRY,
+        ChatOptions,
+        DecisionQuestion,
+        LlmContentBlock,
+        LlmError,
+        LlmMessage,
+        LlmRouter,
+        ModelCapability,
+        ModelSpec,
+        ProviderConfig,
+        ProviderConfigError,
+        assemble_chat_request,
+        load_config_file,
+        prepare_handoff_messages,
+    )
+    from tidaltolabs.agent_llm.adapters.google_genai import GoogleGenAiAdapter
+    from tidaltolabs.agent_llm.adapters.openai_completions import OpenAiCompletionsAdapter
+
+    # 1. OpenAiCompletionsAdapter 与 GoogleGenAiAdapter 不吞 HTTP 200 内联 error
+    def _mock_client(handler: Any) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    p_ds = ProviderConfig.from_preset("dashscope", api_key="sk-ds")
+    m_qwen = ModelSpec(
+        id="ds/qwen",
+        provider="dashscope",
+        model_name="qwen3-32b",
+        kind="chat",
+        api="openai-completions",
+        compat={"thinking_budget_field": "thinking_budget"},
+    )
+    async with _mock_client(
+        lambda _r: httpx.Response(200, json={"error": {"code": 502, "message": "bad gateway"}})
+    ) as c1:
+        with pytest.raises(LlmError, match="bad gateway"):
+            await OpenAiCompletionsAdapter().complete(
+                client=c1, provider=p_ds, model=m_qwen, messages=[{"role": "user", "content": "hi"}]
+            )
+    async with _mock_client(
+        lambda _r: httpx.Response(200, content=b'data: {"error":{"code":429,"message":"rate limit"}}\n\n')
+    ) as c2:
+        with pytest.raises(LlmError, match="rate limit"):
+            async for _ in OpenAiCompletionsAdapter().stream(
+                client=c2, provider=p_ds, model=m_qwen, messages=[{"role": "user", "content": "hi"}]
+            ):
+                pass
+
+    p_gg = ProviderConfig.from_preset("google", api_key="sk-gg")
+    m_gem = ModelSpec(
+        id="gg/gem", provider="google", model_name="gemini-2.5-pro", kind="chat", api="google-genai"
+    )
+    async with _mock_client(
+        lambda _r: httpx.Response(200, json={"error": {"status": "RESOURCE_EXHAUSTED", "message": "quota"}})
+    ) as c3:
+        with pytest.raises(LlmError, match="quota"):
+            await GoogleGenAiAdapter().complete(
+                client=c3, provider=p_gg, model=m_gem, messages=[{"role": "user", "content": "hi"}]
+            )
+
+    # 2. enable_thinking=False 时绝不注入 thinking_budget_tokens
+    m_vllm = ModelSpec(
+        id="local/qwen",
+        provider="generic",
+        model_name="qwen3-32b",
+        kind="chat",
+        api="openai-completions",
+        compat={"thinking_budget_field": "thinking_token_budget"},
+    )
+    p_gen = ProviderConfig(id="generic", base_url="http://localhost:8000/v1")
+    req_off = assemble_chat_request(
+        provider=p_gen,
+        model=m_vllm,
+        messages=[{"role": "user", "content": "hi"}],
+        options=ChatOptions(enable_thinking=False, thinking_budget_tokens=2048),
+    )
+    assert "thinking_token_budget" not in req_off.body
+
+    # 3. Google GenAI extra_params.generationConfig 浅合并 & Anthropic 思考+tool_choice 降级
+    req_gg = assemble_chat_request(
+        provider=p_gg,
+        model=m_gem,
+        messages=[{"role": "user", "content": "hi"}],
+        options=ChatOptions(max_tokens=1024, extra_params={"generationConfig": {"seed": 7}}),
+    )
+    assert req_gg.body["generationConfig"]["maxOutputTokens"] == 1024
+    assert req_gg.body["generationConfig"]["seed"] == 7
+
+    p_ant = ProviderConfig.from_preset("anthropic", api_key="sk-ant")
+    m_ant = ModelSpec(
+        id="ant/c", provider="anthropic", model_name="claude-3-7-sonnet", kind="chat", api="anthropic-messages"
+    )
+    req_ant = assemble_chat_request(
+        provider=p_ant,
+        model=m_ant,
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}}],
+        options=ChatOptions(enable_thinking=True, tool_choice="required"),
+    )
+    assert req_ant.body["tool_choice"] == {"type": "auto"}
+    assert "downgraded_anthropic_tool_choice_with_thinking" in req_ant.diagnostics
+
+    # 4. 四层优先级：moonshot preset 不覆写 moonshot-v1-8k thinking_toggle="none"，generic preset 自定义行可匹配
+    p_ms = ProviderConfig.from_preset("moonshot", api_key="sk-ms")
+    cap_ms = DEFAULT_CAPABILITY_REGISTRY.resolve(
+        "moonshot-v1-8k",
+        provider_preset=p_ms.preset,
+        preset_compat=ProviderConfig.from_preset("moonshot").default_headers,
+    )
+    from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY
+
+    ms_preset = DEFAULT_PRESET_REGISTRY.get("moonshot")
+    assert ms_preset is not None
+    cap_ms2 = DEFAULT_CAPABILITY_REGISTRY.resolve(
+        "moonshot-v1-8k", provider_preset="moonshot", preset_compat=ms_preset.default_compat
+    )
+    assert cap_ms.thinking_toggle == "none"
+    assert cap_ms2.thinking_toggle == "none"
+
+    from tidaltolabs.agent_llm import ModelCapabilityRegistry
+
+    reg = ModelCapabilityRegistry(
+        (ModelCapability(match="custom-x", kind="exact", provider_preset="generic", context_window=77_000),)
+    )
+    assert reg.resolve("custom-x", provider_preset="generic").context_window == 77_000
+
+    # 5. LlmRouter override > slot > model 统一解析，以及 Gemini /models 探活解析
+    router = LlmRouter.from_dict(
+        {
+            "providers": {
+                "p1": {"preset": "google", "api_key": "k1"},
+            },
+            "models": {
+                "shared": {
+                    "provider": "p1",
+                    "model_name": "gemini-2.5-flash",
+                    "kind": "chat",
+                    "api": "google-genai",
+                    "context_window": 100_000,
+                },
+                "big": {
+                    "provider": "p1",
+                    "model_name": "gemini-2.5-pro",
+                    "kind": "chat",
+                    "api": "google-genai",
+                    "context_window": 500_000,
+                },
+                "dec": {
+                    "provider": "p1",
+                    "model_name": "chat",
+                    "kind": "decision",
+                    "api": "chat-structured-decision",
+                    "compat": {"target_chat_model": "shared"},
+                },
+            },
+            "slots": {
+                "shared": {"kind": "chat", "primary": "shared"},
+                "chat.default": {"kind": "chat", "primary": "shared"},
+                "decision.default": {"kind": "decision", "primary": "dec"},
+            },
+        }
+    )
+    with router.override_slot("shared", "big"):
+        assert router.resolve_context_window("shared") == 500_000
+
+    # 6. ChatStructuredDecisionAdapter 拒绝空回答 JSON {} & Gemini ping /models
+    async def _empty_decision_router_setup() -> None:
+        from tidaltolabs.agent_llm.adapters.chat_decision import ChatStructuredDecisionAdapter
+
+        async with _mock_client(
+            lambda _r: httpx.Response(200, json={"choices": [{"message": {"content": '{"q1": {}}'}}]})
+        ) as c_dec:
+            r_chat = LlmRouter.from_dict(
+                {
+                    "providers": {"p": {"base_url": "http://mock/v1", "api_key": "k"}},
+                    "models": {
+                        "c": {"provider": "p", "model_name": "gpt-4o", "kind": "chat", "api": "openai-completions"},
+                        "d": {
+                            "provider": "p",
+                            "model_name": "d",
+                            "kind": "decision",
+                            "api": "chat-structured-decision",
+                            "compat": {"target_chat_model": "c"},
+                        },
+                    },
+                    "slots": {"decision.default": {"kind": "decision", "primary": "d"}},
+                },
+                http_client=c_dec,
+            )
+            res = await ChatStructuredDecisionAdapter().decide(
+                client=c_dec,
+                provider=r_chat.config.providers["p"],
+                model=r_chat.config.models["d"],
+                state="input",
+                questions={"q1": DecisionQuestion(type="choice", instructions="选", criteria={"a": "A"})},
+                router_resolver=r_chat.chat_by_model,
+            )
+            assert not res.ok and res.error_code == "DECISION_CHAT_INVALID_JSON"
+
+        async with _mock_client(
+            lambda _r: httpx.Response(200, json={"models": [{"name": "models/gemini-2.5-pro"}]})
+        ) as c_ping:
+            r_gem = LlmRouter(router.config, http_client=c_ping)
+            with r_gem.override_slot("shared", "big"):
+                p_gem = await r_gem.ping("shared")
+                assert p_gem.ok and p_gem.model_available and "gemini-2.5-pro" in p_gem.models
+
+    await _empty_decision_router_setup()
+    await router.aclose()
+
+    # 7. prepare_handoff_messages 同步重映射 metadata.thought_signatures
+    long_id = "call_" + ("x" * 80)
+    msgs = prepare_handoff_messages(
+        [
+            LlmMessage(
+                role="assistant",
+                blocks=(LlmContentBlock(type="tool_call", call_id=long_id, name="fn", arguments={}),),
+                metadata={"thought_signatures": {long_id: "sig_abc"}},
+            )
+        ],
+        target_api="google-genai",
+    )
+    new_call_id = msgs[0].blocks[0].call_id
+    assert new_call_id != long_id
+    assert msgs[0].metadata["thought_signatures"][new_call_id] == "sig_abc"
+
+    # 8. config 错误包装 ProviderConfigError
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{broken", encoding="utf-8")
+    with pytest.raises(ProviderConfigError):
+        load_config_file(bad_json)

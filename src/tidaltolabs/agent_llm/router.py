@@ -344,7 +344,7 @@ class RoutedRerankClient:
             except Exception:
                 last_res = RerankResult(ok=False, error_code="RERANK_ADAPTER_EXCEPTION", model=model.model_name)
                 continue
-            if res.ok and not res.fallback_used:
+            if res.ok and (not res.fallback_used or (model.api == "noop" and len(chain) == 1)):
                 return res
             last_res = res
 
@@ -665,17 +665,21 @@ class LlmRouter:
         finally:
             self._slot_overrides.reset(token)
 
+    def _should_use_slot(self, target: str, *, is_slot: bool | None) -> bool:
+        """统一目标解析优先级：override_slot > slot > model（均未命中默认按槽位查失）。"""
+        if is_slot is not None:
+            return is_slot
+        overrides = self._slot_overrides.get()
+        if (overrides and target in overrides) or (target in self._config.slots):
+            return True
+        if target in self._config.models:
+            return False
+        return True
+
     def _resolve_target_pair(self, target: str, *, is_slot: bool | None) -> tuple[ProviderConfig, ModelSpec, bool]:
         """解析目标模型或槽位对应的 ProviderConfig、ModelSpec 及最终 is_slot 判定。"""
         overrides = self._slot_overrides.get()
-        use_slot = (
-            is_slot
-            if is_slot is not None
-            else (
-                target not in self._config.models
-                and (target in self._config.slots or bool(overrides and target in overrides))
-            )
-        )
+        use_slot = self._should_use_slot(target, is_slot=is_slot)
         if use_slot:
             if overrides and target in overrides:
                 model_id = overrides[target]
@@ -837,8 +841,17 @@ class LlmRouter:
         else:
             path = "/models" if base.endswith("/v1") else "/v1/models"
         url = f"{base}{path}"
-        headers = build_request_headers(provider)
+        extra_ping_headers: dict[str, str] = {}
+        if model.api == "anthropic-messages" and not any(
+            k.lower() == "anthropic-version" for k in provider.default_headers
+        ):
+            extra_ping_headers["anthropic-version"] = "2023-06-01"
+        headers = build_request_headers(provider, extra=extra_ping_headers or None)
         params = provider.auth.build_query_params()
+        if (preset.id == "azure" or "openai.azure.com" in base.lower()) and "api-version" not in params:
+            api_ver = str(provider.extra_options.get("api_version") or preset.api_version_default or "2024-10-21")
+            if api_ver:
+                params["api-version"] = api_ver
         eff_timeout = max(0.2, float(timeout_sec)) if timeout_sec is not None else (provider.timeout_ms / 1000.0)
         started = time.monotonic()
         try:
@@ -878,11 +891,20 @@ class LlmRouter:
             )
 
         raw_data = payload.get("data") if isinstance(payload, Mapping) else None
+        raw_gemini_models = payload.get("models") if isinstance(payload, Mapping) else None
         models_list: list[str] = []
         if isinstance(raw_data, list):
             for item in raw_data:
                 if isinstance(item, Mapping) and item.get("id"):
                     models_list.append(str(item["id"]))
+        elif isinstance(raw_gemini_models, list):
+            for item in raw_gemini_models:
+                if isinstance(item, Mapping) and item.get("name"):
+                    raw_name = str(item["name"])
+                    if raw_name.startswith("models/"):
+                        raw_name = raw_name[len("models/") :]
+                    if raw_name:
+                        models_list.append(raw_name)
         models_tuple = tuple(models_list)
         return PingResult(
             ok=True,
@@ -901,15 +923,7 @@ class LlmRouter:
     ) -> PingResult:
         """探测指定槽位主模型或 model_id 的 `/models` 可用性（遵循 override_slot，Fail-Open，绝不泄露凭据）。"""
         overrides = self._slot_overrides.get()
-        use_slot = (
-            is_slot
-            if is_slot is not None
-            else not (
-                target in self._config.models
-                and not (overrides and target in overrides)
-                and target not in self._config.slots
-            )
-        )
+        use_slot = self._should_use_slot(target, is_slot=is_slot)
         if not use_slot:
             model_obj = self._config.models.get(target)
             if model_obj is None or model_obj.provider not in self._config.providers:

@@ -15,6 +15,7 @@ from tidaltolabs.agent_llm.adapters.base import (
     parse_json_object,
     raise_for_http_error,
     raise_for_http_error_async,
+    raise_for_inline_error,
 )
 from tidaltolabs.agent_llm.assembly import (
     DEFAULT_TRANSFORM_REGISTRY,
@@ -101,6 +102,7 @@ class GoogleGenAiAdapter:
             ) as resp:
                 await raise_for_http_error_async(resp, provider.id, model.api)
                 async for _, payload in iter_sse_events(resp):
+                    raise_for_inline_error(payload, provider.id, model.api)
                     if isinstance(payload.get("usageMetadata"), dict):
                         usage = self._extract_usage(payload["usageMetadata"])
                     candidates = payload.get("candidates") or []
@@ -179,6 +181,7 @@ class GoogleGenAiAdapter:
             )
             raise_for_http_error(resp, provider.id, model.api)
             data = parse_json_object(resp, provider.id)
+            raise_for_inline_error(data, provider.id, model.api)
 
         candidates = data.get("candidates") or []
         cand = candidates[0] if candidates else {}

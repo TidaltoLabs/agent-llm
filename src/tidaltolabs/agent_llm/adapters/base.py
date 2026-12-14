@@ -88,6 +88,64 @@ async def raise_for_http_error_async(response: httpx.Response, provider_id: str,
     raise _build_http_error(response, provider_id, api_name, snippet)
 
 
+_RETRYABLE_INLINE_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_RETRYABLE_INLINE_CODES: frozenset[str] = frozenset({
+    "RESOURCE_EXHAUSTED",
+    "UNAVAILABLE",
+    "INTERNAL",
+    "DEADLINE_EXCEEDED",
+    "RATE_LIMIT_EXCEEDED",
+    "SERVER_ERROR",
+    "OVERLOADED",
+    "OVERLOADED_ERROR",
+})
+_NON_RETRYABLE_INLINE_CODES: frozenset[str] = frozenset({
+    "INVALID_ARGUMENT",
+    "INVALID_REQUEST_ERROR",
+    "PERMISSION_DENIED",
+    "UNAUTHENTICATED",
+    "NOT_FOUND",
+    "CONTEXT_LENGTH_EXCEEDED",
+    "CONTENT_FILTER",
+})
+
+
+def raise_for_inline_error(payload: Mapping[str, Any], provider_id: str, api_name: str) -> None:
+    """检查 HTTP 200 响应或 SSE 帧顶层内联 `{"error": ...}` 并映射为结构化 LlmError。"""
+    raw_err = payload.get("error")
+    if not raw_err:
+        return
+    if isinstance(raw_err, Mapping):
+        raw_code = raw_err.get("code")
+        raw_status = raw_err.get("status")
+        raw_type = raw_err.get("type")
+        err_msg = str(
+            raw_err.get("message")
+            or f"供应商 {provider_id}（{api_name}）返回内联错误: {raw_code or raw_status or 'unknown'}"
+        )
+        status_code: int = 502
+        if isinstance(raw_code, int) and not isinstance(raw_code, bool) and 400 <= raw_code < 600:
+            status_code = raw_code
+        elif isinstance(raw_code, str) and raw_code.isdigit() and 400 <= int(raw_code) < 600:
+            status_code = int(raw_code)
+        elif isinstance(raw_type, str) and raw_type.lower() in {"invalid_request_error", "authentication_error"}:
+            status_code = 400 if raw_type.lower() == "invalid_request_error" else 401
+        code_upper = str(raw_code or raw_status or raw_type or "").strip().upper()
+        if code_upper in _NON_RETRYABLE_INLINE_CODES or (400 <= status_code < 500 and status_code not in (408, 429)):
+            retryable = False
+        else:
+            retryable = status_code in _RETRYABLE_INLINE_STATUSES or code_upper in _RETRYABLE_INLINE_CODES or True
+        if code_upper == "RESOURCE_EXHAUSTED" and status_code == 502:
+            status_code = 429
+        err_code = str(raw_code or raw_status or raw_type or "UPSTREAM_INLINE_ERROR")
+    else:
+        err_code = "UPSTREAM_INLINE_ERROR"
+        err_msg = str(raw_err)
+        status_code = 502
+        retryable = True
+    raise LlmError(err_code, err_msg, status_code=status_code, retryable=retryable)
+
+
 @contextlib.contextmanager
 def map_httpx_errors(provider_id: str, model_id: str, *, stream: bool = False) -> Iterator[None]:
     """统一将 httpx 超时/断流/网络异常映射为结构化 LlmError（保持精确错误码与可重试语义）。"""
