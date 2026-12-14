@@ -1,4 +1,4 @@
-"""OpenAI Responses API (`/responses`) 适配器。"""
+"""OpenAI Responses API (`/responses`) 适配器（接入统一装配与标准化响应）。"""
 
 from __future__ import annotations
 
@@ -10,12 +10,17 @@ from typing import Any
 import httpx
 
 from tidaltolabs.agent_llm.adapters.base import (
-    build_request_headers,
     raise_for_http_error,
     raise_for_http_error_async,
 )
+from tidaltolabs.agent_llm.assembly import (
+    DEFAULT_TRANSFORM_REGISTRY,
+    RequestTransformRegistry,
+    assemble_chat_request,
+)
+from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, ModelCapabilityRegistry
 from tidaltolabs.agent_llm.errors import LlmError
-from tidaltolabs.agent_llm.handoff import to_openai_responses_input
+from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
 from tidaltolabs.agent_llm.streaming import iter_sse_events
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
@@ -32,54 +37,16 @@ from tidaltolabs.agent_llm.types import (
 class OpenAiResponsesAdapter:
     """OpenAI `/v1/responses` 流式与非流式适配器。"""
 
-    def _endpoint(self, provider: ProviderConfig, model: ModelSpec) -> str:
-        path = str(model.compat.get("endpoint_path") or "/responses")
-        if not path.startswith("/"):
-            path = f"/{path}"
-        return f"{provider.base_url}{path}"
-
-    def _build_body(
+    def __init__(
         self,
-        model: ModelSpec,
-        messages: Sequence[LlmMessage | Any],
-        tools: Sequence[dict[str, Any]],
-        options: ChatOptions | None,
         *,
-        stream: bool,
-    ) -> dict[str, Any]:
-        opts = options or ChatOptions()
-        instructions, input_items = to_openai_responses_input(messages)
-        body: dict[str, Any] = {
-            "model": model.model_name,
-            "input": input_items,
-            "max_output_tokens": opts.max_tokens or model.max_output_tokens,
-            "stream": stream,
-        }
-        if instructions:
-            body["instructions"] = instructions
-        if opts.temperature is not None:
-            body["temperature"] = opts.temperature
-        if opts.top_p is not None:
-            body["top_p"] = opts.top_p
-        if opts.reasoning_effort:
-            body["reasoning"] = {"effort": opts.reasoning_effort}
-        if tools:
-            mapped_tools: list[dict[str, Any]] = []
-            for t in tools:
-                raw_fn = t.get("function")
-                fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else t
-                mapped_tools.append({
-                    "type": "function",
-                    "name": fn.get("name"),
-                    "description": fn.get("description", ""),
-                    "parameters": fn.get("parameters", {}),
-                })
-            body["tools"] = mapped_tools
-            if opts.tool_choice is not None:
-                body["tool_choice"] = opts.tool_choice
-        if opts.extra_params:
-            body.update(opts.extra_params)
-        return body
+        capability_registry: ModelCapabilityRegistry | None = None,
+        preset_registry: ProviderPresetRegistry | None = None,
+        transform_registry: RequestTransformRegistry | None = None,
+    ) -> None:
+        self._capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
+        self._preset_registry = preset_registry or DEFAULT_PRESET_REGISTRY
+        self._transform_registry = transform_registry or DEFAULT_TRANSFORM_REGISTRY
 
     @staticmethod
     def _extract_usage(raw: dict[str, Any] | None) -> TokenUsage:
@@ -91,11 +58,18 @@ class OpenAiResponsesAdapter:
         details = raw.get("input_tokens_details")
         cached = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
         cached = max(0, min(cached, prompt_tokens)) if prompt_tokens > 0 else max(0, cached)
+        out_details = raw.get("output_tokens_details")
+        reasoning_tokens = (
+            int(out_details.get("reasoning_tokens") or 0)
+            if isinstance(out_details, dict)
+            else 0
+        )
         return TokenUsage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             cached_tokens=cached,
+            reasoning_tokens=max(0, reasoning_tokens),
         )
 
     @staticmethod
@@ -123,10 +97,17 @@ class OpenAiResponsesAdapter:
         options: ChatOptions | None = None,
     ) -> AsyncIterator[ChatStreamChunk]:
         started = time.monotonic()
-        url = self._endpoint(provider, model)
-        headers = build_request_headers(provider)
-        params = provider.auth.build_query_params()
-        body = self._build_body(model, messages, tools, options, stream=True)
+        assembled = assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=messages,
+            tools=tools,
+            options=options,
+            stream=True,
+            capability_registry=self._capability_registry,
+            preset_registry=self._preset_registry,
+            transform_registry=self._transform_registry,
+        )
         usage = TokenUsage()
         tool_calls: list[ToolCall] = []
         finish_reason_override: str | None = None
@@ -134,10 +115,10 @@ class OpenAiResponsesAdapter:
         try:
             async with client.stream(
                 "POST",
-                url,
-                headers=headers,
-                params=params,
-                json=body,
+                assembled.url,
+                headers=assembled.headers,
+                params=assembled.params,
+                json=assembled.body,
                 timeout=provider.timeout_ms / 1000.0,
             ) as resp:
                 await raise_for_http_error_async(resp, provider.id, model.api)
@@ -177,6 +158,13 @@ class OpenAiResponsesAdapter:
                             )
         except httpx.TimeoutException as exc:
             raise LlmError("LLM_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
+        except httpx.StreamError as exc:
+            raise LlmError(
+                "LLM_STREAM_ERROR",
+                f"读取 {provider.id} 流式响应中断: {exc}",
+                status_code=503,
+                retryable=True,
+            ) from exc
         except httpx.RequestError as exc:
             raise LlmError(
                 "LLM_NETWORK_ERROR",
@@ -204,23 +192,37 @@ class OpenAiResponsesAdapter:
         options: ChatOptions | None = None,
     ) -> ChatResponse:
         started = time.monotonic()
-        url = self._endpoint(provider, model)
-        headers = build_request_headers(provider)
-        params = provider.auth.build_query_params()
-        body = self._build_body(model, messages, tools, options, stream=False)
+        assembled = assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=messages,
+            tools=tools,
+            options=options,
+            stream=False,
+            capability_registry=self._capability_registry,
+            preset_registry=self._preset_registry,
+            transform_registry=self._transform_registry,
+        )
 
         try:
             resp = await client.post(
-                url,
-                headers=headers,
-                params=params,
-                json=body,
+                assembled.url,
+                headers=assembled.headers,
+                params=assembled.params,
+                json=assembled.body,
                 timeout=provider.timeout_ms / 1000.0,
             )
             raise_for_http_error(resp, provider.id, model.api)
             data = resp.json()
         except httpx.TimeoutException as exc:
             raise LlmError("LLM_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
+        except httpx.StreamError as exc:
+            raise LlmError(
+                "LLM_STREAM_ERROR",
+                f"读取 {provider.id} 响应流中断: {exc}",
+                status_code=503,
+                retryable=True,
+            ) from exc
         except httpx.RequestError as exc:
             raise LlmError(
                 "LLM_NETWORK_ERROR",
@@ -228,8 +230,24 @@ class OpenAiResponsesAdapter:
                 status_code=503,
                 retryable=True,
             ) from exc
+        except ValueError as exc:
+            raise LlmError(
+                "LLM_INVALID_JSON",
+                f"{provider.id} 返回非合法 JSON 响应体: {exc}",
+                status_code=502,
+                retryable=True,
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise LlmError(
+                "LLM_INVALID_JSON",
+                f"{provider.id} 返回非 JSON 对象响应体: {type(data).__name__}",
+                status_code=502,
+                retryable=True,
+            )
 
         texts: list[str] = []
+        thinkings: list[str] = []
         tcs: list[ToolCall] = []
         for item in data.get("output") or ():
             itype = item.get("type")
@@ -237,6 +255,10 @@ class OpenAiResponsesAdapter:
                 for part in item.get("content") or ():
                     if part.get("type") == "output_text":
                         texts.append(str(part.get("text") or ""))
+            elif itype == "reasoning":
+                for part in item.get("summary") or ():
+                    if isinstance(part, dict) and part.get("text"):
+                        thinkings.append(str(part["text"]))
             elif itype == "function_call":
                 raw_args = str(item.get("arguments") or "")
                 tcs.append(
@@ -250,11 +272,14 @@ class OpenAiResponsesAdapter:
 
         return ChatResponse(
             content="".join(texts),
+            thinking="\n".join(thinkings),
             tool_calls=tuple(tcs),
             finish_reason=self._resolve_finish_reason(data, tcs),
             model=str(data.get("model") or model.model_name),
             usage=self._extract_usage(data.get("usage")),
             latency_ms=int((time.monotonic() - started) * 1000),
+            api=model.api,
+            diagnostics=assembled.diagnostics,
         )
 
 

@@ -1,4 +1,4 @@
-"""Google Gemini (`generateContent` / `streamGenerateContent`) 适配器。"""
+"""Google Gemini (`generateContent` / `streamGenerateContent`) 适配器（接入统一装配与 thoughtSignature 保真）。"""
 
 from __future__ import annotations
 
@@ -10,12 +10,17 @@ from typing import Any
 import httpx
 
 from tidaltolabs.agent_llm.adapters.base import (
-    build_request_headers,
     raise_for_http_error,
     raise_for_http_error_async,
 )
+from tidaltolabs.agent_llm.assembly import (
+    DEFAULT_TRANSFORM_REGISTRY,
+    RequestTransformRegistry,
+    assemble_chat_request,
+)
+from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, ModelCapabilityRegistry
 from tidaltolabs.agent_llm.errors import LlmError
-from tidaltolabs.agent_llm.handoff import to_google_genai_contents
+from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
 from tidaltolabs.agent_llm.streaming import iter_sse_events
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
@@ -32,53 +37,16 @@ from tidaltolabs.agent_llm.types import (
 class GoogleGenAiAdapter:
     """Google Gemini / Vertex `generateContent` 流式与非流式适配器。"""
 
-    def _endpoint(self, provider: ProviderConfig, model: ModelSpec, *, stream: bool) -> str:
-        action = "streamGenerateContent" if stream else "generateContent"
-        return f"{provider.base_url}/models/{model.model_name}:{action}"
-
-    def _build_body(
+    def __init__(
         self,
-        model: ModelSpec,
-        messages: Sequence[LlmMessage | Any],
-        tools: Sequence[dict[str, Any]],
-        options: ChatOptions | None,
-    ) -> dict[str, Any]:
-        opts = options or ChatOptions()
-        sys_inst, contents = to_google_genai_contents(messages)
-        gen_cfg: dict[str, Any] = {"maxOutputTokens": opts.max_tokens or model.max_output_tokens}
-        if opts.temperature is not None:
-            gen_cfg["temperature"] = opts.temperature
-        if opts.top_p is not None:
-            gen_cfg["topP"] = opts.top_p
-        if opts.enable_thinking is not None or opts.thinking_budget_tokens is not None:
-            thinking_cfg: dict[str, Any] = {}
-            if opts.enable_thinking is False:
-                thinking_cfg["includeThoughts"] = False
-                thinking_cfg["thinkingBudget"] = 0
-            else:
-                thinking_cfg["includeThoughts"] = True
-                if opts.thinking_budget_tokens is not None:
-                    thinking_cfg["thinkingBudget"] = int(opts.thinking_budget_tokens)
-            gen_cfg["thinkingConfig"] = thinking_cfg
-
-        body: dict[str, Any] = {
-            "contents": contents,
-            "generationConfig": gen_cfg,
-        }
-        if sys_inst is not None:
-            body["systemInstruction"] = sys_inst
-        if tools:
-            decls = []
-            for t in tools:
-                raw_fn = t.get("function")
-                fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else t
-                decls.append({
-                    "name": fn.get("name"),
-                    "description": fn.get("description", ""),
-                    "parameters": fn.get("parameters", {"type": "object", "properties": {}}),
-                })
-            body["tools"] = [{"functionDeclarations": decls}]
-        return body
+        *,
+        capability_registry: ModelCapabilityRegistry | None = None,
+        preset_registry: ProviderPresetRegistry | None = None,
+        transform_registry: RequestTransformRegistry | None = None,
+    ) -> None:
+        self._capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
+        self._preset_registry = preset_registry or DEFAULT_PRESET_REGISTRY
+        self._transform_registry = transform_registry or DEFAULT_TRANSFORM_REGISTRY
 
     @staticmethod
     def _extract_usage(meta: dict[str, Any] | None) -> TokenUsage:
@@ -89,6 +57,7 @@ class GoogleGenAiAdapter:
             completion_tokens=int(meta.get("candidatesTokenCount") or 0),
             total_tokens=int(meta.get("totalTokenCount") or 0),
             cached_tokens=int(meta.get("cachedContentTokenCount") or 0),
+            reasoning_tokens=int(meta.get("thoughtsTokenCount") or 0),
         )
 
     async def stream(
@@ -102,21 +71,30 @@ class GoogleGenAiAdapter:
         options: ChatOptions | None = None,
     ) -> AsyncIterator[ChatStreamChunk]:
         started = time.monotonic()
-        url = self._endpoint(provider, model, stream=True)
-        headers = build_request_headers(provider)
-        params = {**provider.auth.build_query_params(), "alt": "sse"}
-        body = self._build_body(model, messages, tools, options)
+        assembled = assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=messages,
+            tools=tools,
+            options=options,
+            stream=True,
+            capability_registry=self._capability_registry,
+            preset_registry=self._preset_registry,
+            transform_registry=self._transform_registry,
+        )
         usage = TokenUsage()
         tool_calls: list[ToolCall] = []
+        thought_sigs: dict[str, str] = {}
+        thinking_sig: str | None = None
         finish_reason = "stop"
 
         try:
             async with client.stream(
                 "POST",
-                url,
-                headers=headers,
-                params=params,
-                json=body,
+                assembled.url,
+                headers=assembled.headers,
+                params=assembled.params,
+                json=assembled.body,
                 timeout=provider.timeout_ms / 1000.0,
             ) as resp:
                 await raise_for_http_error_async(resp, provider.id, model.api)
@@ -131,17 +109,25 @@ class GoogleGenAiAdapter:
                         finish_reason = str(cand["finishReason"]).lower()
                     content = cand.get("content") or {}
                     for part in content.get("parts") or ():
-                        if "text" in part and part["text"]:
-                            if part.get("thought"):
-                                yield ChatStreamChunk(kind="thinking_delta", delta=str(part["text"]))
-                            else:
-                                yield ChatStreamChunk(kind="content_delta", delta=str(part["text"]))
+                        if "text" in part:
+                            sig = part.get("thoughtSignature")
+                            if isinstance(sig, str) and sig:
+                                thinking_sig = sig
+                            if part["text"]:
+                                if part.get("thought"):
+                                    yield ChatStreamChunk(kind="thinking_delta", delta=str(part["text"]))
+                                else:
+                                    yield ChatStreamChunk(kind="content_delta", delta=str(part["text"]))
                         elif "functionCall" in part:
                             fc = part["functionCall"]
                             args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                            call_id = f"call_{len(tool_calls)}"
+                            sig = part.get("thoughtSignature")
+                            if isinstance(sig, str) and sig:
+                                thought_sigs[call_id] = sig
                             tool_calls.append(
                                 ToolCall(
-                                    id=f"call_{len(tool_calls)}",
+                                    id=call_id,
                                     name=str(fc.get("name") or ""),
                                     arguments=args,
                                     raw_arguments=json.dumps(args, ensure_ascii=False),
@@ -149,6 +135,13 @@ class GoogleGenAiAdapter:
                             )
         except httpx.TimeoutException as exc:
             raise LlmError("LLM_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
+        except httpx.StreamError as exc:
+            raise LlmError(
+                "LLM_STREAM_ERROR",
+                f"读取 {provider.id} 流式响应中断: {exc}",
+                status_code=503,
+                retryable=True,
+            ) from exc
         except httpx.RequestError as exc:
             raise LlmError(
                 "LLM_NETWORK_ERROR",
@@ -163,6 +156,8 @@ class GoogleGenAiAdapter:
             finish_reason=finish_reason,
             usage=usage,
             latency_ms=int((time.monotonic() - started) * 1000),
+            thinking_signature=thinking_sig,
+            thought_signatures=thought_sigs,
         )
 
     async def complete(
@@ -176,23 +171,37 @@ class GoogleGenAiAdapter:
         options: ChatOptions | None = None,
     ) -> ChatResponse:
         started = time.monotonic()
-        url = self._endpoint(provider, model, stream=False)
-        headers = build_request_headers(provider)
-        params = provider.auth.build_query_params()
-        body = self._build_body(model, messages, tools, options)
+        assembled = assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=messages,
+            tools=tools,
+            options=options,
+            stream=False,
+            capability_registry=self._capability_registry,
+            preset_registry=self._preset_registry,
+            transform_registry=self._transform_registry,
+        )
 
         try:
             resp = await client.post(
-                url,
-                headers=headers,
-                params=params,
-                json=body,
+                assembled.url,
+                headers=assembled.headers,
+                params=assembled.params,
+                json=assembled.body,
                 timeout=provider.timeout_ms / 1000.0,
             )
             raise_for_http_error(resp, provider.id, model.api)
             data = resp.json()
         except httpx.TimeoutException as exc:
             raise LlmError("LLM_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
+        except httpx.StreamError as exc:
+            raise LlmError(
+                "LLM_STREAM_ERROR",
+                f"读取 {provider.id} 响应流中断: {exc}",
+                status_code=503,
+                retryable=True,
+            ) from exc
         except httpx.RequestError as exc:
             raise LlmError(
                 "LLM_NETWORK_ERROR",
@@ -200,14 +209,34 @@ class GoogleGenAiAdapter:
                 status_code=503,
                 retryable=True,
             ) from exc
+        except ValueError as exc:
+            raise LlmError(
+                "LLM_INVALID_JSON",
+                f"{provider.id} 返回非合法 JSON 响应体: {exc}",
+                status_code=502,
+                retryable=True,
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise LlmError(
+                "LLM_INVALID_JSON",
+                f"{provider.id} 返回非 JSON 对象响应体: {type(data).__name__}",
+                status_code=502,
+                retryable=True,
+            )
 
         candidates = data.get("candidates") or []
         cand = candidates[0] if candidates else {}
         texts: list[str] = []
         thinkings: list[str] = []
         tcs: list[ToolCall] = []
+        thought_sigs: dict[str, str] = {}
+        thinking_sig: str | None = None
         for part in (cand.get("content") or {}).get("parts") or ():
             if "text" in part:
+                sig = part.get("thoughtSignature")
+                if isinstance(sig, str) and sig:
+                    thinking_sig = sig
                 if part.get("thought"):
                     thinkings.append(str(part["text"] or ""))
                 else:
@@ -215,9 +244,13 @@ class GoogleGenAiAdapter:
             elif "functionCall" in part:
                 fc = part["functionCall"]
                 args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                call_id = f"call_{len(tcs)}"
+                sig = part.get("thoughtSignature")
+                if isinstance(sig, str) and sig:
+                    thought_sigs[call_id] = sig
                 tcs.append(
                     ToolCall(
-                        id=f"call_{len(tcs)}",
+                        id=call_id,
                         name=str(fc.get("name") or ""),
                         arguments=args,
                         raw_arguments=json.dumps(args, ensure_ascii=False),
@@ -232,4 +265,8 @@ class GoogleGenAiAdapter:
             model=model.model_name,
             usage=self._extract_usage(data.get("usageMetadata")),
             latency_ms=int((time.monotonic() - started) * 1000),
+            thinking_signature=thinking_sig,
+            thought_signatures=thought_sigs,
+            api=model.api,
+            diagnostics=assembled.diagnostics,
         )

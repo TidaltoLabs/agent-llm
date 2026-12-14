@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [1.0.0-beta.5] - Unreleased
+
+### 新增与架构升级
+- **双正交注册表与四层确定性解析（`presets.py` / `capabilities.py`）**：
+  - 新增 `ProviderPreset` / `ProviderPresetRegistry` / `DEFAULT_PRESET_REGISTRY`，内置 16 个中/英文主流网关预设（`openai`、`anthropic`、`google`、`openrouter`、`azure`、`ollama`、`vllm`、`sglang`、`deepseek`、`dashscope`、`zhipu`、`moonshot`、`minimax`、`volcengine`、`siliconflow`、`generic`）及 `ProviderConfig.from_preset()`；
+  - 升级 `ModelCapabilityRegistry.resolve()` 实现 `API 基线 -> 通用模型规则 -> 预设×模型特化规则 -> 显式 ModelSpec.compat` 四层叠加覆盖，扩展 `DEFAULT_MODEL_CAPABILITIES`（覆盖 GPT-4o/5/o3、Claude 3.7/4、Gemini 2.5/3、DeepSeek R1/V3.2、Qwen 2.5/3/Plus/Max、GLM-4.5/5、Kimi K2.5、MiniMax M2、Doubao 1.5 等），严守通用 `qwen` 的 `qwen_chat_template` + `reasoning_content` 与未知模型 `32_000` 窗口兜底；
+- **五步统一请求装配引擎（`assembly.py`）与跨协议标准化适配（`adapters/` / `handoff.py` / `types.py`）**：
+  - 新增 `assemble_chat_request()`、`prepare_messages_for_target()`、`RequestTransform` / `RequestTransformRegistry`（内置 `kimi_named_tool_choice`、`glm_disable_thinking_fallback`、`azure_deployment_url`），支持分级参数治理（`UnsupportedParamPolicy`：`warn` / `drop` / `raise`）与未知模型按原生 Wire API 零污染兜底发送；
+  - 新增 `NormalizedFinishReason`（`normalize_finish_reason()`）、`TokenUsage.reasoning_tokens`、`ChatResponse.to_assistant_message()` 与 `thinking_signature` / `thought_signatures` 双向保真与跨模型安全剥离；
+  - `LlmRouter` 新增 `explain_model()` 与 `assemble_chat_request()` 零网络干跑自证入口。
+
 ## [1.0.0-beta.4] - 2026-12-13
 
 ### 修复与加固

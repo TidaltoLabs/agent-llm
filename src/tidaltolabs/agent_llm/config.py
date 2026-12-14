@@ -13,6 +13,7 @@ from typing import Any, Protocol
 import yaml
 
 from tidaltolabs.agent_llm.errors import ProviderConfigError
+from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY
 from tidaltolabs.agent_llm.types import (
     AuthConfig,
     LlmKitConfig,
@@ -81,24 +82,41 @@ def parse_config_dict(
 
     providers: dict[str, ProviderConfig] = {}
     for p_item in _normalize_named_entries(resolved.get("providers"), section_name="providers"):
-        if not isinstance(p_item, Mapping) or not p_item.get("id") or not p_item.get("base_url"):
-            raise ProviderConfigError("provider 配置必须包含 id 与 base_url")
+        if not isinstance(p_item, Mapping) or not p_item.get("id"):
+            raise ProviderConfigError("provider 配置必须包含 id")
+        raw_preset_id = p_item.get("preset")
+        preset_obj = DEFAULT_PRESET_REGISTRY.get(str(raw_preset_id)) if raw_preset_id else None
+        raw_base_url = p_item.get("base_url") or (preset_obj.default_base_url if preset_obj else "")
+        if not raw_base_url:
+            raise ProviderConfigError("provider 配置必须包含 id 与 base_url（或包含默认地址的有效 preset）")
         auth_raw = p_item.get("auth") or {}
+        default_auth_type = preset_obj.default_auth_type if preset_obj else "bearer"
+        default_header_name = preset_obj.default_auth_header if preset_obj else "Authorization"
+        default_query_param = preset_obj.default_query_param if preset_obj else "key"
         auth = AuthConfig(
-            type=auth_raw.get("type", "bearer"),
-            token=str(auth_raw.get("token") or ""),
-            header_name=str(auth_raw.get("header_name") or "Authorization"),
-            query_param=str(auth_raw.get("query_param") or "key"),
+            type=auth_raw.get("type", default_auth_type),
+            token=str(auth_raw.get("token") or p_item.get("api_key") or ""),
+            header_name=str(auth_raw.get("header_name") or default_header_name),
+            query_param=str(auth_raw.get("query_param") or default_query_param),
         )
+        headers: dict[str, str] = dict(preset_obj.default_headers) if preset_obj else {}
+        headers.update({str(k): str(v) for k, v in (p_item.get("default_headers") or {}).items()})
+        extra_opts = dict(p_item.get("extra_options") or {})
+        if p_item.get("api_version"):
+            extra_opts.setdefault("api_version", str(p_item["api_version"]))
+        elif preset_obj and preset_obj.api_version_default:
+            extra_opts.setdefault("api_version", preset_obj.api_version_default)
         pid = str(p_item["id"])
         providers[pid] = ProviderConfig(
             id=pid,
-            base_url=str(p_item["base_url"]).rstrip("/"),
+            base_url=str(raw_base_url).rstrip("/"),
             auth=auth,
             timeout_ms=int(p_item.get("timeout_ms", 60_000)),
             max_retries=int(p_item.get("max_retries", 1)),
-            default_headers={str(k): str(v) for k, v in (p_item.get("default_headers") or {}).items()},
+            default_headers=headers,
             proxy_url=p_item.get("proxy_url"),
+            preset=str(raw_preset_id).strip().lower() if raw_preset_id else None,
+            extra_options=extra_opts,
         )
 
     models: dict[str, ModelSpec] = {}
@@ -117,12 +135,17 @@ def parse_config_dict(
             raw_compat.setdefault("context_window", int(m_item["context_window"]))
         if "max_output_tokens" in m_item and m_item["max_output_tokens"] is not None:
             raw_compat.setdefault("max_output_tokens", int(m_item["max_output_tokens"]))
+        provider_obj = providers[provider_id]
+        preset_for_model = DEFAULT_PRESET_REGISTRY.get(provider_obj.preset) if provider_obj.preset else None
+        raw_api = m_item.get("api") or (preset_for_model.default_api if preset_for_model and kind == "chat" else "")
+        if not raw_api:
+            raise ProviderConfigError(f"模型 {mid} 必须声明 api 协议")
         models[mid] = ModelSpec(
             id=mid,
             provider=provider_id,
             model_name=str(m_item.get("model_name") or mid.split("/", 1)[-1]),
             kind=kind,
-            api=str(m_item["api"]),
+            api=str(raw_api),
             context_window=int(m_item.get("context_window", 128_000)),
             max_output_tokens=int(m_item.get("max_output_tokens", 16_384)),
             capabilities={str(k): bool(v) for k, v in (m_item.get("capabilities") or {}).items()},

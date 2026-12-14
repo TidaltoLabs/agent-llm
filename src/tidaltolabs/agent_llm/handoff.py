@@ -134,19 +134,30 @@ def prepare_handoff_messages(
     return out
 
 
-def to_openai_completions_messages(messages: Sequence[LlmMessage | Any]) -> list[dict[str, Any]]:
-    """转换为 OpenAI Chat Completions 消息列表（支持 text / image / audio / file 多模态）。"""
+def to_openai_completions_messages(
+    messages: Sequence[LlmMessage | Any],
+    *,
+    use_developer_role: bool = False,
+    flatten_text_content_list: bool = False,
+    non_null_assistant_content: bool = False,
+    include_reasoning_content: bool = False,
+    include_tool_result_name: bool = False,
+) -> list[dict[str, Any]]:
+    """转换为 OpenAI Chat Completions 消息列表（支持 developer 角色、tool-loop 推理回传与多模态）。"""
     out: list[dict[str, Any]] = []
     for raw in messages:
         msg = coerce_llm_message(raw)
         if msg.role == "tool":
             for b in msg.blocks:
                 if b.type == "tool_result":
-                    out.append({
+                    tool_msg: dict[str, Any] = {
                         "role": "tool",
                         "tool_call_id": b.call_id,
                         "content": b.content,
-                    })
+                    }
+                    if include_tool_result_name and b.name:
+                        tool_msg["name"] = b.name
+                    out.append(tool_msg)
             if not any(b.type == "tool_result" for b in msg.blocks):
                 out.append({"role": "tool", "content": msg.plain_text()})
             continue
@@ -198,13 +209,21 @@ def to_openai_completions_messages(messages: Sequence[LlmMessage | Any]) -> list
                     },
                 })
 
-        item: dict[str, Any] = {"role": msg.role}
-        if has_multimodal:
+        role_out = "developer" if (use_developer_role and msg.role == "system") else msg.role
+        item: dict[str, Any] = {"role": role_out}
+        if has_multimodal and not flatten_text_content_list:
             item["content"] = content_parts
         else:
             joined = "".join(text_parts)
-            item["content"] = joined if joined or not tool_calls else ""
-        if msg.role == "assistant" and thinking_parts and msg.metadata.get("preserve_thinking"):
+            if joined:
+                item["content"] = joined
+            elif tool_calls and not non_null_assistant_content:
+                item["content"] = None
+            else:
+                item["content"] = ""
+        if msg.role == "assistant" and thinking_parts and (
+            include_reasoning_content or msg.metadata.get("preserve_thinking")
+        ):
             item["reasoning_content"] = "\n".join(thinking_parts)
         if tool_calls:
             item["tool_calls"] = tool_calls
@@ -351,13 +370,17 @@ def to_anthropic_messages(
             system_payload = [{"type": "text", "text": joined_sys, "cache_control": {"type": "ephemeral"}}]
         else:
             system_payload = joined_sys
+    if enable_cache_control and out:
+        last_content = out[-1].get("content")
+        if isinstance(last_content, list) and last_content and isinstance(last_content[-1], dict):
+            last_content[-1]["cache_control"] = {"type": "ephemeral"}
     return system_payload, out
 
 
 def to_google_genai_contents(
     messages: Sequence[LlmMessage | Any],
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """转换为 Google Gemini `generateContent` 的 `(systemInstruction, contents)`（支持多模态）。"""
+    """转换为 Google Gemini `generateContent` 的 `(systemInstruction, contents)`（支持多模态与 thoughtSignature）。"""
     system_texts: list[str] = []
     contents: list[dict[str, Any]] = []
     for raw in messages:
@@ -366,13 +389,19 @@ def to_google_genai_contents(
             system_texts.append(msg.plain_text())
             continue
 
+        thought_sigs = msg.metadata.get("thought_signatures")
+        sig_map = thought_sigs if isinstance(thought_sigs, dict) else {}
         parts: list[dict[str, Any]] = []
         role = "model" if msg.role == "assistant" else "user"
         for b in msg.blocks:
             if b.type == "text" and b.text:
                 parts.append({"text": b.text})
             elif b.type == "tool_call":
-                parts.append({"functionCall": {"name": b.name, "args": b.arguments}})
+                part: dict[str, Any] = {"functionCall": {"name": b.name, "args": b.arguments}}
+                sig = b.signature or sig_map.get(b.call_id)
+                if isinstance(sig, str) and sig:
+                    part["thoughtSignature"] = sig
+                parts.append(part)
             elif b.type == "tool_result":
                 parts.append({
                     "functionResponse": {

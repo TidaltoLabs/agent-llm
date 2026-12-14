@@ -2,13 +2,37 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 ModelKind = Literal["chat", "decision", "embedding", "rerank"]
 AuthType = Literal["none", "bearer", "header", "query"]
 MessageRole = Literal["system", "user", "assistant", "tool"]
+UnsupportedParamPolicy = Literal["warn", "drop", "raise"]
+NormalizedFinishReason = Literal["stop", "tool_calls", "length", "content_filter", "unknown"]
+
+
+def normalize_finish_reason(
+    raw: str | None,
+    *,
+    has_tool_calls: bool = False,
+) -> NormalizedFinishReason:
+    """将各主流协议的结束原因归一化为统一枚举（不影响原 finish_reason 透传）。"""
+    text = (raw or "").strip().lower()
+    if text in {"tool_calls", "tool_use", "function_call"}:
+        return "tool_calls"
+    if text in {"length", "max_tokens", "max_output_tokens"}:
+        return "length"
+    if text in {"content_filter", "safety", "recitation", "refusal", "blocklist", "prohibited_content", "spii"}:
+        return "content_filter"
+    if has_tool_calls and text in {"", "stop", "end_turn"}:
+        return "tool_calls"
+    if text in {"stop", "end_turn", "stop_sequence", "completed"}:
+        return "stop"
+    if not text:
+        return "stop"
+    return "unknown"
 
 
 @dataclass(frozen=True)
@@ -52,29 +76,91 @@ class ProviderConfig:
     max_retries: int = 1
     default_headers: dict[str, str] = field(default_factory=dict)
     proxy_url: str | None = None
+    preset: str | None = None
+    extra_options: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_preset(
+        cls,
+        preset_id: str,
+        *,
+        api_key: str = "",
+        id: str | None = None,
+        base_url: str | None = None,
+        timeout_ms: int = 60_000,
+        max_retries: int = 1,
+        default_headers: Mapping[str, str] | None = None,
+        proxy_url: str | None = None,
+        api_version: str | None = None,
+    ) -> ProviderConfig:
+        """从内置或扩展网关预设快速构造标准 ProviderConfig。"""
+        from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY
+
+        preset = DEFAULT_PRESET_REGISTRY.get(preset_id)
+        if preset is None:
+            from tidaltolabs.agent_llm.errors import ProviderConfigError
+
+            raise ProviderConfigError(f"未找到名为 {preset_id!r} 的网关预设")
+        return preset.build_provider(
+            api_key=api_key,
+            id=id,
+            base_url=base_url,
+            timeout_ms=timeout_ms,
+            max_retries=max_retries,
+            default_headers=default_headers,
+            proxy_url=proxy_url,
+            api_version=api_version,
+        )
 
 
 @dataclass(frozen=True)
 class ChatCompat:
     """对话模型协议兼容声明，消除不同供应商微差异。"""
 
-    reasoning_extract: Literal["auto", "reasoning_content", "reasoning", "think_tag", "none"] = "auto"
+    reasoning_extract: Literal["auto", "reasoning_content", "reasoning", "both", "think_tag", "none"] = "auto"
     thinking_control: Literal[
         "auto",
         "none",
         "deepseek_thinking",
         "qwen_vllm",
         "qwen_chat_template",
+        "dashscope",
+        "zai",
+        "volcengine",
+        "minimax",
+        "openrouter",
+        "ollama",
         "openai_effort",
         "anthropic_budget",
         "gemini_budget",
     ] = "auto"
+    thinking_budget_field: Literal[
+        "none",
+        "thinking_token_budget",
+        "thinking_budget",
+        "thinking_budget_tokens",
+    ] = "none"
     cache_strategy: Literal["none", "prefix_append_only", "anthropic_cache_control"] = "prefix_append_only"
     max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     supports_strict_tools: bool = True
+    supports_developer_role: bool = False
+    supports_usage_in_streaming: bool = True
+    supports_top_k: bool | None = None
+    supports_presence_penalty: bool = True
+    supports_temperature_with_thinking: bool = True
+    mutually_exclusive_temp_top_p: bool = False
+    min_temperature: float | None = None
+    max_temperature: float | None = None
+    flatten_text_content_list: bool = False
+    requires_non_null_assistant_content: bool = False
+    requires_reasoning_content_in_tool_loop: bool = False
+    requires_tool_result_name: bool = False
+    zai_tool_stream: bool = False
+    drop_cache_control: bool = True
     endpoint_path: str | None = None
     reasoning_fallback_into_content: bool | None = None
     strip_conflicting_thinking_keys: bool = True
+    unsupported_param_policy: UnsupportedParamPolicy = "warn"
 
 
 @dataclass(frozen=True)
@@ -207,6 +293,7 @@ class TokenUsage:
     completion_tokens: int = 0
     total_tokens: int = 0
     cached_tokens: int = 0
+    reasoning_tokens: int = 0
 
     @property
     def cache_hit_pct(self) -> float | None:
@@ -229,8 +316,11 @@ class ChatOptions:
     top_k: int | None = None
     presence_penalty: float | None = None
     max_tokens: int | None = None
+    stop: Sequence[str] | None = None
     tool_choice: str | dict[str, Any] | None = None
     response_format: dict[str, Any] | None = None
+    clear_thinking: bool | None = None
+    unsupported_param_policy: UnsupportedParamPolicy | None = None
     extra_params: dict[str, Any] = field(default_factory=dict)
 
 
@@ -244,6 +334,13 @@ class ChatStreamChunk:
     finish_reason: str | None = None
     usage: TokenUsage | None = None
     latency_ms: int = 0
+    thinking_signature: str | None = None
+    thought_signatures: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def normalized_finish_reason(self) -> NormalizedFinishReason:
+        """返回跨协议统一的标准化结束原因。"""
+        return normalize_finish_reason(self.finish_reason, has_tool_calls=bool(self.tool_calls))
 
 
 @dataclass(frozen=True)
@@ -257,6 +354,56 @@ class ChatResponse:
     model: str = ""
     usage: TokenUsage = field(default_factory=TokenUsage)
     latency_ms: int = 0
+    thinking_signature: str | None = None
+    thought_signatures: dict[str, str] = field(default_factory=dict)
+    api: str = ""
+    diagnostics: tuple[str, ...] = ()
+
+    @property
+    def normalized_finish_reason(self) -> NormalizedFinishReason:
+        """返回跨协议统一的标准化结束原因。"""
+        return normalize_finish_reason(self.finish_reason, has_tool_calls=bool(self.tool_calls))
+
+    def to_assistant_message(
+        self,
+        *,
+        model_name: str | None = None,
+        api: str | None = None,
+    ) -> LlmMessage:
+        """将响应转化为带来源元数据的标准 LlmMessage，用于多轮对话与跨模型安全重放。"""
+        blocks: list[LlmContentBlock] = []
+        if self.thinking or self.thinking_signature:
+            blocks.append(
+                LlmContentBlock(
+                    type="thinking",
+                    thinking=self.thinking,
+                    signature=self.thinking_signature,
+                )
+            )
+        if self.content:
+            blocks.append(LlmContentBlock(type="text", text=self.content))
+        for tc in self.tool_calls:
+            blocks.append(
+                LlmContentBlock(
+                    type="tool_call",
+                    call_id=tc.id,
+                    name=tc.name,
+                    arguments=dict(tc.arguments),
+                    signature=self.thought_signatures.get(tc.id),
+                )
+            )
+        if not blocks:
+            blocks.append(LlmContentBlock(type="text", text=""))
+        metadata: dict[str, Any] = {}
+        eff_model = model_name or self.model
+        eff_api = api or self.api
+        if eff_model:
+            metadata["source_model"] = eff_model
+        if eff_api:
+            metadata["source_api"] = eff_api
+        if self.thought_signatures:
+            metadata["thought_signatures"] = dict(self.thought_signatures)
+        return LlmMessage(role="assistant", blocks=tuple(blocks), metadata=metadata)
 
 
 @dataclass(frozen=True)

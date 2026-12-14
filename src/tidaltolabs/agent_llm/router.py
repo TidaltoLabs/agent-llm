@@ -14,8 +14,22 @@ from typing import Any
 
 import httpx
 
-from tidaltolabs.agent_llm.adapters import OpenAiCompletionsAdapter, WireApiRegistry
+from tidaltolabs.agent_llm.adapters import (
+    AnthropicMessagesAdapter,
+    GoogleGenAiAdapter,
+    OpenAiCompletionsAdapter,
+    OpenAiResponsesAdapter,
+    WireApiRegistry,
+)
 from tidaltolabs.agent_llm.adapters.base import build_request_headers
+from tidaltolabs.agent_llm.assembly import (
+    DEFAULT_TRANSFORM_REGISTRY,
+    AssembledRequest,
+    RequestTransformRegistry,
+)
+from tidaltolabs.agent_llm.assembly import (
+    assemble_chat_request as _assemble_chat_request,
+)
 from tidaltolabs.agent_llm.capabilities import (
     DEFAULT_CAPABILITY_REGISTRY,
     ModelCapabilityRegistry,
@@ -23,6 +37,7 @@ from tidaltolabs.agent_llm.capabilities import (
 )
 from tidaltolabs.agent_llm.config import ConfigSource, load_config_file, parse_config_dict
 from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError
+from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
 from tidaltolabs.agent_llm.retry import (
     RetryPolicy,
     compute_backoff_delay,
@@ -36,6 +51,7 @@ from tidaltolabs.agent_llm.types import (
     DecisionQuestion,
     DecisionResult,
     EmbeddingResult,
+    LlmContentBlock,
     LlmKitConfig,
     LlmMessage,
     ModelKind,
@@ -324,17 +340,49 @@ class LlmRouter:
         *,
         wire_registry: WireApiRegistry | None = None,
         capability_registry: ModelCapabilityRegistry | None = None,
+        preset_registry: ProviderPresetRegistry | None = None,
+        transform_registry: RequestTransformRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
         retry_policy: RetryPolicy | None = None,
         sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> None:
         self._config = config
         self.capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
+        self.preset_registry = preset_registry or DEFAULT_PRESET_REGISTRY
+        self.transform_registry = transform_registry or DEFAULT_TRANSFORM_REGISTRY
         if wire_registry is None:
             wire_registry = WireApiRegistry()
             wire_registry.register_chat(
                 "openai-completions",
-                OpenAiCompletionsAdapter(capability_registry=self.capability_registry),
+                OpenAiCompletionsAdapter(
+                    capability_registry=self.capability_registry,
+                    preset_registry=self.preset_registry,
+                    transform_registry=self.transform_registry,
+                ),
+            )
+            wire_registry.register_chat(
+                "openai-responses",
+                OpenAiResponsesAdapter(
+                    capability_registry=self.capability_registry,
+                    preset_registry=self.preset_registry,
+                    transform_registry=self.transform_registry,
+                ),
+            )
+            wire_registry.register_chat(
+                "anthropic-messages",
+                AnthropicMessagesAdapter(
+                    capability_registry=self.capability_registry,
+                    preset_registry=self.preset_registry,
+                    transform_registry=self.transform_registry,
+                ),
+            )
+            wire_registry.register_chat(
+                "google-genai",
+                GoogleGenAiAdapter(
+                    capability_registry=self.capability_registry,
+                    preset_registry=self.preset_registry,
+                    transform_registry=self.transform_registry,
+                ),
             )
         self.wire_registry = wire_registry
         self.retry_policy = retry_policy or RetryPolicy()
@@ -355,14 +403,20 @@ class LlmRouter:
         raw: Mapping[str, Any],
         *,
         environ: Mapping[str, str] | None = None,
+        wire_registry: WireApiRegistry | None = None,
         capability_registry: ModelCapabilityRegistry | None = None,
+        preset_registry: ProviderPresetRegistry | None = None,
+        transform_registry: RequestTransformRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
         retry_policy: RetryPolicy | None = None,
     ) -> LlmRouter:
         """从配置字典快速构造路由器实例。"""
         return cls(
             parse_config_dict(raw, environ=environ),
+            wire_registry=wire_registry,
             capability_registry=capability_registry,
+            preset_registry=preset_registry,
+            transform_registry=transform_registry,
             http_client=http_client,
             retry_policy=retry_policy,
         )
@@ -375,6 +429,8 @@ class LlmRouter:
         environ: Mapping[str, str] | None = None,
         wire_registry: WireApiRegistry | None = None,
         capability_registry: ModelCapabilityRegistry | None = None,
+        preset_registry: ProviderPresetRegistry | None = None,
+        transform_registry: RequestTransformRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
         retry_policy: RetryPolicy | None = None,
     ) -> LlmRouter:
@@ -384,6 +440,8 @@ class LlmRouter:
             cfg,
             wire_registry=wire_registry,
             capability_registry=capability_registry,
+            preset_registry=preset_registry,
+            transform_registry=transform_registry,
             http_client=http_client,
             retry_policy=retry_policy,
         )
@@ -396,6 +454,8 @@ class LlmRouter:
         watch: bool = False,
         wire_registry: WireApiRegistry | None = None,
         capability_registry: ModelCapabilityRegistry | None = None,
+        preset_registry: ProviderPresetRegistry | None = None,
+        transform_registry: RequestTransformRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
         retry_policy: RetryPolicy | None = None,
     ) -> LlmRouter:
@@ -405,6 +465,8 @@ class LlmRouter:
             cfg,
             wire_registry=wire_registry,
             capability_registry=capability_registry,
+            preset_registry=preset_registry,
+            transform_registry=transform_registry,
             http_client=http_client,
             retry_policy=retry_policy,
         )
@@ -563,9 +625,12 @@ class LlmRouter:
         finally:
             self._slot_overrides.reset(token)
 
-    def resolve_capability(self, target: str, *, is_slot: bool = True) -> ResolvedCapability:
-        """解析指定槽位或模型 ID 的运行能力画像（优先尊重 override_slot 与 ModelSpec 显式声明）。"""
-        if is_slot:
+    def _resolve_target_pair(self, target: str, *, is_slot: bool | None) -> tuple[ProviderConfig, ModelSpec, bool]:
+        """解析目标模型或槽位对应的 ProviderConfig、ModelSpec 及最终 is_slot 判定。"""
+        use_slot = (
+            is_slot if is_slot is not None else (target not in self._config.models and target in self._config.slots)
+        )
+        if use_slot:
             overrides = self._slot_overrides.get()
             if overrides and target in overrides:
                 model_id = overrides[target]
@@ -573,44 +638,104 @@ class LlmRouter:
                 if found is None or found.provider not in self._config.providers:
                     raise ModelNotFoundError(model_id)
                 model = found
-            else:
-                binding = self._config.slots.get(target)
-                if binding is None:
-                    raise SlotNotFoundError(target)
-                _, model = self._resolve_model_pair(binding.primary, binding.kind)
-        else:
-            found_model = self._config.models.get(target)
-            if found_model is None:
-                raise ModelNotFoundError(target)
-            model = found_model
-        base = self.capability_registry.resolve(model.model_name)
-        compat_fallback = model.compat.get("reasoning_fallback_into_content")
-        compat_ctx = model.compat.get("context_window")
-        compat_max_out = model.compat.get("max_output_tokens")
+                provider = self._config.providers[model.provider]
+                return provider, model, True
+            binding = self._config.slots.get(target)
+            if binding is None:
+                raise SlotNotFoundError(target)
+            provider, model = self._resolve_model_pair(binding.primary, binding.kind)
+            return provider, model, True
+        found_model = self._config.models.get(target)
+        if found_model is None or found_model.provider not in self._config.providers:
+            raise ModelNotFoundError(target)
+        return self._config.providers[found_model.provider], found_model, False
 
-        # 仅在显式覆写（compat 或非默认 context_window）时覆盖能力表实测/典型窗口，避免默认 128K 盖掉小窗模型实测值
-        if isinstance(compat_ctx, int) and not isinstance(compat_ctx, bool) and compat_ctx > 0:
-            eff_ctx = compat_ctx
-        elif model.context_window > 0 and model.context_window != 128_000:
-            eff_ctx = int(model.context_window)
-        else:
-            eff_ctx = base.context_window
-
-        if isinstance(compat_max_out, int) and not isinstance(compat_max_out, bool) and compat_max_out > 0:
-            eff_max_out: int | None = compat_max_out
-        elif model.max_output_tokens > 0 and (model.max_output_tokens != 16_384 or base.max_output_tokens is None):
-            eff_max_out = int(model.max_output_tokens)
-        else:
-            eff_max_out = base.max_output_tokens
-
-        return dataclasses.replace(
-            base,
-            reasoning_fallback_into_content=(
-                bool(compat_fallback) if compat_fallback is not None else base.reasoning_fallback_into_content
-            ),
-            context_window=eff_ctx,
-            max_output_tokens=eff_max_out,
+    def resolve_capability(self, target: str, *, is_slot: bool = True) -> ResolvedCapability:
+        """解析指定槽位或模型 ID 的运行能力画像（融合四层预设覆盖、override_slot 与 ModelSpec 显式声明）。"""
+        provider, model, _ = self._resolve_target_pair(target, is_slot=is_slot)
+        preset = self.preset_registry.detect(provider)
+        return self.capability_registry.resolve(
+            model.model_name,
+            provider_preset=preset.id,
+            preset_compat=preset.default_compat,
+            model_compat=model.compat,
+            api=model.api,
+            context_window_override=model.context_window,
+            max_output_tokens_override=model.max_output_tokens,
         )
+
+    def assemble_chat_request(
+        self,
+        target: str,
+        messages: Sequence[LlmMessage | Any],
+        *,
+        tools: Sequence[dict[str, Any]] = (),
+        options: ChatOptions | None = None,
+        stream: bool = True,
+        is_slot: bool | None = None,
+    ) -> AssembledRequest:
+        """在不发送网络请求的前提下执行五步统一请求组装，供干跑调试与单测自证。"""
+        provider, model, _ = self._resolve_target_pair(target, is_slot=is_slot)
+        return _assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=messages,
+            tools=tools,
+            options=options,
+            stream=stream,
+            capability_registry=self.capability_registry,
+            preset_registry=self.preset_registry,
+            transform_registry=self.transform_registry,
+        )
+
+    def explain_model(
+        self,
+        target: str,
+        *,
+        is_slot: bool | None = None,
+        options: ChatOptions | None = None,
+        tools: Sequence[dict[str, Any]] = (),
+    ) -> dict[str, Any]:
+        """输出指定模型或槽位的只读解析与装配诊断报告（零网络请求）。"""
+        provider, model, used_slot = self._resolve_target_pair(target, is_slot=is_slot)
+        assembled = _assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=[LlmMessage(role="user", blocks=(LlmContentBlock(type="text", text="ping"),))],
+            tools=tools,
+            options=options,
+            stream=True,
+            capability_registry=self.capability_registry,
+            preset_registry=self.preset_registry,
+            transform_registry=self.transform_registry,
+        )
+        cap = assembled.resolved_capability
+        cap_dict: dict[str, Any] | None = None
+        if cap is not None:
+            cap_dict = dataclasses.asdict(cap)
+            cap_dict["input_modalities"] = sorted(cap.input_modalities)
+            cap_dict["known_defects"] = list(cap.known_defects)
+            cap_dict["matched"] = list(cap.matched)
+            cap_dict["transform_names"] = list(cap.transform_names)
+        return {
+            "target": target,
+            "is_slot": used_slot,
+            "model_id": model.id,
+            "model_name": model.model_name,
+            "provider_id": provider.id,
+            "provider_preset": assembled.preset,
+            "api": model.api,
+            "url": assembled.url,
+            "matched_rules": list(assembled.matched_rules),
+            "transform_names": list(cap.transform_names) if cap else [],
+            "header_keys": sorted(assembled.headers.keys()),
+            "param_keys": sorted(assembled.params.keys()),
+            "capability": cap_dict,
+            "diagnostics": list(assembled.diagnostics),
+            "reasoning_extract_mode": assembled.reasoning_extract_mode,
+            "effective_reasoning_field": assembled.effective_reasoning_field,
+            "request_body": assembled.body,
+        }
 
     def chat(self, slot: str = "chat.main") -> _RoutedChatClient:
         """获取绑定到指定对话槽位的强类型 ChatClient。"""

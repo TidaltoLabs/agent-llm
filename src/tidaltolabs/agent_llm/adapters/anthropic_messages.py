@@ -1,4 +1,4 @@
-"""Anthropic Messages API (`/v1/messages`) 适配器，支持原生思考块与缓存断点。"""
+"""Anthropic Messages API (`/v1/messages`) 适配器（接入统一装配，支持思考签名提取与回放）。"""
 
 from __future__ import annotations
 
@@ -10,12 +10,17 @@ from typing import Any
 import httpx
 
 from tidaltolabs.agent_llm.adapters.base import (
-    build_request_headers,
     raise_for_http_error,
     raise_for_http_error_async,
 )
+from tidaltolabs.agent_llm.assembly import (
+    DEFAULT_TRANSFORM_REGISTRY,
+    RequestTransformRegistry,
+    assemble_chat_request,
+)
+from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, ModelCapabilityRegistry
 from tidaltolabs.agent_llm.errors import LlmError
-from tidaltolabs.agent_llm.handoff import to_anthropic_messages
+from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
 from tidaltolabs.agent_llm.streaming import iter_sse_events
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
@@ -52,72 +57,16 @@ def _parse_anthropic_tool_input(raw_input: Any) -> tuple[dict[str, Any], str]:
 class AnthropicMessagesAdapter:
     """Anthropic `/v1/messages` 流式与非流式适配器。"""
 
-    def _endpoint(self, provider: ProviderConfig, model: ModelSpec) -> str:
-        path = str(model.compat.get("endpoint_path") or "/v1/messages")
-        if not path.startswith("/"):
-            path = f"/{path}"
-        return f"{provider.base_url}{path}"
-
-    def _build_body(
+    def __init__(
         self,
-        model: ModelSpec,
-        messages: Sequence[LlmMessage | Any],
-        tools: Sequence[dict[str, Any]],
-        options: ChatOptions | None,
         *,
-        stream: bool,
-    ) -> dict[str, Any]:
-        opts = options or ChatOptions()
-        use_cache = str(model.compat.get("cache_strategy") or "") == "anthropic_cache_control"
-        system_payload, msgs = to_anthropic_messages(messages, enable_cache_control=use_cache)
-        max_toks = opts.max_tokens or model.max_output_tokens
-        body: dict[str, Any] = {
-            "model": model.model_name,
-            "messages": msgs,
-            "max_tokens": max_toks,
-            "stream": stream,
-        }
-        if system_payload is not None:
-            body["system"] = system_payload
-        if opts.top_p is not None and not opts.enable_thinking:
-            body["top_p"] = opts.top_p
-        if opts.top_k is not None:
-            body["top_k"] = opts.top_k
-        if opts.enable_thinking:
-            budget = opts.thinking_budget_tokens or 4096
-            if max_toks <= budget:
-                body["max_tokens"] = budget + 1024
-            body["thinking"] = {"type": "enabled", "budget_tokens": budget}
-            # Anthropic 开启扩展思考时要求 temperature 必须为 1.0 或省略
-            if opts.temperature is not None and abs(float(opts.temperature) - 1.0) < 1e-6:
-                body["temperature"] = opts.temperature
-        elif opts.temperature is not None:
-            body["temperature"] = opts.temperature
-        if tools:
-            mapped: list[dict[str, Any]] = []
-            for t in tools:
-                raw_fn = t.get("function")
-                fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else t
-                mapped.append({
-                    "name": fn.get("name"),
-                    "description": fn.get("description", ""),
-                    "input_schema": fn.get("parameters", {"type": "object", "properties": {}}),
-                })
-            body["tools"] = mapped
-            if opts.tool_choice is not None:
-                if opts.tool_choice == "auto":
-                    body["tool_choice"] = {"type": "auto"}
-                elif opts.tool_choice == "required":
-                    body["tool_choice"] = {"type": "any"}
-                elif isinstance(opts.tool_choice, dict):
-                    fn_meta = opts.tool_choice.get("function")
-                    if isinstance(fn_meta, dict) and fn_meta.get("name"):
-                        body["tool_choice"] = {"type": "tool", "name": str(fn_meta["name"])}
-                    else:
-                        body["tool_choice"] = opts.tool_choice
-        if opts.extra_params:
-            body.update(opts.extra_params)
-        return body
+        capability_registry: ModelCapabilityRegistry | None = None,
+        preset_registry: ProviderPresetRegistry | None = None,
+        transform_registry: RequestTransformRegistry | None = None,
+    ) -> None:
+        self._capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
+        self._preset_registry = preset_registry or DEFAULT_PRESET_REGISTRY
+        self._transform_registry = transform_registry or DEFAULT_TRANSFORM_REGISTRY
 
     @staticmethod
     def _extract_usage(raw: dict[str, Any] | None) -> TokenUsage:
@@ -146,20 +95,30 @@ class AnthropicMessagesAdapter:
         options: ChatOptions | None = None,
     ) -> AsyncIterator[ChatStreamChunk]:
         started = time.monotonic()
-        url = self._endpoint(provider, model)
-        headers = build_request_headers(provider, extra={"anthropic-version": "2023-06-01"})
-        body = self._build_body(model, messages, tools, options, stream=True)
+        assembled = assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=messages,
+            tools=tools,
+            options=options,
+            stream=True,
+            capability_registry=self._capability_registry,
+            preset_registry=self._preset_registry,
+            transform_registry=self._transform_registry,
+        )
         usage = TokenUsage()
         finish_reason = "stop"
         active_blocks: dict[int, dict[str, Any]] = {}
         tool_calls: list[ToolCall] = []
+        thinking_sigs: dict[int, list[str]] = {}
 
         try:
             async with client.stream(
                 "POST",
-                url,
-                headers=headers,
-                json=body,
+                assembled.url,
+                headers=assembled.headers,
+                params=assembled.params,
+                json=assembled.body,
                 timeout=provider.timeout_ms / 1000.0,
             ) as resp:
                 await raise_for_http_error_async(resp, provider.id, model.api)
@@ -176,6 +135,9 @@ class AnthropicMessagesAdapter:
                                 "name": str(blk.get("name") or ""),
                                 "raw": "",
                             }
+                        elif blk.get("type") == "thinking" and isinstance(blk.get("signature"), str):
+                            if blk["signature"]:
+                                thinking_sigs.setdefault(idx, []).append(blk["signature"])
                     elif ev_name == "content_block_delta":
                         idx = int(payload.get("index", 0))
                         delta = payload.get("delta") or {}
@@ -188,6 +150,10 @@ class AnthropicMessagesAdapter:
                             think_piece = str(delta.get("thinking") or "")
                             if think_piece:
                                 yield ChatStreamChunk(kind="thinking_delta", delta=think_piece)
+                        elif dtype == "signature_delta":
+                            sig_piece = str(delta.get("signature") or "")
+                            if sig_piece:
+                                thinking_sigs.setdefault(idx, []).append(sig_piece)
                         elif dtype == "input_json_delta" and idx in active_blocks:
                             active_blocks[idx]["raw"] += str(delta.get("partial_json") or "")
                     elif ev_name == "content_block_stop":
@@ -218,6 +184,13 @@ class AnthropicMessagesAdapter:
                             )
         except httpx.TimeoutException as exc:
             raise LlmError("LLM_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
+        except httpx.StreamError as exc:
+            raise LlmError(
+                "LLM_STREAM_ERROR",
+                f"读取 {provider.id} 流式响应中断: {exc}",
+                status_code=503,
+                retryable=True,
+            ) from exc
         except httpx.RequestError as exc:
             raise LlmError(
                 "LLM_NETWORK_ERROR",
@@ -240,12 +213,17 @@ class AnthropicMessagesAdapter:
             )
         active_blocks.clear()
 
+        full_sig: str | None = None
+        if thinking_sigs:
+            last_idx = max(thinking_sigs)
+            full_sig = "".join(thinking_sigs[last_idx]) or None
         yield ChatStreamChunk(
             kind="done",
             tool_calls=tuple(tool_calls),
             finish_reason=finish_reason,
             usage=usage,
             latency_ms=int((time.monotonic() - started) * 1000),
+            thinking_signature=full_sig,
         )
 
     async def complete(
@@ -259,16 +237,37 @@ class AnthropicMessagesAdapter:
         options: ChatOptions | None = None,
     ) -> ChatResponse:
         started = time.monotonic()
-        url = self._endpoint(provider, model)
-        headers = build_request_headers(provider, extra={"anthropic-version": "2023-06-01"})
-        body = self._build_body(model, messages, tools, options, stream=False)
+        assembled = assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=messages,
+            tools=tools,
+            options=options,
+            stream=False,
+            capability_registry=self._capability_registry,
+            preset_registry=self._preset_registry,
+            transform_registry=self._transform_registry,
+        )
 
         try:
-            resp = await client.post(url, headers=headers, json=body, timeout=provider.timeout_ms / 1000.0)
+            resp = await client.post(
+                assembled.url,
+                headers=assembled.headers,
+                params=assembled.params,
+                json=assembled.body,
+                timeout=provider.timeout_ms / 1000.0,
+            )
             raise_for_http_error(resp, provider.id, model.api)
             data = resp.json()
         except httpx.TimeoutException as exc:
             raise LlmError("LLM_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
+        except httpx.StreamError as exc:
+            raise LlmError(
+                "LLM_STREAM_ERROR",
+                f"读取 {provider.id} 响应流中断: {exc}",
+                status_code=503,
+                retryable=True,
+            ) from exc
         except httpx.RequestError as exc:
             raise LlmError(
                 "LLM_NETWORK_ERROR",
@@ -276,9 +275,25 @@ class AnthropicMessagesAdapter:
                 status_code=503,
                 retryable=True,
             ) from exc
+        except ValueError as exc:
+            raise LlmError(
+                "LLM_INVALID_JSON",
+                f"{provider.id} 返回非合法 JSON 响应体: {exc}",
+                status_code=502,
+                retryable=True,
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise LlmError(
+                "LLM_INVALID_JSON",
+                f"{provider.id} 返回非 JSON 对象响应体: {type(data).__name__}",
+                status_code=502,
+                retryable=True,
+            )
 
         texts: list[str] = []
         thinkings: list[str] = []
+        last_signature: str | None = None
         tcs: list[ToolCall] = []
         for blk in data.get("content") or ():
             btype = blk.get("type")
@@ -286,6 +301,8 @@ class AnthropicMessagesAdapter:
                 texts.append(str(blk.get("text") or ""))
             elif btype == "thinking":
                 thinkings.append(str(blk.get("thinking") or ""))
+                if isinstance(blk.get("signature"), str) and blk["signature"]:
+                    last_signature = blk["signature"]
             elif btype == "tool_use":
                 args, raw_args = _parse_anthropic_tool_input(blk.get("input"))
                 tcs.append(
@@ -305,4 +322,7 @@ class AnthropicMessagesAdapter:
             model=str(data.get("model") or model.model_name),
             usage=self._extract_usage(data.get("usage")),
             latency_ms=int((time.monotonic() - started) * 1000),
+            thinking_signature=last_signature,
+            api=model.api,
+            diagnostics=assembled.diagnostics,
         )

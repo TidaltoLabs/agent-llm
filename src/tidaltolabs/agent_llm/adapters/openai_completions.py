@@ -1,4 +1,4 @@
-"""OpenAI Chat Completions 协议适配器（兼容 OpenAI / vLLM / DeepSeek / Ollama / 百炼等）。"""
+"""OpenAI Chat Completions 协议适配器（接入统一五步装配，覆盖主流商用与开源兼容网关）。"""
 
 from __future__ import annotations
 
@@ -10,18 +10,21 @@ from typing import Any, Literal
 import httpx
 
 from tidaltolabs.agent_llm.adapters.base import (
-    build_request_headers,
     raise_for_http_error,
     raise_for_http_error_async,
+)
+from tidaltolabs.agent_llm.assembly import (
+    DEFAULT_TRANSFORM_REGISTRY,
+    RequestTransformRegistry,
+    assemble_chat_request,
 )
 from tidaltolabs.agent_llm.capabilities import (
     DEFAULT_CAPABILITY_REGISTRY,
     ModelCapabilityRegistry,
     ResolvedCapability,
-    strip_thinking_keys,
 )
 from tidaltolabs.agent_llm.errors import LlmError
-from tidaltolabs.agent_llm.handoff import to_openai_completions_messages
+from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
 from tidaltolabs.agent_llm.streaming import (
     ThinkTagStreamParser,
     ToolCallAccumulator,
@@ -41,99 +44,85 @@ from tidaltolabs.agent_llm.types import (
 
 
 class OpenAiCompletionsAdapter:
-    """标准 `/chat/completions` 适配器，吸收 thinking 控制、能力表自动推导与推理流字段差异。"""
+    """标准 `/chat/completions` 适配器，吸收五步统一装配、参数治理与推理流字段差异。"""
 
-    def __init__(self, *, capability_registry: ModelCapabilityRegistry | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        capability_registry: ModelCapabilityRegistry | None = None,
+        preset_registry: ProviderPresetRegistry | None = None,
+        transform_registry: RequestTransformRegistry | None = None,
+    ) -> None:
         self._capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
+        self._preset_registry = preset_registry or DEFAULT_PRESET_REGISTRY
+        self._transform_registry = transform_registry or DEFAULT_TRANSFORM_REGISTRY
 
-    def _resolve_capability(self, model: ModelSpec) -> ResolvedCapability:
-        return self._capability_registry.resolve(model.model_name)
-
-    @staticmethod
-    def _extract_reasoning_text(obj: dict[str, Any], field_mode: str) -> str:
-        if field_mode == "reasoning_content":
-            val = obj.get("reasoning_content")
-            return val if isinstance(val, str) else ""
-        if field_mode == "reasoning":
-            val = obj.get("reasoning")
-            return val if isinstance(val, str) else ""
-        if field_mode == "both":
-            val = obj.get("reasoning_content") or obj.get("reasoning")
-            return val if isinstance(val, str) else ""
-        return ""
-
-    def _endpoint(self, provider: ProviderConfig, model: ModelSpec) -> str:
-        path = str(model.compat.get("endpoint_path") or "/chat/completions")
-        if not path.startswith("/"):
-            path = f"/{path}"
-        return f"{provider.base_url}{path}"
+    def _resolve_capability(
+        self,
+        model: ModelSpec,
+        provider: ProviderConfig | None = None,
+    ) -> ResolvedCapability:
+        preset_id = self._preset_registry.detect(provider).id if provider else None
+        preset_obj = self._preset_registry.get(preset_id) if preset_id else None
+        return self._capability_registry.resolve(
+            model.model_name,
+            provider_preset=preset_id,
+            preset_compat=preset_obj.default_compat if preset_obj else None,
+            model_compat=model.compat,
+            api=model.api,
+        )
 
     def _build_body(
         self,
         model: ModelSpec,
         messages: Sequence[LlmMessage | Any],
-        tools: Sequence[dict[str, Any]],
-        options: ChatOptions | None,
+        tools: Sequence[dict[str, Any]] = (),
+        options: ChatOptions | None = None,
         *,
-        stream: bool,
+        stream: bool = True,
+        provider: ProviderConfig | None = None,
     ) -> dict[str, Any]:
-        opts = options or ChatOptions()
-        body: dict[str, Any] = {
-            "model": model.model_name,
-            "messages": to_openai_completions_messages(messages),
-            "stream": stream,
-        }
-        if stream:
-            body["stream_options"] = {"include_usage": True}
+        """兼容直调接口：委托统一五步装配函数构造请求体字典。"""
+        eff_provider = provider or ProviderConfig(id=model.provider or "compat", base_url="http://localhost/v1")
+        assembled = assemble_chat_request(
+            provider=eff_provider,
+            model=model,
+            messages=messages,
+            tools=tools,
+            options=options,
+            stream=stream,
+            capability_registry=self._capability_registry,
+            preset_registry=self._preset_registry,
+            transform_registry=self._transform_registry,
+        )
+        return assembled.body
 
-        max_tokens = opts.max_tokens or model.max_output_tokens
-        max_field = str(model.compat.get("max_tokens_field") or "max_tokens")
-        body[max_field] = max_tokens
-
-        if opts.temperature is not None:
-            body["temperature"] = opts.temperature
-        if opts.top_p is not None:
-            body["top_p"] = opts.top_p
-        if opts.presence_penalty is not None:
-            body["presence_penalty"] = opts.presence_penalty
-        if opts.response_format is not None:
-            body["response_format"] = opts.response_format
-        if tools:
-            body["tools"] = list(tools)
-            if opts.tool_choice is not None:
-                body["tool_choice"] = opts.tool_choice
-
-        # 按 compat.thinking_control 或能力表自动推导各家思维链参数
-        raw_ctrl = model.compat.get("thinking_control")
-        resolved = self._resolve_capability(model)
-        eff_ctrl = str(raw_ctrl) if raw_ctrl not in (None, "", "auto") else resolved.thinking_toggle
-        thinking_managed = False
-
-        if raw_ctrl == "qwen_vllm" or (eff_ctrl == "qwen_chat_template" and opts.enable_thinking is not None):
-            eff_thinking = True if opts.enable_thinking is None else bool(opts.enable_thinking)
-            template_kwargs: dict[str, Any] = {"enable_thinking": eff_thinking}
-            if eff_thinking:
-                if opts.preserve_thinking is not None:
-                    template_kwargs["preserve_thinking"] = opts.preserve_thinking
-                if opts.reasoning_effort:
-                    body["reasoning_effort"] = opts.reasoning_effort
-            body["chat_template_kwargs"] = template_kwargs
-            thinking_managed = True
-        elif eff_ctrl == "deepseek_thinking" and opts.enable_thinking is not None:
-            body["thinking"] = {"type": "enabled" if opts.enable_thinking else "disabled"}
-            thinking_managed = True
-        elif eff_ctrl == "openai_effort" and opts.reasoning_effort:
-            body["reasoning_effort"] = opts.reasoning_effort
-
-        if opts.top_k is not None:
-            body["top_k"] = opts.top_k
-
-        if opts.extra_params:
-            extra = dict(opts.extra_params)
-            if thinking_managed and bool(model.compat.get("strip_conflicting_thinking_keys", True)):
-                extra = strip_thinking_keys(extra, source=f"model:{model.id}")
-            body.update(extra)
-        return body
+    @staticmethod
+    def _extract_reasoning_text(obj: dict[str, Any], field_mode: str) -> str:
+        if field_mode == "reasoning_content":
+            val = obj.get("reasoning_content")
+            if isinstance(val, str) and val:
+                return val
+        elif field_mode == "reasoning":
+            val = obj.get("reasoning")
+            if isinstance(val, str) and val:
+                return val
+        elif field_mode == "both":
+            val = obj.get("reasoning_content") or obj.get("reasoning")
+            if isinstance(val, str) and val:
+                return val
+        # OpenRouter 等部分网关会用 reasoning_details 数组返回推理片段
+        details = obj.get("reasoning_details")
+        if field_mode in ("reasoning", "both") and isinstance(details, list):
+            parts = [
+                str(d.get("text") or d.get("summary") or "")
+                for d in details
+                if isinstance(d, dict)
+            ]
+            joined = "".join(p for p in parts if p)
+            if joined:
+                return joined
+        return ""
 
     @staticmethod
     def _extract_usage(raw_usage: dict[str, Any] | None) -> TokenUsage:
@@ -152,11 +141,19 @@ class OpenAiCompletionsAdapter:
             raw_cached = raw_usage.get("prompt_cache_hit_tokens")
         cached = int(raw_cached or 0)
         cached = max(0, min(cached, prompt_tokens)) if prompt_tokens > 0 else max(0, cached)
+
+        comp_details = raw_usage.get("completion_tokens_details")
+        reasoning_tokens = (
+            int(comp_details.get("reasoning_tokens") or 0)
+            if isinstance(comp_details, dict)
+            else 0
+        )
         return TokenUsage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             cached_tokens=cached,
+            reasoning_tokens=max(0, reasoning_tokens),
         )
 
     async def stream(
@@ -170,28 +167,32 @@ class OpenAiCompletionsAdapter:
         options: ChatOptions | None = None,
     ) -> AsyncIterator[ChatStreamChunk]:
         started = time.monotonic()
-        url = self._endpoint(provider, model)
-        headers = build_request_headers(provider)
-        params = provider.auth.build_query_params()
-        body = self._build_body(model, messages, tools, options, stream=True)
+        assembled = assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=messages,
+            tools=tools,
+            options=options,
+            stream=True,
+            capability_registry=self._capability_registry,
+            preset_registry=self._preset_registry,
+            transform_registry=self._transform_registry,
+        )
 
         think_parser = ThinkTagStreamParser()
         tc_acc = ToolCallAccumulator()
         usage = TokenUsage()
         finish_reason = "stop"
-        extract_mode = str(model.compat.get("reasoning_extract") or "auto")
-        resolved_cap = self._resolve_capability(model)
-        eff_reasoning_field = (
-            resolved_cap.reasoning_field if extract_mode == "auto" else extract_mode
-        )
+        extract_mode = assembled.reasoning_extract_mode
+        eff_reasoning_field = assembled.effective_reasoning_field
 
         try:
             async with client.stream(
                 "POST",
-                url,
-                headers=headers,
-                params=params,
-                json=body,
+                assembled.url,
+                headers=assembled.headers,
+                params=assembled.params,
+                json=assembled.body,
                 timeout=provider.timeout_ms / 1000.0,
             ) as resp:
                 await raise_for_http_error_async(resp, provider.id, model.api)
@@ -268,17 +269,24 @@ class OpenAiCompletionsAdapter:
         options: ChatOptions | None = None,
     ) -> ChatResponse:
         started = time.monotonic()
-        url = self._endpoint(provider, model)
-        headers = build_request_headers(provider)
-        params = provider.auth.build_query_params()
-        body = self._build_body(model, messages, tools, options, stream=False)
+        assembled = assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=messages,
+            tools=tools,
+            options=options,
+            stream=False,
+            capability_registry=self._capability_registry,
+            preset_registry=self._preset_registry,
+            transform_registry=self._transform_registry,
+        )
 
         try:
             resp = await client.post(
-                url,
-                headers=headers,
-                params=params,
-                json=body,
+                assembled.url,
+                headers=assembled.headers,
+                params=assembled.params,
+                json=assembled.body,
                 timeout=provider.timeout_ms / 1000.0,
             )
             raise_for_http_error(resp, provider.id, model.api)
@@ -319,11 +327,8 @@ class OpenAiCompletionsAdapter:
         first = choices[0] if choices else {}
         msg = first.get("message") or {}
         raw_content = str(msg.get("content") or "")
-        extract_mode = str(model.compat.get("reasoning_extract") or "auto")
-        resolved_cap = self._resolve_capability(model)
-        eff_reasoning_field = (
-            resolved_cap.reasoning_field if extract_mode == "auto" else extract_mode
-        )
+        extract_mode = assembled.reasoning_extract_mode
+        eff_reasoning_field = assembled.effective_reasoning_field
         raw_reasoning = (
             "" if extract_mode == "none" else self._extract_reasoning_text(msg, eff_reasoning_field)
         )
@@ -356,12 +361,8 @@ class OpenAiCompletionsAdapter:
                 )
             )
 
-        compat_fallback = model.compat.get("reasoning_fallback_into_content")
-        allow_fallback = (
-            bool(compat_fallback)
-            if compat_fallback is not None
-            else resolved_cap.reasoning_fallback_into_content
-        )
+        resolved_cap = assembled.resolved_capability
+        allow_fallback = resolved_cap.reasoning_fallback_into_content if resolved_cap else False
         if not clean_content and not parsed_calls and thinking and allow_fallback:
             clean_content = thinking
 
@@ -373,4 +374,6 @@ class OpenAiCompletionsAdapter:
             model=str(data.get("model") or model.model_name),
             usage=self._extract_usage(data.get("usage")),
             latency_ms=int((time.monotonic() - started) * 1000),
+            api=model.api,
+            diagnostics=assembled.diagnostics,
         )
