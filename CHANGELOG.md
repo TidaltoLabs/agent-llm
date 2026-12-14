@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## [1.0.0-beta.5] - Unreleased
+## [1.0.0-beta.5] - 2026-12-14
 
 ### 新增与架构升级
 - **双正交注册表与四层确定性解析（`presets.py` / `capabilities.py`）**：
