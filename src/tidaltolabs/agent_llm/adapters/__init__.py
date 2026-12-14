@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from tidaltolabs.agent_llm.adapters.anthropic_messages import AnthropicMessagesAdapter
 from tidaltolabs.agent_llm.adapters.base import (
     ChatWireAdapter,
@@ -74,6 +76,32 @@ class WireApiRegistry:
         if api not in self._rerank:
             raise UnsupportedWireApiError("rerank", api)
         return self._rerank[api]
+
+    def sync_default_registries(
+        self,
+        *,
+        capability_registry: Any | None = None,
+        preset_registry: Any | None = None,
+        transform_registry: Any | None = None,
+    ) -> None:
+        """当外部注入自定义能力/预设/变换注册表时，同步绑定仍引用全局默认表的内置对话适配器。"""
+        from tidaltolabs.agent_llm.assembly import DEFAULT_TRANSFORM_REGISTRY
+        from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY
+        from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY
+
+        for adapter in self._chat.values():
+            if (
+                capability_registry is not None
+                and getattr(adapter, "_capability_registry", None) is DEFAULT_CAPABILITY_REGISTRY
+            ):
+                adapter._capability_registry = capability_registry  # type: ignore[attr-defined]
+            if preset_registry is not None and getattr(adapter, "_preset_registry", None) is DEFAULT_PRESET_REGISTRY:
+                adapter._preset_registry = preset_registry  # type: ignore[attr-defined]
+            if (
+                transform_registry is not None
+                and getattr(adapter, "_transform_registry", None) is DEFAULT_TRANSFORM_REGISTRY
+            ):
+                adapter._transform_registry = transform_registry  # type: ignore[attr-defined]
 
 
 __all__ = [

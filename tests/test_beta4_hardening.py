@@ -350,3 +350,191 @@ async def test_config_explicit_128k_and_ping_override_slot() -> None:
             assert ping_res.ok is True
             assert ping_res.model == "alt-model"
             assert ping_res.model_available is True
+
+
+@pytest.mark.asyncio
+async def test_b6_rc_llm_fixes_handoff_thinking_streaming_and_router() -> None:
+    """集中验证 agent-llm b6 RC 前收口修复：空串 tool_result、artifact_ref、preset 探活、思考剥离与流式异常。"""
+    from tidaltolabs.agent_llm import (
+        DEFAULT_CHAT_SLOT,
+        DEFAULT_DECISION_SLOT,
+        DEFAULT_EMBEDDING_SLOT,
+        DEFAULT_RERANK_SLOT,
+        THINKING_EXTRA_BODY_KEYS,
+        ChatOptions,
+        JudgmentInput,
+        JudgmentSpec,
+        LlmError,
+        ProviderConfigError,
+        RetryPolicy,
+        assemble_chat_request,
+        parse_config_dict,
+        run_judgment,
+        to_anthropic_messages,
+        to_google_genai_contents,
+        to_openai_completions_messages,
+        to_openai_responses_input,
+    )
+    from tidaltolabs.agent_llm.adapters import AnthropicMessagesAdapter, OpenAiResponsesAdapter
+
+    assert DEFAULT_CHAT_SLOT == "chat.main"
+    assert DEFAULT_DECISION_SLOT == "decision.default"
+    assert DEFAULT_EMBEDDING_SLOT == "embedding.default"
+    assert DEFAULT_RERANK_SLOT == "rerank.default"
+    assert {"think", "reasoning", "reasoning_effort", "thinking_token_budget"}.issubset(THINKING_EXTRA_BODY_KEYS)
+
+    # 1. 空串 tool 结果保留 call_id；非法 role 抛错；artifact_ref 四端降级
+    empty_tool = coerce_llm_message({"role": "tool", "tool_call_id": "call_empty", "name": "sql", "content": ""})
+    assert empty_tool.blocks[0].type == "tool_result"
+    assert empty_tool.blocks[0].call_id == "call_empty"
+    oai_tool = to_openai_completions_messages([empty_tool])
+    assert oai_tool == [{"role": "tool", "tool_call_id": "call_empty", "content": ""}]
+
+    with pytest.raises(ValueError, match="非法的消息角色"):
+        coerce_llm_message({"role": "moderator", "content": "hi"})
+
+    art_msg = coerce_llm_message(
+        {
+            "role": "assistant",
+            "blocks": [
+                {
+                    "type": "artifact_ref",
+                    "taskUid": "t_1",
+                    "taskType": "pdf_export",
+                    "title": "导出月报",
+                    "status": "succeeded",
+                }
+            ],
+        }
+    )
+    assert "导出月报" in to_openai_completions_messages([art_msg])[0]["content"]
+    assert "导出月报" in to_openai_responses_input([art_msg])[1][0]["content"][0]["text"]
+    assert "导出月报" in to_anthropic_messages([art_msg])[1][0]["content"][0]["text"]
+    assert "导出月报" in to_google_genai_contents([art_msg])[1][0]["parts"][0]["text"]
+
+    # 2. 死字段移除 + config 严格校验未知 preset 与槽位 kind
+    p_zhipu = ProviderConfig.from_preset("zhipu", api_key="k")
+    assert not hasattr(p_zhipu, "max_retries")
+    with pytest.raises(ProviderConfigError, match="未知 preset"):
+        parse_config_dict({"providers": {"x": {"preset": "no_such_gw", "base_url": "http://x"}}, "models": {}})
+    with pytest.raises(ProviderConfigError, match="类别不匹配"):
+        parse_config_dict(
+            {
+                "providers": {"p": {"base_url": "http://p/v1"}},
+                "models": {"m": {"provider": "p", "kind": "embedding", "api": "openai-embeddings"}},
+                "slots": {"chat.main": {"kind": "chat", "primary": "m"}},
+            }
+        )
+
+    # 3. 智谱 preset.models_endpoint_path 生效 + async with LlmRouter + ping(model_id) + Embedding retry
+    visited_paths: list[str] = []
+    embed_attempts = 0
+
+    def _mock_transport(req: httpx.Request) -> httpx.Response:
+        nonlocal embed_attempts
+        visited_paths.append(req.url.path)
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "glm-4"}]})
+        if req.url.path.endswith("/embeddings"):
+            embed_attempts += 1
+            if embed_attempts == 1:
+                return httpx.Response(503, json={"error": "busy"})
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.1, 0.2]}]})
+        return httpx.Response(404)
+
+    async def _no_sleep(_s: float) -> None:
+        return None
+
+    cfg = parse_config_dict(
+        {
+            "providers": {
+                "zp": {"preset": "zhipu", "api_key": "k"},
+            },
+            "models": {
+                "zp/glm": {"provider": "zp", "model_name": "glm-4", "kind": "chat", "api": "openai-completions"},
+                "zp/emb": {"provider": "zp", "model_name": "emb-1", "kind": "embedding", "api": "openai-embeddings"},
+            },
+            "slots": {
+                "chat.main": {"kind": "chat", "primary": "zp/glm"},
+                "embedding.default": {"kind": "embedding", "primary": "zp/emb"},
+            },
+        }
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_transport)) as http_client:
+        async with LlmRouter(
+            cfg,
+            http_client=http_client,
+            retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0.0, jitter_ratio=0.0),
+            sleep_fn=_no_sleep,
+        ) as router:
+            # preset.models_endpoint_path 生效，路径应为 /api/paas/v4/models 而非 /v4/v1/models
+            p_res = await router.ping("zp/glm")
+            assert p_res.ok is True
+            assert "/api/paas/v4/models" in visited_paths
+            assert router.resolve_context_window("zp/glm") > 0
+
+            emb_client = router.embedding()
+            assert emb_client.model.id == "zp/emb"
+            emb_res = await emb_client.embed(["hello"])
+            assert emb_res.vectors == ((0.1, 0.2),)
+            assert embed_attempts == 2
+
+            # judgment 未知 chat_options_overrides 必须拒绝
+            with pytest.raises(ValueError, match="不支持的字段"):
+                await run_judgment(
+                    JudgmentSpec(
+                        name="bad_override",
+                        output="text",
+                        max_attempts=1,
+                        failure_policy="fail_closed",
+                        max_tokens=64,
+                        chat_options_overrides={"not_a_valid_field": 1},
+                    ),
+                    lambda _a, _r: JudgmentInput(instruction="i", materials=[("ctx", "m")]),
+                    router=router,
+                )
+
+    # 4. Anthropic 思考态抑制 top_k + Responses/Anthropic 流式 error 事件抛 LlmError
+    ant_provider = ProviderConfig.from_preset("anthropic", api_key="sk-ant")
+    ant_model = cfg.models["zp/glm"].__class__(
+        id="ant/c", provider="anthropic", model_name="claude-sonnet-4-5", kind="chat", api="anthropic-messages"
+    )
+    ant_req = assemble_chat_request(
+        provider=ant_provider,
+        model=ant_model,
+        messages=[{"role": "user", "content": "hi"}],
+        options=ChatOptions(
+            enable_thinking=True,
+            thinking_budget_tokens=2048,
+            top_k=40,
+            extra_params={"think": True, "keep_me": 1},
+        ),
+    )
+    assert "top_k" not in ant_req.body
+    assert "think" not in ant_req.body
+    assert ant_req.body["keep_me"] == 1
+    assert "dropped_anthropic_top_k_with_thinking" in ant_req.diagnostics
+
+    def _err_sse(body: bytes) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=body)))
+
+    async with _err_sse(b'event: error\ndata: {"error":{"type":"overloaded_error","message":"busy"}}\n\n') as ac:
+        with pytest.raises(LlmError, match="busy"):
+            async for _ in AnthropicMessagesAdapter().stream(
+                client=ac, provider=ant_provider, model=ant_model, messages=[{"role": "user", "content": "hi"}]
+            ):
+                pass
+
+    oa_provider = ProviderConfig.from_preset("openai", api_key="sk-oa")
+    oa_resp_model = cfg.models["zp/glm"].__class__(
+        id="oa/r", provider="openai", model_name="gpt-5", kind="chat", api="openai-responses"
+    )
+    async with _err_sse(
+        b'event: response.failed\n'
+        b'data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"boom"}}}\n\n'
+    ) as ac2:
+        with pytest.raises(LlmError, match="boom"):
+            async for _ in OpenAiResponsesAdapter().stream(
+                client=ac2, provider=oa_provider, model=oa_resp_model, messages=[{"role": "user", "content": "hi"}]
+            ):
+                pass

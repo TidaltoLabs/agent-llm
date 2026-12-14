@@ -24,6 +24,15 @@ _MODALITY_LABELS: dict[str, str] = {
 }
 
 
+def _format_artifact_ref_text(block: LlmContentBlock) -> str:
+    """将跨轮次的产物引用块安全降级为结构化文本摘要，避免切换供应商后静默丢失上下文。"""
+    label = block.title or block.task_uid or block.filename or "未命名产物"
+    kind = block.task_type or "async_job"
+    uid_part = f", uid={block.task_uid}" if block.task_uid and block.task_uid != label else ""
+    status_part = f", status={block.status}" if block.status else ""
+    return f"[异步产物引用: {label} ({kind}{uid_part}{status_part})]"
+
+
 def _normalize_call_id(raw_id: str, mapping: dict[str, str]) -> str:
     """将跨协议可能含非法字符或超长的 call_id 一致性映射为安全紧凑标识符。"""
     if raw_id and _VALID_CALL_ID_RE.fullmatch(raw_id):
@@ -199,6 +208,10 @@ def to_openai_completions_messages(
                     elif b.url:
                         file_obj["file_url"] = b.url
                     content_parts.append({"type": "file", "file": file_obj})
+            elif b.type == "artifact_ref":
+                ref_text = _format_artifact_ref_text(b)
+                text_parts.append(ref_text)
+                content_parts.append({"type": "text", "text": ref_text})
             elif b.type == "tool_call":
                 tool_calls.append({
                     "id": b.call_id,
@@ -270,6 +283,8 @@ def to_openai_responses_input(messages: Sequence[LlmMessage | Any]) -> tuple[str
                     content_items.append(f_item)
                 elif b.url:
                     content_items.append({"type": "input_file", "file_url": b.url})
+            elif b.type == "artifact_ref":
+                content_items.append({"type": text_kind, "text": _format_artifact_ref_text(b)})
         if content_items:
             items.append({"role": msg.role, "content": content_items})
 
@@ -357,6 +372,8 @@ def to_anthropic_messages(
                         "type": "document",
                         "source": {"type": "url", "url": b.url},
                     })
+            elif b.type == "artifact_ref":
+                blocks.append({"type": "text", "text": _format_artifact_ref_text(b)})
         if blocks:
             if out and out[-1]["role"] == msg.role and isinstance(out[-1].get("content"), list):
                 out[-1]["content"].extend(blocks)
@@ -425,6 +442,8 @@ def to_google_genai_contents(
                     parts.append({"inlineData": {"mimeType": b.mime_type, "data": b.base64}})
                 elif b.url:
                     parts.append({"fileData": {"mimeType": b.mime_type, "fileUri": b.url}})
+            elif b.type == "artifact_ref":
+                parts.append({"text": _format_artifact_ref_text(b)})
         if parts:
             if contents and contents[-1]["role"] == role:
                 contents[-1]["parts"].extend(parts)

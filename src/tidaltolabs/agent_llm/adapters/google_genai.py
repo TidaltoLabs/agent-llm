@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
@@ -122,7 +123,7 @@ class GoogleGenAiAdapter:
                         elif "functionCall" in part:
                             fc = part["functionCall"]
                             args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                            call_id = f"call_{len(tool_calls)}"
+                            call_id = f"call_{uuid.uuid4().hex[:12]}"
                             sig = part.get("thoughtSignature")
                             if isinstance(sig, str) and sig:
                                 thought_sigs[call_id] = sig
@@ -198,7 +199,7 @@ class GoogleGenAiAdapter:
             elif "functionCall" in part:
                 fc = part["functionCall"]
                 args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                call_id = f"call_{len(tcs)}"
+                call_id = f"call_{uuid.uuid4().hex[:12]}"
                 sig = part.get("thoughtSignature")
                 if isinstance(sig, str) and sig:
                     thought_sigs[call_id] = sig

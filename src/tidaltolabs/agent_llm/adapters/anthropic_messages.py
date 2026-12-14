@@ -21,6 +21,7 @@ from tidaltolabs.agent_llm.assembly import (
     assemble_chat_request,
 )
 from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, ModelCapabilityRegistry
+from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
 from tidaltolabs.agent_llm.streaming import iter_sse_events
 from tidaltolabs.agent_llm.types import (
@@ -183,6 +184,20 @@ class AnthropicMessagesAdapter:
                                 total_tokens=usage.prompt_tokens + out_t,
                                 cached_tokens=usage.cached_tokens,
                             )
+                    elif ev_name == "error":
+                        raw_err = payload.get("error")
+                        err_obj: dict[str, Any] = raw_err if isinstance(raw_err, dict) else payload
+                        err_type = str(err_obj.get("type") or "anthropic_stream_error")
+                        err_msg = str(err_obj.get("message") or f"{provider.id} Anthropic 流式返回 error 事件")
+                        if err_type == "rate_limit_error":
+                            status_code, retryable = 429, True
+                        elif err_type == "overloaded_error":
+                            status_code, retryable = 503, True
+                        elif err_type == "api_error":
+                            status_code, retryable = 502, True
+                        else:
+                            status_code, retryable = 400, False
+                        raise LlmError(err_type, err_msg, status_code=status_code, retryable=retryable)
 
         # 流在 max_tokens 截断或早断时可能未发 content_block_stop，需统一 flush 未闭合 tool_use 块
         for idx in sorted(active_blocks):

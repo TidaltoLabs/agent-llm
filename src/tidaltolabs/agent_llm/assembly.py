@@ -174,7 +174,7 @@ def _azure_deployment_url_transform(
     params.setdefault("api-version", api_ver)
     if ctx.provider.auth.type == "header" and ctx.provider.auth.token:
         headers.setdefault("api-key", ctx.provider.auth.token)
-    if "/openai/deployments/" in base:
+    if "/openai/deployments/" in base or ctx.model.compat.get("endpoint_path"):
         return url
     deployment = str(ctx.model.compat.get("azure_deployment") or ctx.model.model_name)
     if ctx.api == "openai-responses":
@@ -366,10 +366,8 @@ def _clamp_temperature(
 
 
 def _unwrap_reasoning_effort(val: Any) -> str | None:
-    if isinstance(val, str) and val:
-        return val
-    if isinstance(val, Mapping) and isinstance(val.get("effort"), str):
-        return str(val["effort"])
+    if isinstance(val, str) and val.strip():
+        return val.strip()
     return None
 
 
@@ -582,14 +580,14 @@ def _assemble_openai_responses(
         body["instructions"] = instructions
 
     reasoning_active = False
-    if opts.reasoning_effort:
-        if isinstance(opts.reasoning_effort, Mapping):
-            body["reasoning"] = dict(opts.reasoning_effort)
-            eff = str(opts.reasoning_effort.get("effort") or "").lower()
-            reasoning_active = eff != "none"
-        else:
-            body["reasoning"] = {"effort": opts.reasoning_effort}
-            reasoning_active = str(opts.reasoning_effort).lower() != "none"
+    thinking_managed = False
+    eff_effort = _unwrap_reasoning_effort(opts.reasoning_effort)
+    if eff_effort:
+        body["reasoning"] = {"effort": eff_effort}
+        reasoning_active = eff_effort.lower() != "none"
+        thinking_managed = True
+    elif opts.enable_thinking is not None:
+        thinking_managed = True
 
     temp = _clamp_temperature(opts.temperature, ctx.resolved, ctx.policy, diagnostics)
     if temp is not None:
@@ -663,7 +661,10 @@ def _assemble_openai_responses(
                 body["tool_choice"] = opts.tool_choice
 
     if opts.extra_params:
-        body.update(opts.extra_params)
+        extra = dict(opts.extra_params)
+        if thinking_managed and bool(ctx.resolved.compat.get("strip_conflicting_thinking_keys", True)):
+            extra = strip_thinking_keys(extra, source=f"model:{ctx.model.id}")
+        body.update(extra)
     return body
 
 
@@ -726,7 +727,15 @@ def _assemble_anthropic_messages(
                 body["top_p"] = opts.top_p
 
     if opts.top_k is not None:
-        body["top_k"] = opts.top_k
+        if thinking_on:
+            _record_diagnostic(
+                ctx.policy,
+                diagnostics,
+                "dropped_anthropic_top_k_with_thinking",
+                "Anthropic 启用扩展思考时不支持 top_k",
+            )
+        else:
+            body["top_k"] = opts.top_k
     if opts.stop:
         body["stop_sequences"] = list(opts.stop)
 
@@ -774,7 +783,12 @@ def _assemble_anthropic_messages(
                     body["tool_choice"] = opts.tool_choice
 
     if opts.extra_params:
-        body.update(opts.extra_params)
+        extra = dict(opts.extra_params)
+        if (thinking_on or opts.enable_thinking is not None) and bool(
+            ctx.resolved.compat.get("strip_conflicting_thinking_keys", True)
+        ):
+            extra = strip_thinking_keys(extra, source=f"model:{ctx.model.id}")
+        body.update(extra)
     return body
 
 
@@ -807,9 +821,12 @@ def _assemble_google_genai(
                 if isinstance(schema, Mapping):
                     gen_cfg["responseSchema"] = dict(schema)
 
-    if opts.enable_thinking is not None or opts.thinking_budget_tokens is not None or (
-        bool(ctx.resolved.compat.get("uses_thinking_level")) and opts.reasoning_effort
-    ):
+    thinking_managed = bool(
+        opts.enable_thinking is not None
+        or opts.thinking_budget_tokens is not None
+        or (bool(ctx.resolved.compat.get("uses_thinking_level")) and opts.reasoning_effort)
+    )
+    if thinking_managed:
         thinking_cfg: dict[str, Any] = {}
         if opts.enable_thinking is False:
             thinking_cfg["includeThoughts"] = False
@@ -860,7 +877,10 @@ def _assemble_google_genai(
                     }
 
     if opts.extra_params:
-        body.update(opts.extra_params)
+        extra = dict(opts.extra_params)
+        if thinking_managed and bool(ctx.resolved.compat.get("strip_conflicting_thinking_keys", True)):
+            extra = strip_thinking_keys(extra, source=f"model:{ctx.model.id}")
+        body.update(extra)
     return body
 
 

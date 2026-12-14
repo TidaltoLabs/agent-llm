@@ -42,7 +42,6 @@ class ProviderPreset:
         id: str | None = None,
         base_url: str | None = None,
         timeout_ms: int = 60_000,
-        max_retries: int = 1,
         default_headers: Mapping[str, str] | None = None,
         proxy_url: str | None = None,
         api_version: str | None = None,
@@ -72,7 +71,6 @@ class ProviderPreset:
             base_url=eff_base,
             auth=auth,
             timeout_ms=timeout_ms,
-            max_retries=max_retries,
             default_headers=headers,
             proxy_url=proxy_url,
             preset=self.id,
@@ -100,6 +98,7 @@ DEFAULT_PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         default_auth_header="x-api-key",
         default_headers={"anthropic-version": "2023-06-01"},
         url_patterns=(r"://api\.anthropic\.com(?:/|$)",),
+        models_endpoint_path="/v1/models",
         default_compat={
             "cache_strategy": "anthropic_cache_control",
             "mutually_exclusive_temp_top_p": True,
@@ -114,6 +113,7 @@ DEFAULT_PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         default_auth_type="query",
         default_query_param="key",
         url_patterns=(r"://generativelanguage\.googleapis\.com(?:/|$)",),
+        models_endpoint_path="/models",
     ),
     ProviderPreset(
         id="openrouter",
@@ -214,6 +214,7 @@ DEFAULT_PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
             r"://open\.bigmodel\.cn(?:/|$)",
             r"://api\.z\.ai(?:/|$)",
         ),
+        models_endpoint_path="/models",
         default_compat={
             "thinking_control": "zai",
             "max_tokens_field": "max_tokens",
@@ -260,6 +261,7 @@ DEFAULT_PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         default_api="openai-completions",
         default_base_url="https://ark.cn-beijing.volces.com/api/v3",
         url_patterns=(r"://ark\.[^/]*volces\.com(?:/|$)",),
+        models_endpoint_path="/models",
         default_compat={
             "thinking_control": "volcengine",
             "reasoning_extract": "reasoning_content",

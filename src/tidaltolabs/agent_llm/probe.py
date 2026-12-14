@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from tidaltolabs.agent_llm.retry import is_retryable_error
-from tidaltolabs.agent_llm.router import LlmRouter
+from tidaltolabs.agent_llm.router import DEFAULT_CHAT_SLOT, LlmRouter
 from tidaltolabs.agent_llm.types import ChatOptions, LlmMessage
 
 _FILLER_WORDS = (
@@ -81,7 +81,7 @@ async def probe_context_window(
     if model_id is not None:
         client = router.chat_by_model(model_id)
     else:
-        primary_model_id = router.chat(slot or "chat.main").model.id
+        primary_model_id = router.chat(slot or DEFAULT_CHAT_SLOT).model.id
         client = router.chat_by_model(primary_model_id)
     model_name = client.model.model_name
     rng = random.Random(seed or f"{model_name}-{time.time_ns()}")
@@ -109,7 +109,7 @@ async def probe_context_window(
             attempts_done = attempt
             try:
                 resp = await asyncio.wait_for(
-                    client.complete(msgs, options=options),
+                    client.complete(msgs, options=options, disable_retry=True),
                     timeout=max(0.05, float(timeout_seconds)),
                 )
                 combined = (resp.content or "") + "\n" + (resp.thinking or "")

@@ -62,6 +62,11 @@ from tidaltolabs.agent_llm.types import (
     SlotBinding,
 )
 
+DEFAULT_CHAT_SLOT = "chat.main"
+DEFAULT_DECISION_SLOT = "decision.default"
+DEFAULT_EMBEDDING_SLOT = "embedding.default"
+DEFAULT_RERANK_SLOT = "rerank.default"
+
 
 class RoutedChatClient:
     """绑定具体槽位或模型的强类型 Chat 客户端。"""
@@ -240,6 +245,15 @@ class RoutedEmbeddingClient:
         self._router = router
         self._slot = slot
 
+    @property
+    def model(self) -> ModelSpec:
+        chain, _ = self._router._resolve_chain(self._slot, expected_kind="embedding", is_slot=True)
+        return chain[0][1]
+
+    async def ping(self, *, timeout_sec: float | None = None) -> PingResult:
+        """探测当前绑定 Embedding 槽位主模型的 `/models` 可用性（Fail-Open）。"""
+        return await self._router.ping(self._slot, is_slot=True, timeout_sec=timeout_sec)
+
     async def embed(
         self,
         texts: Sequence[str],
@@ -247,18 +261,31 @@ class RoutedEmbeddingClient:
         dimensions: int | None = None,
     ) -> EmbeddingResult:
         chain, _ = self._router._resolve_chain(self._slot, expected_kind="embedding", is_slot=True)
+        policy = self._router.retry_policy
+        sleep = self._router._sleep_fn
         last_exc: Exception | None = None
         for idx, (provider, model) in enumerate(chain):
             adapter = self._router.wire_registry.get_embedding(model.api)
-            try:
-                async with self._router._borrow_http_client(provider) as client:
-                    return await adapter.embed(
+
+            async def _call_one(
+                _adapter: Any = adapter,
+                _provider: ProviderConfig = provider,
+                _model: ModelSpec = model,
+            ) -> EmbeddingResult:
+                async with self._router._borrow_http_client(_provider) as client:
+                    res: EmbeddingResult = await _adapter.embed(
                         client=client,
-                        provider=provider,
-                        model=model,
+                        provider=_provider,
+                        model=_model,
                         texts=texts,
                         dimensions=dimensions,
                     )
+                    return res
+
+            try:
+                return await run_with_transient_retry(_call_one, policy=policy, sleep_fn=sleep)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 last_exc = exc
                 if idx == len(chain) - 1:
@@ -273,6 +300,15 @@ class RoutedRerankClient:
     def __init__(self, router: LlmRouter, slot: str) -> None:
         self._router = router
         self._slot = slot
+
+    @property
+    def model(self) -> ModelSpec:
+        chain, _ = self._router._resolve_chain(self._slot, expected_kind="rerank", is_slot=True)
+        return chain[0][1]
+
+    async def ping(self, *, timeout_sec: float | None = None) -> PingResult:
+        """探测当前绑定 Rerank 槽位主模型的 `/models` 可用性（Fail-Open）。"""
+        return await self._router.ping(self._slot, is_slot=True, timeout_sec=timeout_sec)
 
     async def rerank(
         self,
@@ -376,6 +412,12 @@ class LlmRouter:
                     transform_registry=self.transform_registry,
                 ),
             )
+        else:
+            wire_registry.sync_default_registries(
+                capability_registry=capability_registry,
+                preset_registry=preset_registry,
+                transform_registry=transform_registry,
+            )
         self.wire_registry = wire_registry
         self.retry_policy = retry_policy or RetryPolicy()
         self._sleep_fn = sleep_fn
@@ -401,6 +443,7 @@ class LlmRouter:
         transform_registry: RequestTransformRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
         retry_policy: RetryPolicy | None = None,
+        sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> LlmRouter:
         """从配置字典快速构造路由器实例。"""
         return cls(
@@ -411,6 +454,7 @@ class LlmRouter:
             transform_registry=transform_registry,
             http_client=http_client,
             retry_policy=retry_policy,
+            sleep_fn=sleep_fn,
         )
 
     @classmethod
@@ -425,6 +469,7 @@ class LlmRouter:
         transform_registry: RequestTransformRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
         retry_policy: RetryPolicy | None = None,
+        sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> LlmRouter:
         """从本地 YAML 或 JSON 配置文件同步构造路由器实例。"""
         cfg = load_config_file(path, environ=environ)
@@ -436,6 +481,7 @@ class LlmRouter:
             transform_registry=transform_registry,
             http_client=http_client,
             retry_policy=retry_policy,
+            sleep_fn=sleep_fn,
         )
 
     @classmethod
@@ -450,6 +496,7 @@ class LlmRouter:
         transform_registry: RequestTransformRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
         retry_policy: RetryPolicy | None = None,
+        sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> LlmRouter:
         """从 ConfigSource 加载并可选开启后台热更新监听。"""
         cfg = await source.load()
@@ -461,6 +508,7 @@ class LlmRouter:
             transform_registry=transform_registry,
             http_client=http_client,
             retry_policy=retry_policy,
+            sleep_fn=sleep_fn,
         )
         if watch:
             router._unwatch = source.watch(router.reload)
@@ -647,7 +695,7 @@ class LlmRouter:
             raise ModelNotFoundError(target)
         return self._config.providers[found_model.provider], found_model, False
 
-    def resolve_capability(self, target: str, *, is_slot: bool = True) -> ResolvedCapability:
+    def resolve_capability(self, target: str, *, is_slot: bool | None = None) -> ResolvedCapability:
         """解析指定槽位或模型 ID 的运行能力画像（融合四层预设覆盖、override_slot 与 ModelSpec 显式声明）。"""
         provider, model, _ = self._resolve_target_pair(target, is_slot=is_slot)
         preset = self.preset_registry.detect(provider)
@@ -663,9 +711,9 @@ class LlmRouter:
 
     def resolve_context_window(
         self,
-        target: str = "chat.main",
+        target: str = DEFAULT_CHAT_SLOT,
         *,
-        is_slot: bool = True,
+        is_slot: bool | None = None,
         default: int | None = None,
     ) -> int:
         """公开解析槽位或模型的有效上下文窗口：显式声明或能力表已登记优先，否则回退调用方兜底值或保守 32K。"""
@@ -749,7 +797,7 @@ class LlmRouter:
             "request_body": assembled.body,
         }
 
-    def chat(self, slot: str = "chat.main") -> RoutedChatClient:
+    def chat(self, slot: str = DEFAULT_CHAT_SLOT) -> RoutedChatClient:
         """获取绑定到指定对话槽位的强类型 ChatClient。"""
         return RoutedChatClient(self, slot, is_slot=True)
 
@@ -757,15 +805,15 @@ class LlmRouter:
         """直接按 ModelSpec.id 获取 ChatClient（常用于协议桥接或定向调用）。"""
         return RoutedChatClient(self, model_id, is_slot=False)
 
-    def decision(self, slot: str = "decision.default") -> RoutedDecisionClient:
+    def decision(self, slot: str = DEFAULT_DECISION_SLOT) -> RoutedDecisionClient:
         """获取绑定到指定决策槽位的强类型 DecisionClient（System 1）。"""
         return RoutedDecisionClient(self, slot)
 
-    def embedding(self, slot: str = "embedding.default") -> RoutedEmbeddingClient:
+    def embedding(self, slot: str = DEFAULT_EMBEDDING_SLOT) -> RoutedEmbeddingClient:
         """获取绑定到指定向量槽位的强类型 EmbeddingClient。"""
         return RoutedEmbeddingClient(self, slot)
 
-    def rerank(self, slot: str = "rerank.default") -> RoutedRerankClient:
+    def rerank(self, slot: str = DEFAULT_RERANK_SLOT) -> RoutedRerankClient:
         """获取绑定到指定精排槽位的强类型 RerankClient。"""
         return RoutedRerankClient(self, slot)
 
@@ -780,7 +828,8 @@ class LlmRouter:
         if model.api == "noop":
             return PingResult(ok=False, model=model.model_name, error_code="MODEL_NOOP")
         base = provider.base_url.rstrip("/")
-        explicit = model.compat.get("models_endpoint_path")
+        preset = self.preset_registry.detect(provider)
+        explicit = model.compat.get("models_endpoint_path") or preset.models_endpoint_path
         if explicit:
             path = str(explicit)
             if not path.startswith("/"):
@@ -843,17 +892,39 @@ class LlmRouter:
             latency_ms=latency_ms,
         )
 
-    async def ping(self, slot: str = "chat.main", *, timeout_sec: float | None = None) -> PingResult:
-        """探测指定槽位主模型的 `/models` 可用性（遵循上下文 override_slot，Fail-Open，绝不泄露凭据）。"""
+    async def ping(
+        self,
+        target: str = DEFAULT_CHAT_SLOT,
+        *,
+        is_slot: bool | None = None,
+        timeout_sec: float | None = None,
+    ) -> PingResult:
+        """探测指定槽位主模型或 model_id 的 `/models` 可用性（遵循 override_slot，Fail-Open，绝不泄露凭据）。"""
         overrides = self._slot_overrides.get()
-        if overrides and slot in overrides:
-            model_id = overrides[slot]
+        use_slot = (
+            is_slot
+            if is_slot is not None
+            else not (
+                target in self._config.models
+                and not (overrides and target in overrides)
+                and target not in self._config.slots
+            )
+        )
+        if not use_slot:
+            model_obj = self._config.models.get(target)
+            if model_obj is None or model_obj.provider not in self._config.providers:
+                return PingResult(ok=False, error_code="MODEL_NOT_FOUND")
+            provider = self._config.providers[model_obj.provider]
+            return await self._ping_pair(provider, model_obj, timeout_sec=timeout_sec)
+
+        if overrides and target in overrides:
+            model_id = overrides[target]
             model_obj = self._config.models.get(model_id)
             if model_obj is None or model_obj.provider not in self._config.providers:
                 return PingResult(ok=False, error_code="MODEL_NOT_FOUND")
             provider = self._config.providers[model_obj.provider]
             return await self._ping_pair(provider, model_obj, timeout_sec=timeout_sec)
-        binding = self._config.slots.get(slot)
+        binding = self._config.slots.get(target)
         if binding is None:
             return PingResult(ok=False, error_code="SLOT_NOT_FOUND")
         try:
@@ -895,3 +966,10 @@ class LlmRouter:
                 await retired.aclose()
         self._retired_clients.clear()
         self._inflight_counts.clear()
+
+    async def __aenter__(self) -> LlmRouter:
+        """支持 `async with LlmRouter(...) as router:` 自动资源回收。"""
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()

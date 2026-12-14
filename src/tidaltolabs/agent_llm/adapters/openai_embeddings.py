@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from tidaltolabs.agent_llm.adapters.base import build_request_headers, raise_for_http_error
+from tidaltolabs.agent_llm.adapters.base import build_request_headers, parse_json_object, raise_for_http_error
 from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.types import EmbeddingResult, ModelSpec, ProviderConfig, TokenUsage
 
@@ -20,7 +20,7 @@ class OpenAiEmbeddingsAdapter:
         path = str(model.compat.get("endpoint_path") or "/embeddings")
         if not path.startswith("/"):
             path = f"/{path}"
-        return f"{provider.base_url}{path}"
+        return f"{provider.base_url.rstrip('/')}{path}"
 
     async def embed(
         self,
@@ -66,10 +66,10 @@ class OpenAiEmbeddingsAdapter:
                     timeout=provider.timeout_ms / 1000.0,
                 )
                 raise_for_http_error(resp, provider.id, model.api)
-                data = resp.json()
+                data = parse_json_object(resp, provider.id)
             except httpx.TimeoutException as exc:
                 raise LlmError("EMBEDDING_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
-            except httpx.RequestError as exc:
+            except (httpx.StreamError, httpx.RequestError) as exc:
                 raise LlmError(
                     "EMBEDDING_NETWORK_ERROR",
                     f"连接 {provider.id} 失败: {exc}",

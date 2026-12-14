@@ -90,7 +90,7 @@ class CohereRerankAdapter:
             if fail_open:
                 return self._fallback_order(documents, top_n, "RERANK_TIMEOUT", model.model_name, started)
             return RerankResult(ok=False, error_code="RERANK_TIMEOUT", model=model.model_name)
-        except httpx.RequestError:
+        except (httpx.StreamError, httpx.RequestError):
             if fail_open:
                 return self._fallback_order(documents, top_n, "RERANK_NETWORK_ERROR", model.model_name, started)
             return RerankResult(ok=False, error_code="RERANK_NETWORK_ERROR", model=model.model_name)
@@ -101,7 +101,16 @@ class CohereRerankAdapter:
                 return self._fallback_order(documents, top_n, code, model.model_name, started)
             return RerankResult(ok=False, error_code=code, model=model.model_name)
 
-        data = resp.json()
+        try:
+            data = resp.json()
+        except (ValueError, httpx.StreamError):
+            if fail_open:
+                return self._fallback_order(documents, top_n, "RERANK_INVALID_JSON", model.model_name, started)
+            return RerankResult(ok=False, error_code="RERANK_INVALID_JSON", model=model.model_name)
+        if not isinstance(data, dict):
+            if fail_open:
+                return self._fallback_order(documents, top_n, "RERANK_INVALID_JSON", model.model_name, started)
+            return RerankResult(ok=False, error_code="RERANK_INVALID_JSON", model=model.model_name)
         raw_results = data.get("results") or data.get("data") or []
         parsed: list[RerankItem] = []
         for entry in raw_results:

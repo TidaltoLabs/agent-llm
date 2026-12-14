@@ -9,7 +9,7 @@ import math
 import random
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import httpx
 
@@ -50,7 +50,15 @@ class RetryPolicy:
 
 
 _TRANSPORT_ERROR_CODES = frozenset(
-    {"LLM_TIMEOUT", "LLM_NETWORK_ERROR", "LLM_STREAM_ERROR", "TIMEOUT", "NETWORK_ERROR"}
+    {
+        "LLM_TIMEOUT",
+        "LLM_NETWORK_ERROR",
+        "LLM_STREAM_ERROR",
+        "EMBEDDING_TIMEOUT",
+        "EMBEDDING_NETWORK_ERROR",
+        "TIMEOUT",
+        "NETWORK_ERROR",
+    }
 )
 
 
@@ -137,8 +145,20 @@ async def run_with_transient_retry(
     raise AssertionError("unreachable")
 
 
+class SupportsChatComplete(Protocol):
+    """支持 `complete(...)` 非流式对话调用的客户端协议。"""
+
+    async def complete(
+        self,
+        messages: Sequence[LlmMessage | Any],
+        *,
+        tools: Sequence[dict[str, Any]] = (),
+        options: ChatOptions | None = None,
+    ) -> ChatResponse: ...
+
+
 async def complete_with_truncation_retry(
-    client: Any,
+    client: SupportsChatComplete,
     messages: Sequence[LlmMessage | Any],
     *,
     options: ChatOptions,

@@ -16,7 +16,7 @@ from tidaltolabs.agent_llm.retry import (
     is_truncated,
     run_with_transient_retry,
 )
-from tidaltolabs.agent_llm.router import LlmRouter, RoutedChatClient
+from tidaltolabs.agent_llm.router import DEFAULT_CHAT_SLOT, LlmRouter, RoutedChatClient
 from tidaltolabs.agent_llm.streaming import is_malformed_tool_args
 from tidaltolabs.agent_llm.types import ChatOptions, ChatResponse, LlmMessage, ToolCall
 
@@ -145,6 +145,24 @@ async def run_judgment(
     if spec.output == "tool" and spec.output_tool is None:
         raise ValueError(f"判断型能力 {spec.name!r} 为 tool 输出但未声明 output_tool")
 
+    if spec.chat_options_overrides:
+        allowed_override_keys = {
+            "top_p",
+            "top_k",
+            "presence_penalty",
+            "reasoning_effort",
+            "preserve_thinking",
+            "stop",
+            "response_format",
+            "thinking_budget_tokens",
+            "extra_params",
+        }
+        unknown_keys = sorted(set(spec.chat_options_overrides.keys()) - allowed_override_keys)
+        if unknown_keys:
+            raise ValueError(
+                f"JudgmentSpec({spec.name!r}).chat_options_overrides 包含不支持的字段: {unknown_keys}"
+            )
+
     # 在进入重试循环前预先校验工具声明，避免把配置错误吞成业务失败
     tools_schema: list[dict[str, Any]] = []
     expected_name = ""
@@ -161,7 +179,7 @@ async def run_judgment(
         if not expected_name:
             raise ValueError(f"判断型能力 {spec.name!r} 的 output_tool 缺少工具名称")
 
-    target = model_id if model_id is not None else (slot or "chat.main")
+    target = model_id if model_id is not None else (slot or DEFAULT_CHAT_SLOT)
     is_slot = model_id is None
     client = router.chat_by_model(model_id) if model_id is not None else router.chat(target)
     cap = router.resolve_capability(target, is_slot=is_slot)
@@ -189,15 +207,7 @@ async def run_judgment(
                 tool_choice=spec.tool_choice if spec.output == "tool" else None,
             )
             if spec.chat_options_overrides:
-                allowed_keys = {
-                    "top_p",
-                    "top_k",
-                    "presence_penalty",
-                    "reasoning_effort",
-                    "preserve_thinking",
-                    "extra_params",
-                }
-                allowed = {k: v for k, v in spec.chat_options_overrides.items() if k in allowed_keys}
+                allowed = dict(spec.chat_options_overrides)
                 if allowed:
                     options = replace(options, **allowed)
 

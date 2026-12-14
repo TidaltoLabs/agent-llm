@@ -1,4 +1,9 @@
-"""配置加载、${env:VAR} 环境变量解析与双模热配置源抽象。"""
+"""配置加载、${env:VAR} 环境变量解析与双模热配置源抽象。
+
+规范配置写法约定（1.0 冻结基准）：
+- `providers` / `models` 推荐使用键值映射 `{id: {...}}`（同时兼容列表 `[{id: ...}]`）；
+- 鉴权凭据统一放在 `auth.token`（顶层 `api_key` 为便捷简写），`api_version` 推荐置于 `extra_options.api_version`。
+"""
 
 from __future__ import annotations
 
@@ -85,7 +90,11 @@ def parse_config_dict(
         if not isinstance(p_item, Mapping) or not p_item.get("id"):
             raise ProviderConfigError("provider 配置必须包含 id")
         raw_preset_id = p_item.get("preset")
-        preset_obj = DEFAULT_PRESET_REGISTRY.get(str(raw_preset_id)) if raw_preset_id else None
+        preset_obj: Any = None
+        if raw_preset_id is not None and str(raw_preset_id).strip():
+            preset_obj = DEFAULT_PRESET_REGISTRY.get(str(raw_preset_id))
+            if preset_obj is None:
+                raise ProviderConfigError(f"provider {p_item['id']} 引用了未知 preset: {raw_preset_id!r}")
         raw_base_url = p_item.get("base_url") or (preset_obj.default_base_url if preset_obj else "")
         if not raw_base_url:
             raise ProviderConfigError("provider 配置必须包含 id 与 base_url（或包含默认地址的有效 preset）")
@@ -112,7 +121,6 @@ def parse_config_dict(
             base_url=str(raw_base_url).rstrip("/"),
             auth=auth,
             timeout_ms=int(p_item.get("timeout_ms", 60_000)),
-            max_retries=int(p_item.get("max_retries", 1)),
             default_headers=headers,
             proxy_url=p_item.get("proxy_url"),
             preset=str(raw_preset_id).strip().lower() if raw_preset_id else None,
@@ -127,9 +135,10 @@ def parse_config_dict(
         provider_id = str(m_item["provider"])
         if provider_id not in providers:
             raise ProviderConfigError(f"模型 {mid} 引用了未定义 provider: {provider_id}")
-        kind: ModelKind = m_item["kind"]
-        if kind not in ("chat", "decision", "embedding", "rerank"):
-            raise ProviderConfigError(f"不支持的模型类别: {kind!r}")
+        raw_kind = m_item.get("kind")
+        if not raw_kind or raw_kind not in ("chat", "decision", "embedding", "rerank"):
+            raise ProviderConfigError(f"模型 {mid} 缺少或声明了不支持的模型类别: {raw_kind!r}")
+        kind: ModelKind = raw_kind
         raw_compat = dict(m_item.get("compat") or {})
         raw_ctx = m_item.get("context_window")
         raw_max_out = m_item.get("max_output_tokens")
@@ -146,7 +155,6 @@ def parse_config_dict(
             api=str(raw_api),
             context_window=int(raw_ctx) if raw_ctx is not None else None,
             max_output_tokens=int(raw_max_out) if raw_max_out is not None else None,
-            capabilities={str(k): bool(v) for k, v in (m_item.get("capabilities") or {}).items()},
             compat=raw_compat,
             cost_per_million_input=float(m_item.get("cost_per_million_input", 0.0)),
             cost_per_million_output=float(m_item.get("cost_per_million_output", 0.0)),
@@ -159,11 +167,28 @@ def parse_config_dict(
     for slot_name, s_item in slots_raw.items():
         if not isinstance(s_item, Mapping) or not s_item.get("primary") or not s_item.get("kind"):
             raise ProviderConfigError(f"槽位 {slot_name} 必须包含 kind 与 primary")
+        s_kind = s_item["kind"]
+        if s_kind not in ("chat", "decision", "embedding", "rerank"):
+            raise ProviderConfigError(f"槽位 {slot_name} 声明了不支持的类别: {s_kind!r}")
+        primary_id = str(s_item["primary"])
+        if primary_id not in models:
+            raise ProviderConfigError(f"槽位 {slot_name} 的 primary 引用了未定义模型: {primary_id}")
+        if models[primary_id].kind != s_kind:
+            raise ProviderConfigError(
+                f"槽位 {slot_name}（kind={s_kind}）的 primary 模型 {primary_id} 类别不匹配: {models[primary_id].kind}"
+            )
         fallbacks = tuple(str(fb) for fb in (s_item.get("fallbacks") or ()))
+        for fb_id in fallbacks:
+            if fb_id not in models:
+                raise ProviderConfigError(f"槽位 {slot_name} 的 fallback 引用了未定义模型: {fb_id}")
+            if models[fb_id].kind != s_kind:
+                raise ProviderConfigError(
+                    f"槽位 {slot_name}（kind={s_kind}）的 fallback 模型 {fb_id} 类别不匹配: {models[fb_id].kind}"
+                )
         slots[str(slot_name)] = SlotBinding(
             slot=str(slot_name),
-            kind=s_item["kind"],
-            primary=str(s_item["primary"]),
+            kind=s_kind,
+            primary=primary_id,
             fallbacks=fallbacks,
             fail_open=bool(s_item.get("fail_open", False)),
         )

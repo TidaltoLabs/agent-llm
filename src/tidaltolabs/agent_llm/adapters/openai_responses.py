@@ -21,6 +21,7 @@ from tidaltolabs.agent_llm.assembly import (
     assemble_chat_request,
 )
 from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, ModelCapabilityRegistry
+from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
 from tidaltolabs.agent_llm.streaming import iter_sse_events
 from tidaltolabs.agent_llm.types import (
@@ -157,6 +158,23 @@ class OpenAiResponsesAdapter:
                                 tool_calls,
                                 force_incomplete=(etype == "response.incomplete"),
                             )
+                    elif etype in ("response.failed", "error"):
+                        resp_obj = payload.get("response") or {}
+                        err_obj = payload.get("error") or resp_obj.get("error") or {}
+                        if not isinstance(err_obj, dict):
+                            err_obj = {}
+                        err_code = str(err_obj.get("code") or payload.get("code") or "UPSTREAM_STREAM_ERROR")
+                        err_msg = str(
+                            err_obj.get("message")
+                            or payload.get("message")
+                            or f"{provider.id} OpenAI Responses 流式返回失败事件 ({etype})"
+                        )
+                        retryable = err_code not in {
+                            "invalid_request_error",
+                            "context_length_exceeded",
+                            "content_filter",
+                        }
+                        raise LlmError(err_code, err_msg, status_code=502 if retryable else 400, retryable=retryable)
 
         yield ChatStreamChunk(
             kind="done",

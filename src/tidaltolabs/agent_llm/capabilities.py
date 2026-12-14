@@ -35,9 +35,19 @@ DEFAULT_REASONING_FIELD: ReasoningField = "both"
 DEFAULT_REASONING_FALLBACK = False
 DEFAULT_INPUT_MODALITIES: frozenset[Modality] = frozenset({"text"})
 
-#: 已知由 thinking_extra_body 接管的私有参数键，禁止在通用配置中手写以防配置漂移
+#: 已知由能力表与请求装配管线统一接管的思考开关/预算参数键，禁止在 extra_params 中手写以防配置漂移
 THINKING_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
-    {"thinking", "chat_template_kwargs", "enable_thinking", "thinking_budget", "reasoning_split"}
+    {
+        "thinking",
+        "chat_template_kwargs",
+        "enable_thinking",
+        "thinking_budget",
+        "thinking_token_budget",
+        "reasoning_split",
+        "think",
+        "reasoning",
+        "reasoning_effort",
+    }
 )
 
 
@@ -870,6 +880,10 @@ class ModelCapabilityRegistry:
             return {"thinking": {"type": "enabled" if enabled else "disabled"}}
         if toggle == "minimax":
             return {"reasoning_split": bool(enabled)}
+        if toggle == "ollama":
+            return {"think": bool(enabled)}
+        if toggle == "openrouter":
+            return {"reasoning": {"enabled": bool(enabled)}}
         logger.info(
             "[agent-llm] 模型 %r 思考协议为 %s，未附加 OpenAI 私有思考字段 (enabled=%s)",
             model_name,

@@ -73,7 +73,6 @@ class ProviderConfig:
     base_url: str
     auth: AuthConfig = field(default_factory=AuthConfig)
     timeout_ms: int = 60_000
-    max_retries: int = 1
     default_headers: dict[str, str] = field(default_factory=dict)
     proxy_url: str | None = None
     preset: str | None = None
@@ -88,7 +87,6 @@ class ProviderConfig:
         id: str | None = None,
         base_url: str | None = None,
         timeout_ms: int = 60_000,
-        max_retries: int = 1,
         default_headers: Mapping[str, str] | None = None,
         proxy_url: str | None = None,
         api_version: str | None = None,
@@ -106,7 +104,6 @@ class ProviderConfig:
             id=id,
             base_url=base_url,
             timeout_ms=timeout_ms,
-            max_retries=max_retries,
             default_headers=default_headers,
             proxy_url=proxy_url,
             api_version=api_version,
@@ -124,7 +121,6 @@ class ModelSpec:
     api: str
     context_window: int | None = None
     max_output_tokens: int | None = None
-    capabilities: dict[str, bool] = field(default_factory=dict)
     compat: dict[str, Any] = field(default_factory=dict)
     cost_per_million_input: float = 0.0
     cost_per_million_output: float = 0.0
@@ -150,11 +146,40 @@ class LlmKitConfig:
     slots: dict[str, SlotBinding] = field(default_factory=dict)
 
 
+LlmBlockType = Literal[
+    "text",
+    "thinking",
+    "tool_call",
+    "tool_result",
+    "image",
+    "audio",
+    "file",
+    "artifact_ref",
+]
+
+_VALID_MESSAGE_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"})
+_VALID_BLOCK_TYPES: frozenset[str] = frozenset(
+    {"text", "thinking", "tool_call", "tool_result", "image", "audio", "file", "artifact_ref"}
+)
+
+
+def _validate_message_role(role: str) -> MessageRole:
+    if role not in _VALID_MESSAGE_ROLES:
+        raise ValueError(f"非法的消息角色 role={role!r}，仅支持 system/user/assistant/tool")
+    return role  # type: ignore[return-value]
+
+
+def _validate_block_type(btype: str) -> LlmBlockType:
+    if btype not in _VALID_BLOCK_TYPES:
+        raise ValueError(f"非法的内容块类型 type={btype!r}")
+    return btype  # type: ignore[return-value]
+
+
 @dataclass(frozen=True)
 class LlmContentBlock:
-    """与 agent-protocol Canonical ContentBlock 同构的轻量内部块模型（支持多模态）。"""
+    """与 agent-protocol Canonical ContentBlock 同构的轻量内部块模型（支持多模态与产物引用）。"""
 
-    type: Literal["text", "thinking", "tool_call", "tool_result", "image", "audio", "file"]
+    type: LlmBlockType
     text: str = ""
     thinking: str = ""
     signature: str | None = None
@@ -168,6 +193,10 @@ class LlmContentBlock:
     mime_type: str = "image/png"
     filename: str | None = None
     audio_format: str | None = None
+    task_uid: str = ""
+    task_type: str = ""
+    title: str = ""
+    status: str = ""
 
 
 @dataclass(frozen=True)
@@ -426,7 +455,7 @@ def coerce_llm_message(item: LlmMessage | Mapping[str, Any] | Any) -> LlmMessage
     if isinstance(item, LlmMessage):
         return item
     if isinstance(item, Mapping):
-        role = str(item.get("role") or "user")
+        role = _validate_message_role(str(item.get("role") or "user"))
         blocks_raw = item.get("blocks")
         if isinstance(blocks_raw, (list, tuple)):
             blocks = tuple(_coerce_block(b) for b in blocks_raw)
@@ -479,7 +508,7 @@ def coerce_llm_message(item: LlmMessage | Mapping[str, Any] | Any) -> LlmMessage
                                         mime_type=mime_val,
                                     )
                                 )
-            elif isinstance(content, str) and content:
+            elif isinstance(content, str):
                 if role == "tool":
                     blocks_list.append(
                         LlmContentBlock(
@@ -490,7 +519,7 @@ def coerce_llm_message(item: LlmMessage | Mapping[str, Any] | Any) -> LlmMessage
                             is_error=bool(item.get("is_error", False)),
                         )
                     )
-                else:
+                elif content:
                     blocks_list.append(LlmContentBlock(type="text", text=content))
             tcs = item.get("tool_calls")
             if isinstance(tcs, (list, tuple)):
@@ -520,15 +549,15 @@ def coerce_llm_message(item: LlmMessage | Mapping[str, Any] | Any) -> LlmMessage
                         )
             blocks = tuple(blocks_list)
         return LlmMessage(
-            role=role,  # type: ignore[arg-type]
+            role=role,
             blocks=blocks,
             metadata=dict(item.get("metadata") or {}),
         )
     # 兼容 duck-typed CanonicalMessage 对象
-    role_attr = str(getattr(item, "role", "user"))
+    role_attr = _validate_message_role(str(getattr(item, "role", "user")))
     blocks_attr = getattr(item, "blocks", ()) or ()
     return LlmMessage(
-        role=role_attr,  # type: ignore[arg-type]
+        role=role_attr,
         blocks=tuple(_coerce_block(b) for b in blocks_attr),
         metadata=dict(getattr(item, "metadata", {}) or {}),
     )
@@ -538,9 +567,9 @@ def _coerce_block(b: Any) -> LlmContentBlock:
     if isinstance(b, LlmContentBlock):
         return b
     if isinstance(b, Mapping):
-        btype = str(b.get("type") or "text")
+        btype = _validate_block_type(str(b.get("type") or "text"))
         return LlmContentBlock(
-            type=btype,  # type: ignore[arg-type]
+            type=btype,
             text=str(b.get("text") or ""),
             thinking=str(b.get("thinking") or ""),
             signature=b.get("signature"),
@@ -554,10 +583,14 @@ def _coerce_block(b: Any) -> LlmContentBlock:
             mime_type=str(b.get("mime_type") or b.get("mimeType") or "image/png"),
             filename=b.get("filename"),
             audio_format=b.get("audio_format") or b.get("audioFormat"),
+            task_uid=str(b.get("task_uid") or b.get("taskUid") or ""),
+            task_type=str(b.get("task_type") or b.get("taskType") or ""),
+            title=str(b.get("title") or ""),
+            status=str(b.get("status") or ""),
         )
-    btype = str(getattr(b, "type", "text"))
+    btype = _validate_block_type(str(getattr(b, "type", "text")))
     return LlmContentBlock(
-        type=btype,  # type: ignore[arg-type]
+        type=btype,
         text=str(getattr(b, "text", "")),
         thinking=str(getattr(b, "thinking", "")),
         signature=getattr(b, "signature", None),
@@ -571,4 +604,8 @@ def _coerce_block(b: Any) -> LlmContentBlock:
         mime_type=str(getattr(b, "mime_type", "image/png")),
         filename=getattr(b, "filename", None),
         audio_format=getattr(b, "audio_format", None),
+        task_uid=str(getattr(b, "task_uid", "")),
+        task_type=str(getattr(b, "task_type", "")),
+        title=str(getattr(b, "title", "")),
+        status=str(getattr(b, "status", "")),
     )

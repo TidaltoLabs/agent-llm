@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import math
 import re
@@ -105,13 +106,20 @@ class ChatStructuredDecisionAdapter:
         try:
             chat_client = router_resolver(target_id)
             enable_thinking = bool(model.compat.get("enable_thinking", False))
-            coro = chat_client.complete(
-                [LlmMessage.text("user", self._build_prompt(state, questions))],
-                options=ChatOptions(
+            max_tokens = int(model.compat.get("max_tokens") or 512)
+            complete_kwargs: dict[str, Any] = {
+                "options": ChatOptions(
                     enable_thinking=enable_thinking,
                     temperature=0.0,
+                    max_tokens=max_tokens,
                     response_format={"type": "json_object"},
                 ),
+            }
+            if "disable_retry" in inspect.signature(chat_client.complete).parameters:
+                complete_kwargs["disable_retry"] = True
+            coro = chat_client.complete(
+                [LlmMessage.text("user", self._build_prompt(state, questions))],
+                **complete_kwargs,
             )
             eff_timeout = max(0.2, float(timeout_sec)) if timeout_sec is not None else None
             resp = await asyncio.wait_for(coro, timeout=eff_timeout) if eff_timeout is not None else await coro
