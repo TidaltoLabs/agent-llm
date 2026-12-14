@@ -48,6 +48,7 @@ from tidaltolabs.agent_llm import (
     assemble_chat_request,
     normalize_finish_reason,
     parse_config_dict,
+    to_anthropic_messages,
     to_openai_completions_messages,
 )
 
@@ -1051,3 +1052,183 @@ async def test_m10_review_fix_regressions() -> None:
 
     with pytest.raises(ProviderConfigError):
         parse_config_dict({"providers": {"az": {"preset": "azure"}}, "models": {}})
+
+
+@pytest.mark.asyncio
+async def test_m10_deep_review_p1_p2_and_stream_blindspots() -> None:
+    """回归验证深度代码审查全部 4 P1 + 5 P2 修复与流式盲区覆盖。"""
+    # P1-1: 尾斜杠清洗与 Anthropic /v1 消重
+    oa_slash = ProviderConfig(id="oa_s", base_url="https://api.openai.com/v1/", auth=AuthConfig(token="k"))
+    req_slash = assemble_chat_request(
+        provider=oa_slash,
+        model=ModelSpec(id="oa/4o", provider="oa_s", model_name="gpt-4o", kind="chat", api="openai-completions"),
+        messages=[LlmMessage.text("user", "hi")],
+    )
+    assert req_slash.url == "https://api.openai.com/v1/chat/completions"
+
+    ant_v1 = ProviderConfig(id="ant_v1", base_url="https://proxy.corp/anthropic/v1/", auth=AuthConfig(token="k"))
+    req_ant_v1 = assemble_chat_request(
+        provider=ant_v1,
+        model=ModelSpec(
+            id="a/c", provider="ant_v1", model_name="claude-sonnet-4-5", kind="chat", api="anthropic-messages"
+        ),
+        messages=[LlmMessage.text("user", "hi")],
+    )
+    assert req_ant_v1.url == "https://proxy.corp/anthropic/v1/messages"
+
+    # P1-2: to_anthropic_messages cache_control 跳过末尾 thinking 块
+    ant_msgs_in = [
+        LlmMessage.text("user", "分析"),
+        LlmMessage(
+            role="assistant",
+            blocks=(
+                LlmContentBlock(type="text", text="可缓存片段"),
+                LlmContentBlock(type="thinking", thinking="思考收尾", signature="sig_1"),
+            ),
+        ),
+    ]
+    _, ant_wire = to_anthropic_messages(ant_msgs_in, enable_cache_control=True)
+    assert ant_wire[-1]["content"][1]["type"] == "thinking"
+    assert "cache_control" not in ant_wire[-1]["content"][1]
+    assert ant_wire[-1]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+    # P1-3: Gemini 文本级 thinking + thoughtSignature 同模型往返保留，异模剥离
+    gemini_history = [
+        LlmMessage.text("user", "继续"),
+        LlmMessage(
+            role="assistant",
+            blocks=(
+                LlmContentBlock(type="thinking", thinking="Gemini 思考", signature="gsig_txt_7"),
+                LlmContentBlock(type="text", text="初步结论"),
+            ),
+            metadata={"source_model": "gemini-2.5-flash", "source_api": "google-genai"},
+        ),
+        LlmMessage.text("user", "展开说明"),
+    ]
+    req_gg_same = assemble_chat_request(
+        provider=ProviderConfig.from_preset("google", api_key="k"),
+        model=ModelSpec(id="gg/f", provider="google", model_name="gemini-2.5-flash", kind="chat", api="google-genai"),
+        messages=gemini_history,
+    )
+    assert req_gg_same.body["contents"][1]["parts"][0] == {
+        "text": "Gemini 思考",
+        "thought": True,
+        "thoughtSignature": "gsig_txt_7",
+    }
+
+    # P1-4: LlmRouter 动态 override_slot 临时槽位支持直接调用 explain_model / assemble_chat_request
+    cfg = LlmKitConfig(
+        providers={"oa": ProviderConfig.from_preset("openai", api_key="sk-oa")},
+        models={
+            "oa/gpt4o": ModelSpec(
+                id="oa/gpt4o", provider="oa", model_name="gpt-4o", kind="chat", api="openai-completions"
+            ),
+        },
+        slots={},
+    )
+    router = LlmRouter(cfg)
+    with router.override_slot("chat.temp", "oa/gpt4o"):
+        exp_temp = router.explain_model("chat.temp")
+        asm_temp = router.assemble_chat_request("chat.temp", [LlmMessage.text("user", "hi")])
+        assert exp_temp["is_slot"] is True
+        assert exp_temp["model_id"] == "oa/gpt4o"
+        assert asm_temp.url == "https://api.openai.com/v1/chat/completions"
+
+    # P2-1 & P2-2 & P2-3: 无来源签名剥离、from_preset("azure") 空地址拒绝、OpenAI 网关硬约束不反转
+    unverified_msg = [
+        LlmMessage.text("user", "q"),
+        LlmMessage(
+            role="assistant",
+            blocks=(
+                LlmContentBlock(type="thinking", thinking="未标来源", signature="opaque_sig"),
+                LlmContentBlock(type="text", text="答"),
+            ),
+        ),
+        LlmMessage.text("user", "next"),
+    ]
+    req_unver = assemble_chat_request(
+        provider=ProviderConfig.from_preset("anthropic", api_key="k"),
+        model=ModelSpec(
+            id="ant/s", provider="anthropic", model_name="claude-sonnet-4-5", kind="chat", api="anthropic-messages"
+        ),
+        messages=unverified_msg,
+    )
+    assert "stripped_unverified_thinking_signature" in req_unver.diagnostics
+    assert "opaque_sig" not in json.dumps(req_unver.body, ensure_ascii=False)
+
+    with pytest.raises(ProviderConfigError):
+        ProviderConfig.from_preset("azure", api_key="az-k")
+
+    # 即使自定义通用模型声明 supports_top_k=True，OpenAI 预设通配行仍强制压制 top_k
+    custom_reg = ModelCapabilityRegistry().with_overrides([
+        ModelCapability(match="gpt-4o", kind="exact", compat={"supports_top_k": True}),
+    ])
+    req_oa_hard = assemble_chat_request(
+        provider=ProviderConfig.from_preset("openai", api_key="k"),
+        model=ModelSpec(id="oa/4o", provider="openai", model_name="gpt-4o", kind="chat", api="openai-completions"),
+        messages=[LlmMessage.text("user", "hi")],
+        options=ChatOptions(top_k=20),
+        capability_registry=custom_reg,
+    )
+    assert "top_k" not in req_oa_hard.body
+    assert "dropped_top_k" in req_oa_hard.diagnostics
+
+    # P2-5a: OpenAiResponsesAdapter.stream()（reasoning 摘要 + text + incomplete）
+    resp_sse = "".join([
+        'data: {"type":"response.reasoning_summary_text.delta","delta":"推理中"}\n\n',
+        'data: {"type":"response.output_text.delta","delta":"半截输出"}\n\n',
+        'data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"fc1",'
+        '"name":"query_sales","arguments":"{\\"quarter\\":\\"Q3\\"}"}}\n\n',
+        'data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},'
+        '"usage":{"input_tokens":10,"output_tokens":30,"output_tokens_details":{"reasoning_tokens":11}}}}\n\n',
+    ])
+    adapter_resp = OpenAiResponsesAdapter()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, text=resp_sse))
+    ) as c_resp:
+        r_chunks = [
+            c
+            async for c in adapter_resp.stream(
+                client=c_resp,
+                provider=ProviderConfig.from_preset("openai", api_key="k"),
+                model=ModelSpec(id="oa/o3r", provider="openai", model_name="o3", kind="chat", api="openai-responses"),
+                messages=[LlmMessage.text("user", "hi")],
+            )
+        ]
+    assert "".join(c.delta for c in r_chunks if c.kind == "thinking_delta") == "推理中"
+    assert "".join(c.delta for c in r_chunks if c.kind == "content_delta") == "半截输出"
+    assert r_chunks[-1].tool_calls[0].arguments == {"quarter": "Q3"}
+    assert r_chunks[-1].finish_reason == "max_output_tokens"
+    assert r_chunks[-1].normalized_finish_reason == "length"
+    assert r_chunks[-1].usage is not None and r_chunks[-1].usage.reasoning_tokens == 11
+
+    # P2-5b: OpenAiCompletionsAdapter.stream() 提取 reasoning_details 与 reasoning_tokens
+    comp_sse = "".join([
+        'data: {"choices":[{"delta":{"reasoning_details":[{"text":"步骤A"}]},"finish_reason":null}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"答案"},"finish_reason":"stop"}],'
+        '"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13,'
+        '"completion_tokens_details":{"reasoning_tokens":4}}}\n\n',
+        "data: [DONE]\n\n",
+    ])
+    adapter_comp = OpenAiCompletionsAdapter()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, text=comp_sse))
+    ) as c_comp:
+        c_chunks = [
+            c
+            async for c in adapter_comp.stream(
+                client=c_comp,
+                provider=ProviderConfig.from_preset("openrouter", api_key="k"),
+                model=ModelSpec(
+                    id="or/d",
+                    provider="openrouter",
+                    model_name="deepseek/deepseek-r1",
+                    kind="chat",
+                    api="openai-completions",
+                ),
+                messages=[LlmMessage.text("user", "hi")],
+            )
+        ]
+    assert "".join(c.delta for c in c_chunks if c.kind == "thinking_delta") == "步骤A"
+    assert "".join(c.delta for c in c_chunks if c.kind == "content_delta") == "答案"
+    assert c_chunks[-1].usage is not None and c_chunks[-1].usage.reasoning_tokens == 4

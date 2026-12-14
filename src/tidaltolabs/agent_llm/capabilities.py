@@ -641,6 +641,12 @@ DEFAULT_MODEL_CAPABILITIES: tuple[ModelCapability, ...] = (
     ModelCapability(
         match="*",
         kind="wildcard",
+        provider_preset="openai",
+        compat={"supports_top_k": False},
+    ),
+    ModelCapability(
+        match="*",
+        kind="wildcard",
         provider_preset="ollama",
         thinking_toggle="ollama",
         compat={"thinking_control": "ollama", "supports_usage_in_streaming": False},

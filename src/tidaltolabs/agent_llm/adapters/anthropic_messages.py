@@ -10,6 +10,8 @@ from typing import Any
 import httpx
 
 from tidaltolabs.agent_llm.adapters.base import (
+    map_httpx_errors,
+    parse_json_object,
     raise_for_http_error,
     raise_for_http_error_async,
 )
@@ -19,7 +21,6 @@ from tidaltolabs.agent_llm.assembly import (
     assemble_chat_request,
 )
 from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, ModelCapabilityRegistry
-from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
 from tidaltolabs.agent_llm.streaming import iter_sse_events
 from tidaltolabs.agent_llm.types import (
@@ -112,7 +113,7 @@ class AnthropicMessagesAdapter:
         tool_calls: list[ToolCall] = []
         thinking_sigs: dict[int, list[str]] = {}
 
-        try:
+        with map_httpx_errors(provider.id, model.id, stream=True):
             async with client.stream(
                 "POST",
                 assembled.url,
@@ -182,22 +183,6 @@ class AnthropicMessagesAdapter:
                                 total_tokens=usage.prompt_tokens + out_t,
                                 cached_tokens=usage.cached_tokens,
                             )
-        except httpx.TimeoutException as exc:
-            raise LlmError("LLM_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
-        except httpx.StreamError as exc:
-            raise LlmError(
-                "LLM_STREAM_ERROR",
-                f"读取 {provider.id} 流式响应中断: {exc}",
-                status_code=503,
-                retryable=True,
-            ) from exc
-        except httpx.RequestError as exc:
-            raise LlmError(
-                "LLM_NETWORK_ERROR",
-                f"连接 {provider.id} 失败: {exc}",
-                status_code=503,
-                retryable=True,
-            ) from exc
 
         # 流在 max_tokens 截断或早断时可能未发 content_block_stop，需统一 flush 未闭合 tool_use 块
         for idx in sorted(active_blocks):
@@ -249,7 +234,7 @@ class AnthropicMessagesAdapter:
             transform_registry=self._transform_registry,
         )
 
-        try:
+        with map_httpx_errors(provider.id, model.id):
             resp = await client.post(
                 assembled.url,
                 headers=assembled.headers,
@@ -258,38 +243,7 @@ class AnthropicMessagesAdapter:
                 timeout=provider.timeout_ms / 1000.0,
             )
             raise_for_http_error(resp, provider.id, model.api)
-            data = resp.json()
-        except httpx.TimeoutException as exc:
-            raise LlmError("LLM_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
-        except httpx.StreamError as exc:
-            raise LlmError(
-                "LLM_STREAM_ERROR",
-                f"读取 {provider.id} 响应流中断: {exc}",
-                status_code=503,
-                retryable=True,
-            ) from exc
-        except httpx.RequestError as exc:
-            raise LlmError(
-                "LLM_NETWORK_ERROR",
-                f"连接 {provider.id} 失败: {exc}",
-                status_code=503,
-                retryable=True,
-            ) from exc
-        except ValueError as exc:
-            raise LlmError(
-                "LLM_INVALID_JSON",
-                f"{provider.id} 返回非合法 JSON 响应体: {exc}",
-                status_code=502,
-                retryable=True,
-            ) from exc
-
-        if not isinstance(data, dict):
-            raise LlmError(
-                "LLM_INVALID_JSON",
-                f"{provider.id} 返回非 JSON 对象响应体: {type(data).__name__}",
-                status_code=502,
-                retryable=True,
-            )
+            data = parse_json_object(resp, provider.id)
 
         texts: list[str] = []
         thinkings: list[str] = []

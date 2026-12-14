@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from typing import Any, Protocol
 
 import httpx
@@ -85,6 +86,41 @@ async def raise_for_http_error_async(response: httpx.Response, provider_id: str,
     except Exception:
         snippet = ""
     raise _build_http_error(response, provider_id, api_name, snippet)
+
+
+@contextlib.contextmanager
+def map_httpx_errors(provider_id: str, model_id: str, *, stream: bool = False) -> Iterator[None]:
+    """统一将 httpx 超时/断流/网络异常映射为结构化 LlmError（保持精确错误码与可重试语义）。"""
+    try:
+        yield
+    except httpx.TimeoutException as exc:
+        raise LlmError("LLM_TIMEOUT", f"请求 {model_id} 超时", status_code=504, retryable=True) from exc
+    except httpx.StreamError as exc:
+        msg = f"读取 {provider_id} {'流式响应' if stream else '响应流'}中断: {exc}"
+        raise LlmError("LLM_STREAM_ERROR", msg, status_code=503, retryable=True) from exc
+    except httpx.RequestError as exc:
+        raise LlmError("LLM_NETWORK_ERROR", f"连接 {provider_id} 失败: {exc}", status_code=503, retryable=True) from exc
+
+
+def parse_json_object(response: httpx.Response, provider_id: str) -> dict[str, Any]:
+    """解析并校验响应体为 JSON 对象，格式非法或非对象时抛出 LLM_INVALID_JSON。"""
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise LlmError(
+            "LLM_INVALID_JSON",
+            f"{provider_id} 返回非合法 JSON 响应体: {exc}",
+            status_code=502,
+            retryable=True,
+        ) from exc
+    if not isinstance(data, dict):
+        raise LlmError(
+            "LLM_INVALID_JSON",
+            f"{provider_id} 返回非 JSON 对象响应体: {type(data).__name__}",
+            status_code=502,
+            retryable=True,
+        )
+    return data
 
 
 class ChatWireAdapter(Protocol):

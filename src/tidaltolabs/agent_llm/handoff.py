@@ -372,13 +372,18 @@ def to_anthropic_messages(
             system_payload = joined_sys
     if enable_cache_control and out:
         last_content = out[-1].get("content")
-        if isinstance(last_content, list) and last_content and isinstance(last_content[-1], dict):
-            last_content[-1]["cache_control"] = {"type": "ephemeral"}
+        if isinstance(last_content, list):
+            for blk in reversed(last_content):
+                if isinstance(blk, dict) and blk.get("type") not in ("thinking", "redacted_thinking"):
+                    blk["cache_control"] = {"type": "ephemeral"}
+                    break
     return system_payload, out
 
 
 def to_google_genai_contents(
     messages: Sequence[LlmMessage | Any],
+    *,
+    include_thought_parts: bool = False,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """转换为 Google Gemini `generateContent` 的 `(systemInstruction, contents)`（支持多模态与 thoughtSignature）。"""
     system_texts: list[str] = []
@@ -391,11 +396,17 @@ def to_google_genai_contents(
 
         thought_sigs = msg.metadata.get("thought_signatures")
         sig_map = thought_sigs if isinstance(thought_sigs, dict) else {}
+        allow_thoughts = include_thought_parts or str(msg.metadata.get("source_api") or "") == "google-genai"
         parts: list[dict[str, Any]] = []
         role = "model" if msg.role == "assistant" else "user"
         for b in msg.blocks:
             if b.type == "text" and b.text:
                 parts.append({"text": b.text})
+            elif b.type == "thinking" and allow_thoughts and (b.thinking or b.signature):
+                t_part: dict[str, Any] = {"text": b.thinking, "thought": True}
+                if b.signature:
+                    t_part["thoughtSignature"] = b.signature
+                parts.append(t_part)
             elif b.type == "tool_call":
                 part: dict[str, Any] = {"functionCall": {"name": b.name, "args": b.arguments}}
                 sig = b.signature or sig_map.get(b.call_id)

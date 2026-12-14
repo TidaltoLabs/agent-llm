@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from tidaltolabs.agent_llm.errors import ProviderConfigError
 from tidaltolabs.agent_llm.types import AuthConfig, AuthType, ProviderConfig
 
 
@@ -48,6 +49,8 @@ class ProviderPreset:
     ) -> ProviderConfig:
         """基于当前预设快速构造强类型 ProviderConfig。"""
         eff_base = (base_url or self.default_base_url).rstrip("/")
+        if not eff_base:
+            raise ProviderConfigError(f"预设 {self.id} 未包含默认地址，请显式传入 base_url")
         headers = {str(k): str(v) for k, v in self.default_headers.items()}
         if default_headers:
             headers.update({str(k): str(v) for k, v in default_headers.items()})

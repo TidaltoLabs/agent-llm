@@ -257,6 +257,10 @@ def prepare_messages_for_target(
         same_model = src_model is None or normalize_model_name(str(src_model)) == norm_target
         same_api = src_api is None or str(src_api) == target_api
         is_compatible_replay = same_model and same_api
+        # 对带加密签名的消息要求存在明确来源元数据（或显式 preserve_thinking），防止未知来源签名跨网关触发 400
+        has_verified_source = (src_model is not None and src_api is not None) or bool(
+            msg.metadata.get("preserve_thinking")
+        )
 
         # 跨轮次旧 assistant 的思考块在默认策略下剥离，仅保留最近 user 之后工具循环或显式 preserve_thinking
         in_active_tool_loop = idx > last_user_idx and bool(
@@ -274,11 +278,18 @@ def prepare_messages_for_target(
                     else:
                         diag.append("stripped_foreign_thinking")
                     continue
+                if blk.signature and not has_verified_source:
+                    diag.append("stripped_unverified_thinking_signature")
+                    continue
                 if target_api == "anthropic-messages":
                     if not blk.signature:
                         diag.append("stripped_unsigned_anthropic_thinking")
                         continue
                     new_blocks.append(blk)
+                    continue
+                if target_api == "google-genai":
+                    if blk.signature:
+                        new_blocks.append(blk)
                     continue
                 if target_api == "openai-completions":
                     if in_active_tool_loop or msg.metadata.get("preserve_thinking"):
@@ -287,7 +298,9 @@ def prepare_messages_for_target(
                 continue
 
             if blk.type == "tool_call":
-                if blk.signature and (not is_compatible_replay or target_api != "google-genai"):
+                if blk.signature and (
+                    not is_compatible_replay or not has_verified_source or target_api != "google-genai"
+                ):
                     diag.append("stripped_foreign_thought_signature")
                     blk = LlmContentBlock(
                         type="tool_call",
@@ -300,7 +313,7 @@ def prepare_messages_for_target(
 
             new_blocks.append(blk)
 
-        if not is_compatible_replay or target_api != "google-genai":
+        if not is_compatible_replay or not has_verified_source or target_api != "google-genai":
             if "thought_signatures" in new_meta:
                 new_meta.pop("thought_signatures", None)
                 if "stripped_foreign_thought_signature" not in diag:
@@ -775,7 +788,7 @@ def _assemble_google_genai(
     diagnostics: list[str],
 ) -> dict[str, Any]:
     opts = ctx.options
-    sys_inst, contents = to_google_genai_contents(prepared_msgs)
+    sys_inst, contents = to_google_genai_contents(prepared_msgs, include_thought_parts=True)
     gen_cfg: dict[str, Any] = {"maxOutputTokens": _effective_max_tokens(ctx)}
 
     temp = _clamp_temperature(opts.temperature, ctx.resolved, ctx.policy, diagnostics)
@@ -855,23 +868,26 @@ def _assemble_google_genai(
 
 
 def _default_endpoint(api: str, provider: ProviderConfig, model: ModelSpec, *, stream: bool) -> str:
+    base = provider.base_url.rstrip("/")
     explicit_path = model.compat.get("endpoint_path")
     if explicit_path:
         path = str(explicit_path)
         if not path.startswith("/"):
             path = f"/{path}"
-        return f"{provider.base_url}{path}"
+        return f"{base}{path}"
 
     if api == "openai-completions":
-        return f"{provider.base_url}/chat/completions"
+        return f"{base}/chat/completions"
     if api == "openai-responses":
-        return f"{provider.base_url}/responses"
+        return f"{base}/responses"
     if api == "anthropic-messages":
-        return f"{provider.base_url}/v1/messages"
+        # 兼容将 base_url 配到 .../v1 的中转网关与官方根地址，避免拼出 /v1/v1/messages
+        msg_path = "/messages" if base.endswith("/v1") else "/v1/messages"
+        return f"{base}{msg_path}"
     if api == "google-genai":
         action = "streamGenerateContent" if stream else "generateContent"
-        return f"{provider.base_url}/models/{model.model_name}:{action}"
-    return provider.base_url
+        return f"{base}/models/{model.model_name}:{action}"
+    return base
 
 
 def assemble_chat_request(

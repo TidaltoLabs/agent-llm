@@ -627,11 +627,16 @@ class LlmRouter:
 
     def _resolve_target_pair(self, target: str, *, is_slot: bool | None) -> tuple[ProviderConfig, ModelSpec, bool]:
         """解析目标模型或槽位对应的 ProviderConfig、ModelSpec 及最终 is_slot 判定。"""
+        overrides = self._slot_overrides.get()
         use_slot = (
-            is_slot if is_slot is not None else (target not in self._config.models and target in self._config.slots)
+            is_slot
+            if is_slot is not None
+            else (
+                target not in self._config.models
+                and (target in self._config.slots or bool(overrides and target in overrides))
+            )
         )
         if use_slot:
-            overrides = self._slot_overrides.get()
             if overrides and target in overrides:
                 model_id = overrides[target]
                 found = self._config.models.get(model_id)
