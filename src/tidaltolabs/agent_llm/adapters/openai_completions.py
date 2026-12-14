@@ -23,7 +23,6 @@ from tidaltolabs.agent_llm.assembly import (
 from tidaltolabs.agent_llm.capabilities import (
     DEFAULT_CAPABILITY_REGISTRY,
     ModelCapabilityRegistry,
-    ResolvedCapability,
 )
 from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
 from tidaltolabs.agent_llm.streaming import (
@@ -57,46 +56,6 @@ class OpenAiCompletionsAdapter:
         self._capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
         self._preset_registry = preset_registry or DEFAULT_PRESET_REGISTRY
         self._transform_registry = transform_registry or DEFAULT_TRANSFORM_REGISTRY
-
-    def _resolve_capability(
-        self,
-        model: ModelSpec,
-        provider: ProviderConfig | None = None,
-    ) -> ResolvedCapability:
-        preset_id = self._preset_registry.detect(provider).id if provider else None
-        preset_obj = self._preset_registry.get(preset_id) if preset_id else None
-        return self._capability_registry.resolve(
-            model.model_name,
-            provider_preset=preset_id,
-            preset_compat=preset_obj.default_compat if preset_obj else None,
-            model_compat=model.compat,
-            api=model.api,
-        )
-
-    def _build_body(
-        self,
-        model: ModelSpec,
-        messages: Sequence[LlmMessage | Any],
-        tools: Sequence[dict[str, Any]] = (),
-        options: ChatOptions | None = None,
-        *,
-        stream: bool = True,
-        provider: ProviderConfig | None = None,
-    ) -> dict[str, Any]:
-        """兼容直调接口：委托统一五步装配函数构造请求体字典。"""
-        eff_provider = provider or ProviderConfig(id=model.provider or "compat", base_url="http://localhost/v1")
-        assembled = assemble_chat_request(
-            provider=eff_provider,
-            model=model,
-            messages=messages,
-            tools=tools,
-            options=options,
-            stream=stream,
-            capability_registry=self._capability_registry,
-            preset_registry=self._preset_registry,
-            transform_registry=self._transform_registry,
-        )
-        return assembled.body
 
     @staticmethod
     def _extract_reasoning_text(obj: dict[str, Any], field_mode: str) -> str:

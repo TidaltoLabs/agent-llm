@@ -22,6 +22,7 @@ from tidaltolabs.agent_llm import (
     RetryPolicy,
     SlotBinding,
     ToolCallAccumulator,
+    assemble_chat_request,
     coerce_llm_message,
     run_judgment,
 )
@@ -74,9 +75,16 @@ def test_resolve_capability_respects_model_spec_and_override_slot() -> None:
 
 def test_top_k_sent_for_non_qwen_and_tool_call_none_index_and_coerce_reasoning() -> None:
     """非 Qwen 模型保留 top_k；ToolCallAccumulator 容忍 index=None；coerce 读取 reasoning_content。"""
-    adapter = OpenAiCompletionsAdapter()
+    provider = ProviderConfig(id="p1", base_url="http://localhost/v1")
     model = ModelSpec(id="ds", provider="p1", model_name="deepseek-chat", kind="chat", api="openai-completions")
-    body = adapter._build_body(model, [{"role": "user", "content": "hi"}], [], ChatOptions(top_k=20), stream=False)
+    body = assemble_chat_request(
+        provider=provider,
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[],
+        options=ChatOptions(top_k=20),
+        stream=False,
+    ).body
     assert body["top_k"] == 20
 
     acc = ToolCallAccumulator()

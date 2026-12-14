@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## [1.0.0-beta.6] - Unreleased
+
+### 破坏性清理与 RC API 冻结准备
+- **移除未消费抽象与历史兼容补丁**：
+  - 删除 `ChatCompat` / `DecisionCompat` / `EmbeddingCompat` / `RerankCompat` 数据类及其 `__init__` 导出；
+  - `ModelSpec.context_window` 与 `ModelSpec.max_output_tokens` 默认值改为 `None`（消除 `128_000` / `16_384` 哨兵值比较），`parse_config_dict` 停止将窗口与输出上限回填至 `compat` 字典；
+  - 新增 `WindowSource = "explicit"`，当通过 `compat` 或 `ModelSpec` 显式声明窗口时标记为 `"explicit"`；
+  - 清理 `qwen_vllm` 兼容别名（统一使用 `qwen_chat_template`）、`OpenAiCompletionsAdapter._resolve_capability` / `_build_body`、`MALFORMED_ARGS_KEYS` 中的 `__malformed_arguments__` 以及 `RoutedDecisionClient.decide` / `run_judgment` 的 `inspect.signature` 反射兼容。
+- **公开强类型路由与窗口解析接口**：
+  - 将 `RoutedChatClient`、`RoutedDecisionClient`、`RoutedEmbeddingClient`、`RoutedRerankClient` 及 `AuthType`、`MessageRole` 纳入 `__all__` 正式导出；
+  - `RoutedChatClient.complete` 公开参数 `disable_retry: bool = False`（取代 `_skip_retry`）；
+  - `LlmRouter` 新增公开方法 `resolve_context_window(target, *, is_slot=True, default=None)`，供上层内核统一查询模型上下文窗口，避免跨包探测 `_slot_overrides` 私有字段。
+
 ## [1.0.0-beta.5] - 2026-12-14
 
 ### 新增与架构升级

@@ -24,7 +24,7 @@ ThinkingToggle = Literal[
     "gemini_budget",
 ]
 ReasoningField = Literal["reasoning_content", "reasoning", "both"]
-WindowSource = Literal["measured", "probed", "typical"]
+WindowSource = Literal["explicit", "measured", "probed", "typical"]
 MatchKind = Literal["exact", "prefix", "wildcard"]
 Modality = Literal["text", "image", "audio", "file"]
 
@@ -792,10 +792,8 @@ class ModelCapabilityRegistry:
 
         eff_thinking: ThinkingToggle = _pick("thinking_toggle", DEFAULT_THINKING_TOGGLE)
         raw_tc = merged_compat.get("thinking_control")
-        if isinstance(raw_tc, str) and raw_tc not in ("", "auto", "qwen_vllm"):
+        if isinstance(raw_tc, str) and raw_tc not in ("", "auto"):
             eff_thinking = raw_tc  # type: ignore[assignment]
-        elif raw_tc == "qwen_vllm":
-            eff_thinking = "qwen_chat_template"
 
         raw_re = merged_compat.get("reasoning_extract")
         eff_reasoning_field: ReasoningField = _pick("reasoning_field", DEFAULT_REASONING_FIELD)
@@ -809,16 +807,15 @@ class ModelCapabilityRegistry:
             else _pick("reasoning_fallback_into_content", DEFAULT_REASONING_FALLBACK)
         )
 
-        # Layer 4 窗口与输出上限覆写（compat > ModelSpec 非默认值 > 能力表解析值）
+        # Layer 4 窗口与输出上限覆写（compat 显式声明 > ModelSpec 显式声明 > 能力表精确行 > 保守兜底）
         compat_ctx = merged_compat.get("context_window")
+        eff_win_source: WindowSource | None = win_source
         if isinstance(compat_ctx, int) and not isinstance(compat_ctx, bool) and compat_ctx > 0:
             eff_ctx = compat_ctx
-        elif (
-            context_window_override is not None
-            and context_window_override > 0
-            and context_window_override != 128_000
-        ):
+            eff_win_source = "explicit"
+        elif context_window_override is not None and context_window_override > 0:
             eff_ctx = int(context_window_override)
+            eff_win_source = "explicit"
         else:
             eff_ctx = ctx_window
 
@@ -826,11 +823,7 @@ class ModelCapabilityRegistry:
         compat_max_out = merged_compat.get("max_output_tokens")
         if isinstance(compat_max_out, int) and not isinstance(compat_max_out, bool) and compat_max_out > 0:
             eff_max_out: int | None = compat_max_out
-        elif (
-            max_output_tokens_override is not None
-            and max_output_tokens_override > 0
-            and (max_output_tokens_override != 16_384 or base_max_out is None)
-        ):
+        elif max_output_tokens_override is not None and max_output_tokens_override > 0:
             eff_max_out = int(max_output_tokens_override)
         else:
             eff_max_out = base_max_out
@@ -845,7 +838,7 @@ class ModelCapabilityRegistry:
             known_defects=tuple(defects),
             matched=tuple(matched_labels),
             context_window=eff_ctx,
-            window_source=win_source,
+            window_source=eff_win_source,
             max_output_tokens=eff_max_out,
             provider_preset=eff_preset,
             compat=merged_compat,

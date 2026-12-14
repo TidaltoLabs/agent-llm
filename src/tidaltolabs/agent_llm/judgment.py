@@ -16,7 +16,7 @@ from tidaltolabs.agent_llm.retry import (
     is_truncated,
     run_with_transient_retry,
 )
-from tidaltolabs.agent_llm.router import LlmRouter
+from tidaltolabs.agent_llm.router import LlmRouter, RoutedChatClient
 from tidaltolabs.agent_llm.streaming import is_malformed_tool_args
 from tidaltolabs.agent_llm.types import ChatOptions, ChatResponse, LlmMessage, ToolCall
 
@@ -207,8 +207,8 @@ async def run_judgment(
                 _tools: list[dict[str, Any]] = tools_schema,
                 _opts: ChatOptions = options,
             ) -> ChatResponse:
-                if "_skip_retry" in inspect.signature(client.complete).parameters:
-                    return await client.complete(_msgs, tools=_tools, options=_opts, _skip_retry=True)
+                if isinstance(client, RoutedChatClient):
+                    return await client.complete(_msgs, tools=_tools, options=_opts, disable_retry=True)
                 return await client.complete(_msgs, tools=_tools, options=_opts)
 
             if spec.retry_policy is not None:

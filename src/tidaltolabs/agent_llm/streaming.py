@@ -14,7 +14,7 @@ _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 
 #: 工具参数 JSON 解析失败时在 ToolCall.arguments 中保留的原文键名
-MALFORMED_ARGS_KEYS: tuple[str, ...] = ("_raw", "__malformed_arguments__")
+MALFORMED_ARGS_KEYS: tuple[str, ...] = ("_raw",)
 
 
 def is_malformed_tool_args(arguments: dict[str, Any] | None) -> bool:

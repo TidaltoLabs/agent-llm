@@ -131,10 +131,8 @@ def parse_config_dict(
         if kind not in ("chat", "decision", "embedding", "rerank"):
             raise ProviderConfigError(f"不支持的模型类别: {kind!r}")
         raw_compat = dict(m_item.get("compat") or {})
-        if "context_window" in m_item and m_item["context_window"] is not None:
-            raw_compat.setdefault("context_window", int(m_item["context_window"]))
-        if "max_output_tokens" in m_item and m_item["max_output_tokens"] is not None:
-            raw_compat.setdefault("max_output_tokens", int(m_item["max_output_tokens"]))
+        raw_ctx = m_item.get("context_window")
+        raw_max_out = m_item.get("max_output_tokens")
         provider_obj = providers[provider_id]
         preset_for_model = DEFAULT_PRESET_REGISTRY.get(provider_obj.preset) if provider_obj.preset else None
         raw_api = m_item.get("api") or (preset_for_model.default_api if preset_for_model and kind == "chat" else "")
@@ -146,8 +144,8 @@ def parse_config_dict(
             model_name=str(m_item.get("model_name") or mid.split("/", 1)[-1]),
             kind=kind,
             api=str(raw_api),
-            context_window=int(m_item.get("context_window", 128_000)),
-            max_output_tokens=int(m_item.get("max_output_tokens", 16_384)),
+            context_window=int(raw_ctx) if raw_ctx is not None else None,
+            max_output_tokens=int(raw_max_out) if raw_max_out is not None else None,
             capabilities={str(k): bool(v) for k, v in (m_item.get("capabilities") or {}).items()},
             compat=raw_compat,
             cost_per_million_input=float(m_item.get("cost_per_million_input", 0.0)),

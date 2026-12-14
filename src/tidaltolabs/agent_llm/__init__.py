@@ -104,7 +104,13 @@ from tidaltolabs.agent_llm.retry import (
     is_truncated,
     run_with_transient_retry,
 )
-from tidaltolabs.agent_llm.router import LlmRouter
+from tidaltolabs.agent_llm.router import (
+    LlmRouter,
+    RoutedChatClient,
+    RoutedDecisionClient,
+    RoutedEmbeddingClient,
+    RoutedRerankClient,
+)
 from tidaltolabs.agent_llm.streaming import (
     MALFORMED_ARGS_KEYS,
     ThinkTagStreamParser,
@@ -114,26 +120,24 @@ from tidaltolabs.agent_llm.streaming import (
 )
 from tidaltolabs.agent_llm.types import (
     AuthConfig,
-    ChatCompat,
+    AuthType,
     ChatOptions,
     ChatResponse,
     ChatStreamChunk,
     DecisionAnswer,
-    DecisionCompat,
     DecisionDiagnostics,
     DecisionQuestion,
     DecisionResult,
-    EmbeddingCompat,
     EmbeddingResult,
     LlmContentBlock,
     LlmKitConfig,
     LlmMessage,
+    MessageRole,
     ModelKind,
     ModelSpec,
     NormalizedFinishReason,
     PingResult,
     ProviderConfig,
-    RerankCompat,
     RerankItem,
     RerankResult,
     SlotBinding,
@@ -144,7 +148,7 @@ from tidaltolabs.agent_llm.types import (
     normalize_finish_reason,
 )
 
-__version__ = "1.0.0b5"
+__version__ = "1.0.0b6"
 
 __all__ = [
     "__version__",
@@ -164,8 +168,8 @@ __all__ = [
     "AnthropicMessagesAdapter",
     "AssembledRequest",
     "AuthConfig",
+    "AuthType",
     "CallbackConfigSource",
-    "ChatCompat",
     "ChatOptions",
     "ChatResponse",
     "ChatStreamChunk",
@@ -174,12 +178,10 @@ __all__ = [
     "CohereRerankAdapter",
     "ConfigSource",
     "DecisionAnswer",
-    "DecisionCompat",
     "DecisionDiagnostics",
     "DecisionQuestion",
     "DecisionResult",
     "DecisionWireAdapter",
-    "EmbeddingCompat",
     "EmbeddingResult",
     "EmbeddingWireAdapter",
     "FailurePolicy",
@@ -194,6 +196,7 @@ __all__ = [
     "LlmMessage",
     "LlmRouter",
     "MatchKind",
+    "MessageRole",
     "Modality",
     "ModelCapability",
     "ModelCapabilityRegistry",
@@ -214,12 +217,15 @@ __all__ = [
     "ReasoningField",
     "RequestTransform",
     "RequestTransformRegistry",
-    "RerankCompat",
     "RerankItem",
     "RerankResult",
     "RerankWireAdapter",
     "ResolvedCapability",
     "RetryPolicy",
+    "RoutedChatClient",
+    "RoutedDecisionClient",
+    "RoutedEmbeddingClient",
+    "RoutedRerankClient",
     "SlotBinding",
     "SlotNotFoundError",
     "StaticConfigSource",

@@ -6,16 +6,16 @@
 
 ## 安装
 
-当前稳定线为 `0.3.0`，`v1.0.0-beta.3` 已作为 PEP 440 预发布版（`1.0.0b3`）发布：
+当前稳定线为 `0.3.0`，`v1.0.0-beta.6` 对应的 PEP 440 预发布版为 `1.0.0b6`：
 
 ```bash
-# 安装 v1.0.0-beta.3 预发布版（推荐联调使用）
-pip install "tidaltolabs-agent-llm==1.0.0b3"
+# 安装 v1.0.0-beta.6 预发布版（推荐联调使用）
+pip install "tidaltolabs-agent-llm==1.0.0b6"
 # 或开启预发布解析
 pip install --pre tidaltolabs-agent-llm
 
 # uv 项目中添加预发布依赖
-uv add --prerelease=allow "tidaltolabs-agent-llm>=1.0.0b3"
+uv add --prerelease=allow "tidaltolabs-agent-llm>=1.0.0b6"
 ```
 
 ## 支持的协议矩阵
@@ -33,7 +33,7 @@ uv add --prerelease=allow "tidaltolabs-agent-llm>=1.0.0b3"
 | `rerank` | `cohere-rerank` | 通用 `/v1/rerank` 精排（兼容 Cohere / BGE-Reranker / Jina / vLLM / SiliconFlow） |
 | `rerank` | `noop` | Fail-Open 原序返回占位 |
 
-## 核心特性（`v0.3.0` ~ `v1.0.0-beta.3`）
+## 核心特性（`v0.3.0` ~ `v1.0.0-beta.6`）
 
 1. **声明式单步判断契约（`JudgmentSpec` + `run_judgment`）**：
    - 填补 `DecisionWireAdapter`（轻量分类打分）与完整 ReAct 循环之间的空白，统一承接上下文压缩、语义安全复核、入参修复、出口语言改写等单步结构化判定；
@@ -43,7 +43,7 @@ uv add --prerelease=allow "tidaltolabs-agent-llm>=1.0.0b3"
    - `is_truncated(resp, max_tokens=...)` 同时检测 `finish_reason` 与 `completion_tokens >= max_tokens`，捕获网关将参数写一半被截断误报为 `tool_calls` 的隐性截断，并由 `complete_with_truncation_retry` 自动翻倍预算重跑。
 3. **声明式模型能力表与运行时热切（`ModelCapabilityRegistry` + `LlmRouter`）**：
    - `ModelCapabilityRegistry` / `DEFAULT_CAPABILITY_REGISTRY` 统一维护各模型家族的上下文窗口（标注 `measured`/`probed`/`typical` 来源与 32K 兜底）、`thinking_toggle` 家族方言投影、`reasoning_field`、`strip_thinking_keys`；
-   - `LlmRouter` 支持 `from_file` / `from_dict` / `from_source`（`FileConfigSource`/`CallbackConfigSource`/`StaticConfigSource`）、`switch_slot()` 原子热切、`override_slot()` 协程级上下文隔离覆盖、`chat_by_model()`、`resolve_capability()` 与 `ping()` 只读探活（`PingResult`）。
+   - `LlmRouter` 支持 `from_file` / `from_dict` / `from_source`（`FileConfigSource`/`CallbackConfigSource`/`StaticConfigSource`）、`switch_slot()` 原子热切、`override_slot()` 协程级上下文隔离覆盖、`chat_by_model()`、`resolve_context_window()`、`list_slots()`、`resolve_capability()` 与 `ping()` 只读探活（`PingResult`）。
 4. **跨模型多模态 Handoff 与真实窗口探针**：
    - `LlmContentBlock`（文本 / 思考 / 工具调用 / `image` / `audio` / `file`）配合 `prepare_handoff_messages()` 实现 OpenAI / Anthropic / Gemini 间无损迁移；
    - `probe_context_window` 通过「头+正中」双口令填充测试识破网关静默截中间问题，辅助校准 `ModelCapabilityRegistry`；

@@ -114,89 +114,6 @@ class ProviderConfig:
 
 
 @dataclass(frozen=True)
-class ChatCompat:
-    """对话模型协议兼容声明，消除不同供应商微差异。"""
-
-    reasoning_extract: Literal["auto", "reasoning_content", "reasoning", "both", "think_tag", "none"] = "auto"
-    thinking_control: Literal[
-        "auto",
-        "none",
-        "deepseek_thinking",
-        "qwen_vllm",
-        "qwen_chat_template",
-        "dashscope",
-        "zai",
-        "volcengine",
-        "minimax",
-        "openrouter",
-        "ollama",
-        "openai_effort",
-        "anthropic_budget",
-        "gemini_budget",
-    ] = "auto"
-    thinking_budget_field: Literal[
-        "none",
-        "thinking_token_budget",
-        "thinking_budget",
-        "thinking_budget_tokens",
-    ] = "none"
-    cache_strategy: Literal["none", "prefix_append_only", "anthropic_cache_control"] = "prefix_append_only"
-    max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
-    supports_strict_tools: bool = True
-    supports_developer_role: bool = False
-    supports_usage_in_streaming: bool = True
-    supports_top_k: bool | None = None
-    supports_presence_penalty: bool = True
-    supports_temperature_with_thinking: bool = True
-    mutually_exclusive_temp_top_p: bool = False
-    min_temperature: float | None = None
-    max_temperature: float | None = None
-    flatten_text_content_list: bool = False
-    requires_non_null_assistant_content: bool = False
-    requires_reasoning_content_in_tool_loop: bool = False
-    requires_tool_result_name: bool = False
-    zai_tool_stream: bool = False
-    drop_cache_control: bool = True
-    endpoint_path: str | None = None
-    reasoning_fallback_into_content: bool | None = None
-    strip_conflicting_thinking_keys: bool = True
-    unsupported_param_policy: UnsupportedParamPolicy = "warn"
-
-
-@dataclass(frozen=True)
-class DecisionCompat:
-    """结构化决策模型协议兼容声明（通用 systemone 或 chat 桥接）。"""
-
-    endpoint_path: str = "/v1/systemone"
-    max_questions: int = 64
-    default_min_label_mass: float = 0.90
-    fail_open: bool = True
-    require_diagnostics: bool = False
-    include_model_in_body: bool = True
-    target_chat_model: str | None = None
-    enable_thinking: bool = False
-
-
-@dataclass(frozen=True)
-class EmbeddingCompat:
-    """向量模型协议兼容声明。"""
-
-    endpoint_path: str = "/embeddings"
-    dimensions: int | None = None
-    max_batch_size: int = 64
-    encoding_format: Literal["float", "base64"] = "float"
-
-
-@dataclass(frozen=True)
-class RerankCompat:
-    """精排模型协议兼容声明。"""
-
-    endpoint_path: str = "/v1/rerank"
-    return_documents: bool = False
-    fail_open: bool = True
-
-
-@dataclass(frozen=True)
 class ModelSpec:
     """Layer 3：具体模型档案，绑定 Provider 与 Wire API 协议族。"""
 
@@ -205,8 +122,8 @@ class ModelSpec:
     model_name: str
     kind: ModelKind
     api: str
-    context_window: int = 128_000
-    max_output_tokens: int = 16_384
+    context_window: int | None = None
+    max_output_tokens: int | None = None
     capabilities: dict[str, bool] = field(default_factory=dict)
     compat: dict[str, Any] = field(default_factory=dict)
     cost_per_million_input: float = 0.0

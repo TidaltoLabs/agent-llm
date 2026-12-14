@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import contextvars
 import dataclasses
-import inspect
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -64,7 +63,7 @@ from tidaltolabs.agent_llm.types import (
 )
 
 
-class _RoutedChatClient:
+class RoutedChatClient:
     """绑定具体槽位或模型的强类型 Chat 客户端。"""
 
     def __init__(self, router: LlmRouter, target: str, *, is_slot: bool) -> None:
@@ -131,10 +130,10 @@ class _RoutedChatClient:
         *,
         tools: Sequence[dict[str, Any]] = (),
         options: ChatOptions | None = None,
-        _skip_retry: bool = False,
+        disable_retry: bool = False,
     ) -> ChatResponse:
         chain, _ = self._resolve_chain()
-        policy = RetryPolicy(max_attempts=1) if _skip_retry else self._router.retry_policy
+        policy = RetryPolicy(max_attempts=1) if disable_retry else self._router.retry_policy
         sleep = self._router._sleep_fn
         last_exc: Exception | None = None
         for idx, (provider, model) in enumerate(chain):
@@ -175,7 +174,7 @@ class _RoutedChatClient:
         return await self._router._ping_pair(provider, model, timeout_sec=timeout_sec)
 
 
-class _RoutedDecisionClient:
+class RoutedDecisionClient:
     """绑定槽位的强类型 Decision 客户端（内置 primary -> fallback -> fail_open）。"""
 
     def __init__(self, router: LlmRouter, slot: str) -> None:
@@ -210,13 +209,6 @@ class _RoutedDecisionClient:
         last_res = DecisionResult(ok=False, error_code="DECISION_FAILED")
         for provider, model in chain:
             adapter = self._router.wire_registry.get_decision(model.api)
-            extra_kwargs: dict[str, Any] = {}
-            if timeout_sec is not None:
-                try:
-                    if "timeout_sec" in inspect.signature(adapter.decide).parameters:
-                        extra_kwargs["timeout_sec"] = timeout_sec
-                except (TypeError, ValueError):
-                    pass
             try:
                 async with self._router._borrow_http_client(provider) as client:
                     res = await adapter.decide(
@@ -227,7 +219,7 @@ class _RoutedDecisionClient:
                         questions=questions,
                         min_label_mass=min_label_mass,
                         router_resolver=self._router.chat_by_model,
-                        **extra_kwargs,
+                        timeout_sec=timeout_sec,
                     )
             except Exception:
                 last_res = DecisionResult(ok=False, error_code="DECISION_ADAPTER_EXCEPTION", model=model.model_name)
@@ -241,7 +233,7 @@ class _RoutedDecisionClient:
         return last_res
 
 
-class _RoutedEmbeddingClient:
+class RoutedEmbeddingClient:
     """绑定槽位的强类型 Embedding 客户端。"""
 
     def __init__(self, router: LlmRouter, slot: str) -> None:
@@ -275,7 +267,7 @@ class _RoutedEmbeddingClient:
         raise last_exc
 
 
-class _RoutedRerankClient:
+class RoutedRerankClient:
     """绑定槽位的强类型 Rerank 客户端（支持降级链与 Fail-Open 原序返回）。"""
 
     def __init__(self, router: LlmRouter, slot: str) -> None:
@@ -669,6 +661,21 @@ class LlmRouter:
             max_output_tokens_override=model.max_output_tokens,
         )
 
+    def resolve_context_window(
+        self,
+        target: str = "chat.main",
+        *,
+        is_slot: bool = True,
+        default: int | None = None,
+    ) -> int:
+        """公开解析槽位或模型的有效上下文窗口：显式声明或能力表已登记优先，否则回退调用方兜底值或保守 32K。"""
+        cap = self.resolve_capability(target, is_slot=is_slot)
+        if cap.window_source is not None:
+            return cap.context_window
+        if default is not None and default > 0:
+            return int(default)
+        return cap.context_window
+
     def assemble_chat_request(
         self,
         target: str,
@@ -742,25 +749,25 @@ class LlmRouter:
             "request_body": assembled.body,
         }
 
-    def chat(self, slot: str = "chat.main") -> _RoutedChatClient:
+    def chat(self, slot: str = "chat.main") -> RoutedChatClient:
         """获取绑定到指定对话槽位的强类型 ChatClient。"""
-        return _RoutedChatClient(self, slot, is_slot=True)
+        return RoutedChatClient(self, slot, is_slot=True)
 
-    def chat_by_model(self, model_id: str) -> _RoutedChatClient:
+    def chat_by_model(self, model_id: str) -> RoutedChatClient:
         """直接按 ModelSpec.id 获取 ChatClient（常用于协议桥接或定向调用）。"""
-        return _RoutedChatClient(self, model_id, is_slot=False)
+        return RoutedChatClient(self, model_id, is_slot=False)
 
-    def decision(self, slot: str = "decision.default") -> _RoutedDecisionClient:
+    def decision(self, slot: str = "decision.default") -> RoutedDecisionClient:
         """获取绑定到指定决策槽位的强类型 DecisionClient（System 1）。"""
-        return _RoutedDecisionClient(self, slot)
+        return RoutedDecisionClient(self, slot)
 
-    def embedding(self, slot: str = "embedding.default") -> _RoutedEmbeddingClient:
+    def embedding(self, slot: str = "embedding.default") -> RoutedEmbeddingClient:
         """获取绑定到指定向量槽位的强类型 EmbeddingClient。"""
-        return _RoutedEmbeddingClient(self, slot)
+        return RoutedEmbeddingClient(self, slot)
 
-    def rerank(self, slot: str = "rerank.default") -> _RoutedRerankClient:
+    def rerank(self, slot: str = "rerank.default") -> RoutedRerankClient:
         """获取绑定到指定精排槽位的强类型 RerankClient。"""
-        return _RoutedRerankClient(self, slot)
+        return RoutedRerankClient(self, slot)
 
     async def _ping_pair(
         self,

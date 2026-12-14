@@ -73,7 +73,7 @@ async def test_openai_completions_stream_complete_and_think_tags() -> None:
                 model_name="qwen3.8",
                 kind="chat",
                 api="openai-completions",
-                compat={"thinking_control": "qwen_vllm", "reasoning_extract": "auto"},
+                compat={"thinking_control": "qwen_chat_template", "reasoning_extract": "auto"},
             )
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/qwen")},

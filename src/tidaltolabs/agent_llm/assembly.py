@@ -374,8 +374,8 @@ def _unwrap_reasoning_effort(val: Any) -> str | None:
 
 
 def _effective_max_tokens(ctx: TransformContext) -> int:
-    """按 chat options > resolved 能力表上限 > model 默认值顺序计算最终输出 token 上限。"""
-    return int(ctx.options.max_tokens or ctx.resolved.max_output_tokens or ctx.model.max_output_tokens)
+    """按 chat options > resolved 能力表上限 > model 声明 > 保守默认值 16384 顺序计算最终输出 token 上限。"""
+    return int(ctx.options.max_tokens or ctx.resolved.max_output_tokens or ctx.model.max_output_tokens or 16_384)
 
 
 def _assemble_openai_completions(
@@ -410,16 +410,13 @@ def _assemble_openai_completions(
     body[max_field] = max_tokens
 
     # 判断思维开关与工作流格式
-    raw_ctrl = ctx.model.compat.get("thinking_control")
     eff_ctrl = str(compat.get("thinking_control") or ctx.resolved.thinking_toggle or "none")
-    if raw_ctrl == "qwen_vllm":
-        eff_ctrl = "qwen_vllm"
 
     reasoning_active = False
     thinking_managed = False
 
-    if eff_ctrl == "qwen_vllm" or (eff_ctrl == "qwen_chat_template" and opts.enable_thinking is not None):
-        eff_thinking = True if opts.enable_thinking is None else bool(opts.enable_thinking)
+    if eff_ctrl == "qwen_chat_template" and opts.enable_thinking is not None:
+        eff_thinking = bool(opts.enable_thinking)
         template_kwargs: dict[str, Any] = {"enable_thinking": eff_thinking}
         if eff_thinking:
             reasoning_active = True

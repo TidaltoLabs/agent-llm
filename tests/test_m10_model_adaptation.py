@@ -910,10 +910,17 @@ async def test_fault_injection_stream_error_invalid_json_and_non_2xx() -> None:
 
 
 def test_completions_adapter_build_body_compat_and_extra_options() -> None:
-    """验证 OpenAiCompletionsAdapter._build_body 向后兼容委托。"""
-    adapter = OpenAiCompletionsAdapter()
+    """验证未知自定义模型通过 assemble_chat_request 组装标准请求体与 extra options。"""
+    provider = ProviderConfig(id="p", base_url="http://localhost/v1")
     model = ModelSpec(id="m/custom", provider="p", model_name="custom-m", kind="chat", api="openai-completions")
-    body = adapter._build_body(model, [{"role": "user", "content": "hi"}], [], ChatOptions(top_k=15), stream=False)
+    body = assemble_chat_request(
+        provider=provider,
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[],
+        options=ChatOptions(top_k=15),
+        stream=False,
+    ).body
     assert body["model"] == "custom-m"
     assert body["top_k"] == 15
     assert body["stream"] is False
@@ -1232,3 +1239,91 @@ async def test_m10_deep_review_p1_p2_and_stream_blindspots() -> None:
     assert "".join(c.delta for c in c_chunks if c.kind == "thinking_delta") == "步骤A"
     assert "".join(c.delta for c in c_chunks if c.kind == "content_delta") == "答案"
     assert c_chunks[-1].usage is not None and c_chunks[-1].usage.reasoning_tokens == 4
+
+
+@pytest.mark.asyncio
+async def test_m12_rc_window_resolution_and_public_exports() -> None:
+    """M12 RC 清理专项验证：resolve_context_window、WindowSource='explicit'、Routed*Client 公开导出与 disable_retry。"""
+    import tidaltolabs.agent_llm as llm_pkg
+
+    for symbol in (
+        "RoutedChatClient",
+        "RoutedDecisionClient",
+        "RoutedEmbeddingClient",
+        "RoutedRerankClient",
+        "AuthType",
+        "MessageRole",
+    ):
+        assert symbol in llm_pkg.__all__
+
+    for removed in ("ChatCompat", "DecisionCompat", "EmbeddingCompat", "RerankCompat"):
+        assert removed not in llm_pkg.__all__
+        assert not hasattr(llm_pkg, removed)
+
+    cfg = parse_config_dict(
+        {
+            "providers": [{"id": "p", "base_url": "https://api.example.com/v1"}],
+            "models": [
+                {
+                    "id": "p/known",
+                    "provider": "p",
+                    "model_name": "deepseek-chat",
+                    "kind": "chat",
+                    "api": "openai-completions",
+                },
+                {
+                    "id": "p/unknown",
+                    "provider": "p",
+                    "model_name": "my-custom-unknown-llm",
+                    "kind": "chat",
+                    "api": "openai-completions",
+                },
+                {
+                    "id": "p/explicit128",
+                    "provider": "p",
+                    "model_name": "my-custom-unknown-llm",
+                    "kind": "chat",
+                    "api": "openai-completions",
+                    "context_window": 128_000,
+                    "max_output_tokens": 16_384,
+                },
+            ],
+            "slots": {"chat.main": {"kind": "chat", "primary": "p/unknown"}},
+        }
+    )
+    assert cfg.models["p/known"].context_window is None
+    assert cfg.models["p/known"].max_output_tokens is None
+    assert "context_window" not in cfg.models["p/explicit128"].compat
+
+    router = LlmRouter(cfg)
+    cap_unknown = router.resolve_capability("chat.main")
+    assert cap_unknown.window_source is None
+    assert cap_unknown.context_window == 32_000
+    assert router.resolve_context_window("chat.main") == 32_000
+    assert router.resolve_context_window("chat.main", default=96_000) == 96_000
+
+    with router.override_slot("chat.main", "p/explicit128"):
+        cap_exp = router.resolve_capability("chat.main")
+        assert cap_exp.window_source == "explicit"
+        assert cap_exp.context_window == 128_000
+        assert router.resolve_context_window("chat.main", default=96_000) == 128_000
+
+    assert router.resolve_context_window("p/known", is_slot=False, default=64_000) == 128_000
+    assert isinstance(router.chat("chat.main"), llm_pkg.RoutedChatClient)
+
+    # 验证 disable_retry 透传至 RoutedChatClient.complete
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, json={"error": "unavailable"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router_retry = LlmRouter(cfg, http_client=http, retry_policy=llm_pkg.RetryPolicy(max_attempts=3))
+    with pytest.raises(LlmError):
+        await router_retry.chat("chat.main").complete([LlmMessage.text("user", "hi")], disable_retry=True)
+    assert calls == 1
+    await http.aclose()
+    await router_retry.aclose()
+    await router.aclose()
