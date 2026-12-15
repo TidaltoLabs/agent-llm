@@ -147,7 +147,7 @@ async def test_dict_config_from_file_v1_dedup_and_rerank_fallback(tmp_path: Path
     import tidaltolabs.agent_llm as pkg
     from tidaltolabs.agent_llm import DecisionQuestion
 
-    assert pkg.__version__ == "1.0.0b6"
+    assert pkg.__version__ == "1.0.0b8"
 
     dict_cfg = {
         "providers": {
