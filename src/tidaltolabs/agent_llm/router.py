@@ -365,7 +365,15 @@ class RoutedRerankClient:
 
 
 class LlmRouter:
-    """agent-llm 核心路由器：管理供应商连接池、模型目录、槽位映射与配置热更新。"""
+    """agent-llm 核心路由器：管理供应商连接池、模型目录、槽位映射与配置热更新。
+
+    连接池策略选型指引：
+    - `http_client_factory`：推荐用于每次调用新建并销毁事件循环的短生命周期宿主（如 Celery Worker 的
+      `asyncio.run()`），在单次借用内完成客户端创建并在同一循环内关闭，避免 keep-alive socket 跨循环泄漏；
+    - `loop_isolated_clients=True`：推荐用于多线程各自运行独立长驻事件循环且共享同一路由器实例的宿主；
+      若在短生命周期 `asyncio.run()` 中启用，建议在退出当前循环前显式调用 `await router.aclose_current_loop()`
+      （仅当整个路由器生命周期结束不再使用时，才改调用 `aclose()`）。
+    """
 
     def __init__(
         self,
@@ -1087,6 +1095,38 @@ class LlmRouter:
                 to_close_now.append(client)
         for client in to_close_now:
             await self._safe_aclose_client(client)
+
+    async def aclose_current_loop(self) -> int:
+        """在当前运行中事件循环内关闭并移除本循环隔离连接池，防止短生命周期 `asyncio.run()` keep-alive 泄漏。
+
+        说明：
+        - 仅关闭当前运行循环中已空闲的客户端（仍在途请求的客户端转入 `_retired_clients`，待借用退出后自动关闭）；
+        - 同时顺带清理已结束循环在 `_loop_clients` 中的残留引用，返回本次实际调用关闭的客户端数量；
+        - 若在多线程各自长驻事件循环中使用可省略本调用，
+          若用于一次性 `asyncio.run()` 建议退出前调用或改用 `http_client_factory`。
+        """
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return 0
+
+        to_close_now: list[httpx.AsyncClient] = []
+        with self._pool_lock:
+            if self._loop_clients:
+                cur_pool = self._loop_clients.pop(running_loop, {})
+                for client in cur_pool.values():
+                    if client.is_closed:
+                        continue
+                    cid = id(client)
+                    if self._inflight_counts.get(cid, 0) > 0:
+                        self._retired_clients[cid] = client
+                    else:
+                        to_close_now.append(client)
+                to_close_now.extend(self._collect_closed_loop_clients_locked())
+
+        for client in to_close_now:
+            await self._safe_aclose_client(client)
+        return len(to_close_now)
 
     async def aclose(self) -> None:
         """停止热更新监听并关闭所有内部托管的连接池（含当前循环、其他活跃循环及已结束循环）。"""

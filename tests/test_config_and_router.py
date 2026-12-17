@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
 import threading
 import time
+import warnings
 from collections.abc import AsyncIterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -155,7 +157,7 @@ async def test_dict_config_from_file_v1_dedup_and_rerank_fallback(tmp_path: Path
     import tidaltolabs.agent_llm as pkg
     from tidaltolabs.agent_llm import DecisionQuestion
 
-    assert pkg.__version__ == "1.0.0b10"
+    assert pkg.__version__ == "1.0.0b11"
 
     dict_cfg = {
         "providers": {
@@ -642,3 +644,131 @@ async def test_stream_disable_retry_preserves_fallback_chain() -> None:
     assert "".join(c.delta for c in chunks if c.kind == "content_delta") == "fallback-ok"
     await router.aclose()
     await client.aclose()
+
+
+def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> None:
+    """验证真实本地 keep-alive socket 跨 asyncio.run() 时，aclose_current_loop 与 factory 均零 ResourceWarning。"""
+    payload = json.dumps(
+        {
+            "id": "chatcmpl-ka",
+            "model": "qwen3",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ka-ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+    ).encode("utf-8")
+
+    class _KeepAliveHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
+    port = httpd.server_address[1]
+    server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    server_thread.start()
+
+    try:
+        cfg = LlmKitConfig(
+            providers={
+                "vllm": ProviderConfig(
+                    id="vllm",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                    auth=AuthConfig(type="bearer", token="tok"),
+                )
+            },
+            models={
+                "vllm/qwen": ModelSpec(
+                    id="vllm/qwen",
+                    provider="vllm",
+                    model_name="qwen3",
+                    kind="chat",
+                    api="openai-completions",
+                )
+            },
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="vllm/qwen")},
+        )
+
+        # 1. loop_isolated_clients=True + 退出循环前显式调用 aclose_current_loop()
+        router_iso = LlmRouter(cfg, loop_isolated_clients=True)
+
+        async def _round_iso() -> None:
+            res = await router_iso.chat("chat.main").complete([LlmMessage.text("user", "hi")])
+            assert res.content == "ka-ok"
+            closed = await router_iso.aclose_current_loop()
+            assert closed == 1
+
+        gc.collect()
+        with warnings.catch_warnings(record=True) as caught_iso:
+            warnings.simplefilter("always", ResourceWarning)
+            asyncio.run(_round_iso())
+            asyncio.run(_round_iso())
+            gc.collect()
+        assert len(router_iso._loop_clients) == 0
+        assert not [w for w in caught_iso if issubclass(w.category, ResourceWarning)]
+
+        # 2. http_client_factory 短生命周期方案
+        @contextlib.asynccontextmanager
+        async def _factory(provider: ProviderConfig) -> AsyncIterator[httpx.AsyncClient]:
+            async with httpx.AsyncClient(timeout=provider.timeout_ms / 1000.0) as c:
+                yield c
+
+        router_fac = LlmRouter(cfg, http_client_factory=_factory)
+
+        async def _round_fac() -> None:
+            res = await router_fac.chat("chat.main").complete([LlmMessage.text("user", "hi")])
+            assert res.content == "ka-ok"
+
+        with warnings.catch_warnings(record=True) as caught_fac:
+            warnings.simplefilter("always", ResourceWarning)
+            asyncio.run(_round_fac())
+            asyncio.run(_round_fac())
+            gc.collect()
+        assert not [w for w in caught_fac if issubclass(w.category, ResourceWarning)]
+
+        # 3. 覆盖 aclose_current_loop() 的无 running loop 兜底、在途转退役池以及顺带清理已关闭旧循环
+        assert asyncio.run(router_fac.aclose_current_loop()) == 0
+
+        router_inflight = LlmRouter(cfg, loop_isolated_clients=True)
+        provider_vllm = cfg.providers["vllm"]
+
+        async def _test_inflight_and_stale_cleanup() -> None:
+            async with router_inflight._borrow_http_client(provider_vllm) as active_client:
+                res = await router_inflight.chat("chat.main").complete([LlmMessage.text("user", "inflight")])
+                assert res.content == "ka-ok"
+                # 在途期间注入已关闭旧循环残留池，验证 aclose_current_loop 一并清理并返回 1
+                stale_loop = asyncio.new_event_loop()
+                stale_client = httpx.AsyncClient()
+                stale_loop.close()
+                router_inflight._loop_clients[stale_loop] = {"vllm": stale_client}
+                # 当前循环客户端正在途时转入退役池（本次直接关闭 stale_client）
+                closed_now = await router_inflight.aclose_current_loop()
+                assert closed_now == 1
+                assert stale_client.is_closed is True
+                assert id(active_client) in router_inflight._retired_clients
+                assert active_client.is_closed is False
+            # 借用退出后退役客户端确定性关闭且移除
+            assert id(active_client) not in router_inflight._retired_clients
+            assert active_client.is_closed is True
+
+        asyncio.run(_test_inflight_and_stale_cleanup())
+        # 显式验证无 running loop 时 aclose_current_loop 返回 0（在 asyncio.run 外手动驱动单步协程）
+        coro = router_inflight.aclose_current_loop()
+        try:
+            coro.send(None)
+        except StopIteration as stop:
+            assert stop.value == 0
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        server_thread.join(timeout=2)
