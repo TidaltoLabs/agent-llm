@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
 
 from tidaltolabs.agent_llm import (
     AuthConfig,
+    ChatOptions,
+    ChatResponse,
+    ChatStructuredDecisionAdapter,
     DecisionQuestion,
+    LlmError,
     LlmKitConfig,
     LlmRouter,
     ModelSpec,
     ProviderConfig,
     SlotBinding,
+    TokenUsage,
+    decide_via_chat_client,
 )
 
 
@@ -278,3 +285,90 @@ async def test_systemone_top_level_diagnostics_model_field_and_http_errors() -> 
         assert err_res.ok is False and err_res.error_code == expected_code
 
     await client.aclose()
+
+
+async def test_chat_decision_optional_client_and_decide_via_chat_client() -> None:
+    """验证 ChatStructuredDecisionAdapter 允许 client/provider 为 None，且 decide_via_chat_client 可独立工作。"""
+    seen_disable_retry: list[bool] = []
+
+    class _FakeChatClient:
+        async def complete(
+            self,
+            messages: object,
+            *,
+            options: ChatOptions | None = None,
+            disable_retry: bool = False,
+        ) -> ChatResponse:
+            _ = (messages, options)
+            seen_disable_retry.append(disable_retry)
+            return ChatResponse(
+                content='{"q1": {"choice": "yes", "confidence": 0.91}}',
+                model="fake-chat",
+                usage=TokenUsage(prompt_tokens=12, completion_tokens=8, total_tokens=20),
+            )
+
+    questions = {"q1": DecisionQuestion(type="choice", instructions="判断", criteria={"yes": "是", "no": "否"})}
+
+    adapter = ChatStructuredDecisionAdapter()
+    res1 = await adapter.decide(
+        client=None,
+        provider=None,
+        model=ModelSpec(
+            id="bridge",
+            provider="noop",
+            model_name="bridge",
+            kind="decision",
+            api="chat-structured-decision",
+            compat={"target_chat_model": "fake-chat"},
+        ),
+        state={"msg": "hello"},
+        questions=questions,
+        router_resolver=lambda _target: _FakeChatClient(),
+    )
+    assert res1.ok is True and res1.get("q1") is not None and res1.get("q1").choice == "yes"  # type: ignore[union-attr]
+
+    res2 = await decide_via_chat_client(
+        _FakeChatClient(),
+        state="direct",
+        questions=questions,
+        model_name="fake-chat",
+    )
+    assert res2.ok is True and res2.get("q1") is not None and res2.get("q1").choice == "yes"  # type: ignore[union-attr]
+    assert seen_disable_retry == [True, True]
+
+
+async def test_decide_via_chat_client_error_code_mapping() -> None:
+    """验证 decide_via_chat_client 对超时与底层异常的精确错误码映射。"""
+    questions = {"q1": DecisionQuestion(type="noul", instructions="判断")}
+
+    class _RaiseClient:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        async def complete(self, _messages: object, *, options: ChatOptions | None = None) -> ChatResponse:
+            _ = options
+            raise self._exc
+
+    r_timeout = await decide_via_chat_client(_RaiseClient(asyncio.TimeoutError()), state="x", questions=questions)
+    assert r_timeout.ok is False and r_timeout.error_code == "DECISION_TIMEOUT"
+
+    r_llm_timeout = await decide_via_chat_client(
+        _RaiseClient(LlmError("LLM_TIMEOUT", "请求超时")),
+        state="x",
+        questions=questions,
+    )
+    assert r_llm_timeout.ok is False and r_llm_timeout.error_code == "DECISION_TIMEOUT"
+
+    r_llm_err = await decide_via_chat_client(
+        _RaiseClient(LlmError("LLM_UPSTREAM_5XX", "上游异常")),
+        state="x",
+        questions=questions,
+    )
+    assert r_llm_err.ok is False and r_llm_err.error_code == "DECISION_CHAT_FALLBACK_FAILED"
+
+    r_generic_err = await decide_via_chat_client(
+        _RaiseClient(RuntimeError("boom")),
+        state="x",
+        questions=questions,
+    )
+    assert r_generic_err.ok is False and r_generic_err.error_code == "DECISION_CHAT_FALLBACK_FAILED"

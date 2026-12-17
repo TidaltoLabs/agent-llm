@@ -11,7 +11,10 @@ from tidaltolabs.agent_llm.adapters.base import (
     EmbeddingWireAdapter,
     RerankWireAdapter,
 )
-from tidaltolabs.agent_llm.adapters.chat_decision import ChatStructuredDecisionAdapter
+from tidaltolabs.agent_llm.adapters.chat_decision import (
+    ChatStructuredDecisionAdapter,
+    decide_via_chat_client,
+)
 from tidaltolabs.agent_llm.adapters.cohere_rerank import CohereRerankAdapter
 from tidaltolabs.agent_llm.adapters.google_genai import GoogleGenAiAdapter
 from tidaltolabs.agent_llm.adapters.noop import NoopDecisionAdapter, NoopRerankAdapter
@@ -120,4 +123,5 @@ __all__ = [
     "RerankWireAdapter",
     "SystemOneAdapter",
     "WireApiRegistry",
+    "decide_via_chat_client",
 ]

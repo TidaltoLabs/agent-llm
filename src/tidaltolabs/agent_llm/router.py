@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import contextvars
 import dataclasses
+import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -67,6 +69,8 @@ DEFAULT_DECISION_SLOT = "decision.default"
 DEFAULT_EMBEDDING_SLOT = "embedding.default"
 DEFAULT_RERANK_SLOT = "rerank.default"
 
+HttpClientFactory = Callable[[ProviderConfig], contextlib.AbstractAsyncContextManager[httpx.AsyncClient]]
+
 
 class RoutedChatClient:
     """绑定具体槽位或模型的强类型 Chat 客户端。"""
@@ -90,9 +94,10 @@ class RoutedChatClient:
         *,
         tools: Sequence[dict[str, Any]] = (),
         options: ChatOptions | None = None,
+        disable_retry: bool = False,
     ) -> AsyncIterator[ChatStreamChunk]:
         chain, _ = self._resolve_chain()
-        policy = self._router.retry_policy
+        policy = RetryPolicy(max_attempts=1) if disable_retry else self._router.retry_policy
         sleep = self._router._sleep_fn or asyncio.sleep
         last_exc: Exception | None = None
         for idx, (provider, model) in enumerate(chain):
@@ -371,6 +376,8 @@ class LlmRouter:
         preset_registry: ProviderPresetRegistry | None = None,
         transform_registry: RequestTransformRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
+        http_client_factory: HttpClientFactory | None = None,
+        loop_isolated_clients: bool = False,
         retry_policy: RetryPolicy | None = None,
         sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> None:
@@ -422,9 +429,17 @@ class LlmRouter:
         self.retry_policy = retry_policy or RetryPolicy()
         self._sleep_fn = sleep_fn
         self._external_http_client = http_client
+        self._http_client_factory = http_client_factory
+        self._loop_isolated_clients = bool(
+            loop_isolated_clients and http_client is None and http_client_factory is None
+        )
         self._owned_clients: dict[str, httpx.AsyncClient] = {}
+        self._loop_clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[str, httpx.AsyncClient]
+        ] = weakref.WeakKeyDictionary()
         self._inflight_counts: dict[int, int] = {}
         self._retired_clients: dict[int, httpx.AsyncClient] = {}
+        self._pool_lock = threading.RLock()
         self._unwatch: Any = None
         self._slot_overrides: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
             "agent_llm_slot_overrides",
@@ -442,6 +457,8 @@ class LlmRouter:
         preset_registry: ProviderPresetRegistry | None = None,
         transform_registry: RequestTransformRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
+        http_client_factory: HttpClientFactory | None = None,
+        loop_isolated_clients: bool = False,
         retry_policy: RetryPolicy | None = None,
         sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> LlmRouter:
@@ -453,6 +470,8 @@ class LlmRouter:
             preset_registry=preset_registry,
             transform_registry=transform_registry,
             http_client=http_client,
+            http_client_factory=http_client_factory,
+            loop_isolated_clients=loop_isolated_clients,
             retry_policy=retry_policy,
             sleep_fn=sleep_fn,
         )
@@ -468,6 +487,8 @@ class LlmRouter:
         preset_registry: ProviderPresetRegistry | None = None,
         transform_registry: RequestTransformRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
+        http_client_factory: HttpClientFactory | None = None,
+        loop_isolated_clients: bool = False,
         retry_policy: RetryPolicy | None = None,
         sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> LlmRouter:
@@ -480,6 +501,8 @@ class LlmRouter:
             preset_registry=preset_registry,
             transform_registry=transform_registry,
             http_client=http_client,
+            http_client_factory=http_client_factory,
+            loop_isolated_clients=loop_isolated_clients,
             retry_policy=retry_policy,
             sleep_fn=sleep_fn,
         )
@@ -495,6 +518,8 @@ class LlmRouter:
         preset_registry: ProviderPresetRegistry | None = None,
         transform_registry: RequestTransformRegistry | None = None,
         http_client: httpx.AsyncClient | None = None,
+        http_client_factory: HttpClientFactory | None = None,
+        loop_isolated_clients: bool = False,
         retry_policy: RetryPolicy | None = None,
         sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> LlmRouter:
@@ -507,6 +532,8 @@ class LlmRouter:
             preset_registry=preset_registry,
             transform_registry=transform_registry,
             http_client=http_client,
+            http_client_factory=http_client_factory,
+            loop_isolated_clients=loop_isolated_clients,
             retry_policy=retry_policy,
             sleep_fn=sleep_fn,
         )
@@ -525,42 +552,109 @@ class LlmRouter:
             kwargs["proxy"] = provider.proxy_url
         return httpx.AsyncClient(**kwargs)
 
+    async def _safe_aclose_client(self, client: httpx.AsyncClient) -> None:
+        """安全关闭单个客户端实例，吞掉跨事件循环或已关闭底层传输产生的非致命异常。"""
+        if client.is_closed:
+            return
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+    def _collect_closed_loop_clients_locked(self) -> list[httpx.AsyncClient]:
+        """在持有 `_pool_lock` 时弹出所有已关闭事件循环的连接池，断开对已结束 loop 的引用链。"""
+        stale: list[httpx.AsyncClient] = []
+        for lp in [lp for lp in list(self._loop_clients.keys()) if lp.is_closed()]:
+            pool = self._loop_clients.pop(lp, {})
+            for client in pool.values():
+                if client.is_closed:
+                    continue
+                cid = id(client)
+                if self._inflight_counts.get(cid, 0) > 0:
+                    self._retired_clients[cid] = client
+                else:
+                    stale.append(client)
+        return stale
+
+    def _schedule_loop_close(self, lp: asyncio.AbstractEventLoop, client: httpx.AsyncClient) -> bool:
+        """尝试将非当前活跃事件循环的客户端关闭操作投递回所属 loop 线程执行。"""
+        if client.is_closed or lp.is_closed():
+            return False
+
+        def _enqueue() -> None:
+            if not client.is_closed:
+                lp.create_task(self._safe_aclose_client(client))
+
+        try:
+            lp.call_soon_threadsafe(_enqueue)
+            return True
+        except RuntimeError:
+            return False
+
     def _get_http_client(self, provider: ProviderConfig) -> httpx.AsyncClient:
         if self._external_http_client is not None:
             return self._external_http_client
-        current = self._config.providers.get(provider.id)
-        if current == provider:
-            existing = self._owned_clients.get(provider.id)
-            if existing is not None and not existing.is_closed:
-                return existing
-            client = self._build_provider_http_client(provider)
-            self._owned_clients[provider.id] = client
-            return client
-        # 热重载期间若持有的仍是旧 ProviderConfig：分配临时客户端并直接挂入退役池，退出借用即释放且不污染当前池
-        temp_client = self._build_provider_http_client(provider)
-        self._retired_clients[id(temp_client)] = temp_client
-        return temp_client
+        with self._pool_lock:
+            current = self._config.providers.get(provider.id)
+            if self._loop_isolated_clients:
+                loop = asyncio.get_running_loop()
+                pool = self._loop_clients.setdefault(loop, {})
+                if current == provider:
+                    existing = pool.get(provider.id)
+                    if existing is not None and not existing.is_closed:
+                        return existing
+                    client = self._build_provider_http_client(provider)
+                    pool[provider.id] = client
+                    return client
+                temp_client = self._build_provider_http_client(provider)
+                self._retired_clients[id(temp_client)] = temp_client
+                return temp_client
+            if current == provider:
+                existing = self._owned_clients.get(provider.id)
+                if existing is not None and not existing.is_closed:
+                    return existing
+                client = self._build_provider_http_client(provider)
+                self._owned_clients[provider.id] = client
+                return client
+            # 热重载期间若持有的仍是旧 ProviderConfig：分配临时客户端并直接挂入退役池，退出借用即释放且不污染当前池
+            temp_client = self._build_provider_http_client(provider)
+            self._retired_clients[id(temp_client)] = temp_client
+            return temp_client
 
     @contextlib.asynccontextmanager
     async def _borrow_http_client(self, provider: ProviderConfig) -> AsyncIterator[httpx.AsyncClient]:
-        """借用连接池并记录在途引用计数；配置热重载退役的旧连接池会在最后一次请求退出后关闭。"""
+        """借用连接池并记录在途引用计数；主动淘汰已关闭循环池并在末次请求退出后关闭退役池。"""
+        if self._http_client_factory is not None:
+            async with self._http_client_factory(provider) as custom_client:
+                yield custom_client
+            return
         if self._external_http_client is not None:
             yield self._external_http_client
             return
-        client = self._get_http_client(provider)
-        cid = id(client)
-        self._inflight_counts[cid] = self._inflight_counts.get(cid, 0) + 1
+        stale_closed: list[httpx.AsyncClient] = []
+        if self._loop_isolated_clients:
+            with self._pool_lock:
+                if self._loop_clients:
+                    stale_closed = self._collect_closed_loop_clients_locked()
+        for stale_client in stale_closed:
+            await self._safe_aclose_client(stale_client)
+        with self._pool_lock:
+            client = self._get_http_client(provider)
+            cid = id(client)
+            self._inflight_counts[cid] = self._inflight_counts.get(cid, 0) + 1
         try:
             yield client
         finally:
-            remaining = self._inflight_counts.get(cid, 0) - 1
-            if remaining <= 0:
-                self._inflight_counts.pop(cid, None)
-                retired = self._retired_clients.pop(cid, None)
-                if retired is not None and not retired.is_closed:
-                    await retired.aclose()
-            else:
-                self._inflight_counts[cid] = remaining
+            retired: httpx.AsyncClient | None = None
+            with self._pool_lock:
+                remaining = self._inflight_counts.get(cid, 0) - 1
+                if remaining <= 0:
+                    self._inflight_counts.pop(cid, None)
+                    retired = self._retired_clients.pop(cid, None)
+                else:
+                    self._inflight_counts[cid] = remaining
+            if retired is not None:
+                await self._safe_aclose_client(retired)
 
     def _resolve_model_pair(self, model_id: str, expected_kind: ModelKind) -> tuple[ProviderConfig, ModelSpec]:
         model = self._config.models.get(model_id)
@@ -949,37 +1043,88 @@ class LlmRouter:
 
     async def reload(self, config: LlmKitConfig) -> None:
         """原子替换生效配置快照并回收或延迟退役失效连接池。"""
-        old_providers = self._config.providers
-        self._config = config
-        stale_ids = [
-            pid
-            for pid, p in old_providers.items()
-            if pid not in config.providers or config.providers[pid] != p
-        ]
-        for pid in stale_ids:
-            client = self._owned_clients.pop(pid, None)
-            if client is not None and not client.is_closed:
-                cid = id(client)
-                if self._inflight_counts.get(cid, 0) > 0:
-                    # 仍有在途流式或长耗时请求，先挂入退役池等待最后一个借用退出后关闭
-                    self._retired_clients[cid] = client
-                else:
-                    await client.aclose()
+        to_close_now: list[httpx.AsyncClient] = []
+        to_schedule: list[tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = []
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        with self._pool_lock:
+            old_providers = self._config.providers
+            self._config = config
+            stale_ids = [
+                pid
+                for pid, p in old_providers.items()
+                if pid not in config.providers or config.providers[pid] != p
+            ]
+            for pid in stale_ids:
+                client = self._owned_clients.pop(pid, None)
+                if client is not None and not client.is_closed:
+                    cid = id(client)
+                    if self._inflight_counts.get(cid, 0) > 0:
+                        # 仍有在途流式或长耗时请求，先挂入退役池等待最后一个借用退出后关闭
+                        self._retired_clients[cid] = client
+                    else:
+                        to_close_now.append(client)
+            if self._loop_isolated_clients and self._loop_clients:
+                to_close_now.extend(self._collect_closed_loop_clients_locked())
+                for lp, pool in list(self._loop_clients.items()):
+                    for pid in stale_ids:
+                        client = pool.pop(pid, None)
+                        if client is None or client.is_closed:
+                            continue
+                        cid = id(client)
+                        if self._inflight_counts.get(cid, 0) > 0:
+                            self._retired_clients[cid] = client
+                        elif lp is running_loop or lp.is_closed():
+                            to_close_now.append(client)
+                        else:
+                            to_schedule.append((lp, client))
+
+        for lp, client in to_schedule:
+            if not self._schedule_loop_close(lp, client):
+                to_close_now.append(client)
+        for client in to_close_now:
+            await self._safe_aclose_client(client)
 
     async def aclose(self) -> None:
-        """停止热更新监听并关闭所有内部托管的连接池（含延迟退役池）。"""
+        """停止热更新监听并关闭所有内部托管的连接池（含当前循环、其他活跃循环及已结束循环）。"""
         if callable(self._unwatch):
             self._unwatch()
             self._unwatch = None
-        for client in list(self._owned_clients.values()):
-            if not client.is_closed:
-                await client.aclose()
-        self._owned_clients.clear()
-        for retired in list(self._retired_clients.values()):
-            if not retired.is_closed:
-                await retired.aclose()
-        self._retired_clients.clear()
-        self._inflight_counts.clear()
+
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        to_close_now: list[httpx.AsyncClient] = []
+        to_schedule: list[tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = []
+
+        with self._pool_lock:
+            to_close_now.extend(self._owned_clients.values())
+            self._owned_clients.clear()
+            if self._loop_clients:
+                if running_loop is not None:
+                    cur_pool = self._loop_clients.pop(running_loop, {})
+                    to_close_now.extend(cur_pool.values())
+                to_close_now.extend(self._collect_closed_loop_clients_locked())
+                for lp in list(self._loop_clients.keys()):
+                    other_pool = self._loop_clients.pop(lp, {})
+                    for client in other_pool.values():
+                        if client.is_closed:
+                            continue
+                        to_schedule.append((lp, client))
+            to_close_now.extend(self._retired_clients.values())
+            self._retired_clients.clear()
+            self._inflight_counts.clear()
+
+        for lp, client in to_schedule:
+            if not self._schedule_loop_close(lp, client):
+                to_close_now.append(client)
+        for client in to_close_now:
+            await self._safe_aclose_client(client)
 
     async def __aenter__(self) -> LlmRouter:
         """支持 `async with LlmRouter(...) as router:` 自动资源回收。"""

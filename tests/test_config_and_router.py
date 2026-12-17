@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import threading
+import time
+from collections.abc import AsyncIterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -12,6 +18,7 @@ from tidaltolabs.agent_llm import (
     AuthConfig,
     CallbackConfigSource,
     FileConfigSource,
+    LlmError,
     LlmKitConfig,
     LlmMessage,
     LlmRouter,
@@ -19,6 +26,7 @@ from tidaltolabs.agent_llm import (
     ModelSpec,
     ProviderConfig,
     ProviderConfigError,
+    RetryPolicy,
     SlotBinding,
     SlotNotFoundError,
     StaticConfigSource,
@@ -147,7 +155,7 @@ async def test_dict_config_from_file_v1_dedup_and_rerank_fallback(tmp_path: Path
     import tidaltolabs.agent_llm as pkg
     from tidaltolabs.agent_llm import DecisionQuestion
 
-    assert pkg.__version__ == "1.0.0b9"
+    assert pkg.__version__ == "1.0.0b10"
 
     dict_cfg = {
         "providers": {
@@ -276,3 +284,361 @@ async def test_router_ping_endpoints_and_fail_open() -> None:
 
     await http.aclose()
     await router.aclose()
+
+
+async def test_stream_disable_retry_and_http_client_factory() -> None:
+    """验证 RoutedChatClient.stream(disable_retry=True) 关闭传输重试，且支持自定义 http_client_factory。"""
+    attempts = {"count": 0}
+    borrowed_providers: list[str] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        return httpx.Response(503, json={"error": {"message": "upstream busy"}})
+
+    @contextlib.asynccontextmanager
+    async def client_factory(provider: ProviderConfig) -> AsyncIterator[httpx.AsyncClient]:
+        borrowed_providers.append(provider.id)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as cli:
+            yield cli
+
+    cfg = LlmKitConfig(
+        providers={
+            "vllm": ProviderConfig(
+                id="vllm",
+                base_url="http://llm.local/v1",
+                auth=AuthConfig(type="bearer", token="tok"),
+            )
+        },
+        models={
+            "vllm/qwen": ModelSpec(
+                id="vllm/qwen",
+                provider="vllm",
+                model_name="qwen3",
+                kind="chat",
+                api="openai-completions",
+            )
+        },
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="vllm/qwen")},
+    )
+    router = LlmRouter(
+        cfg,
+        http_client_factory=client_factory,
+        retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.0, max_delay_seconds=0.0),
+    )
+
+    with pytest.raises(LlmError):
+        async for _ in router.chat("chat.main").stream(
+            [LlmMessage.text("user", "hi")],
+            disable_retry=True,
+        ):
+            pass
+    assert attempts["count"] == 1
+    assert borrowed_providers == ["vllm"]
+
+    attempts["count"] = 0
+    with pytest.raises(LlmError):
+        async for _ in router.chat("chat.main").stream(
+            [LlmMessage.text("user", "hi")],
+            disable_retry=False,
+        ):
+            pass
+    assert attempts["count"] == 3
+    await router.aclose()
+
+
+def test_loop_isolated_clients_across_event_loops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 loop_isolated_clients=True 在多次独立 asyncio.run() 下隔离并正确回收连接池。"""
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "model": "qwen3",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    real_async_client = httpx.AsyncClient
+
+    def _mock_async_client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_async_client)
+
+    cfg = LlmKitConfig(
+        providers={
+            "vllm": ProviderConfig(
+                id="vllm",
+                base_url="http://llm.local/v1",
+                auth=AuthConfig(type="bearer", token="tok"),
+            )
+        },
+        models={
+            "vllm/qwen": ModelSpec(
+                id="vllm/qwen",
+                provider="vllm",
+                model_name="qwen3",
+                kind="chat",
+                api="openai-completions",
+            )
+        },
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="vllm/qwen")},
+    )
+    router = LlmRouter(cfg, loop_isolated_clients=True)
+    seen_clients: list[httpx.AsyncClient] = []
+    provider = cfg.providers["vllm"]
+
+    async def _run_once() -> None:
+        resp = await router.chat("chat.main").complete([LlmMessage.text("user", "ping")])
+        assert resp.content == "ok"
+        c = router._get_http_client(provider)
+        seen_clients.append(c)
+        assert router._get_http_client(provider) is c
+        await router.aclose()
+
+    asyncio.run(_run_once())
+    asyncio.run(_run_once())
+    assert len(seen_clients) == 2
+    assert seen_clients[0] is not seen_clients[1]
+    assert seen_clients[0].is_closed is True
+    assert seen_clients[1].is_closed is True
+
+
+def test_loop_isolated_clients_real_http_no_leak_without_per_run_aclose() -> None:
+    """验证真实 HTTP keep-alive 下连续多次 asyncio.run() 不手动 aclose 也不会泄漏已关闭 loop 连接池。"""
+    payload = json.dumps(
+        {
+            "id": "chatcmpl-real",
+            "model": "qwen3",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+    ).encode("utf-8")
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = httpd.server_address[1]
+    server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    server_thread.start()
+
+    try:
+        cfg = LlmKitConfig(
+            providers={
+                "vllm": ProviderConfig(
+                    id="vllm",
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                    auth=AuthConfig(type="bearer", token="tok"),
+                )
+            },
+            models={
+                "vllm/qwen": ModelSpec(
+                    id="vllm/qwen",
+                    provider="vllm",
+                    model_name="qwen3",
+                    kind="chat",
+                    api="openai-completions",
+                )
+            },
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="vllm/qwen")},
+        )
+        router = LlmRouter(cfg, loop_isolated_clients=True)
+        clients_per_round: list[httpx.AsyncClient] = []
+
+        async def _call_without_closing_router() -> None:
+            resp = await router.chat("chat.main").complete([LlmMessage.text("user", "ping")])
+            assert resp.content == "ok"
+            clients_per_round.append(router._get_http_client(cfg.providers["vllm"]))
+
+        asyncio.run(_call_without_closing_router())
+        assert len(router._loop_clients) == 1
+        asyncio.run(_call_without_closing_router())
+        assert len(router._loop_clients) == 1
+        assert clients_per_round[0].is_closed is True
+        asyncio.run(_call_without_closing_router())
+        assert len(router._loop_clients) == 1
+        assert clients_per_round[1].is_closed is True
+        asyncio.run(router.aclose())
+        assert len(router._loop_clients) == 0
+        assert clients_per_round[2].is_closed is True
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        server_thread.join(timeout=2)
+
+
+async def test_loop_isolated_reload_schedules_other_loop_and_aclose_handles_retired_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 reload 会向其他活跃循环安全投递关闭任务，且 aclose 能容错关闭已结束循环与异常退役客户端。"""
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "model": "qwen3",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    real_async_client = httpx.AsyncClient
+
+    def _mock_async_client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_async_client)
+
+    cfg = LlmKitConfig(
+        providers={
+            "vllm": ProviderConfig(
+                id="vllm",
+                base_url="http://llm.local/v1",
+                auth=AuthConfig(type="bearer", token="tok-1"),
+            )
+        },
+        models={
+            "vllm/qwen": ModelSpec(
+                id="vllm/qwen",
+                provider="vllm",
+                model_name="qwen3",
+                kind="chat",
+                api="openai-completions",
+            )
+        },
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="vllm/qwen")},
+    )
+    router = LlmRouter(cfg, loop_isolated_clients=True)
+
+    bg_loop = asyncio.new_event_loop()
+    bg_ready = threading.Event()
+    def _run_bg() -> None:
+        asyncio.set_event_loop(bg_loop)
+        bg_ready.set()
+        bg_loop.run_forever()
+
+    bg_thread = threading.Thread(target=_run_bg, daemon=True)
+    bg_thread.start()
+    assert bg_ready.wait(timeout=2)
+
+    closed_loop = asyncio.new_event_loop()
+    closed_client = real_async_client(transport=httpx.MockTransport(handler))
+    closed_loop.close()
+    router._loop_clients[closed_loop] = {"vllm": closed_client}
+
+    try:
+        fut = asyncio.run_coroutine_threadsafe(
+            router.chat("chat.main").complete([LlmMessage.text("user", "from-bg")]),
+            bg_loop,
+        )
+        assert fut.result(timeout=2).content == "ok"
+        bg_client = router._loop_clients[bg_loop]["vllm"]
+        assert not bg_client.is_closed
+
+        # 替换 provider 触发 reload：应关闭 closed_client，并通过 call_soon_threadsafe 关闭 bg_client
+        new_cfg = LlmKitConfig(
+            providers={
+                "vllm": ProviderConfig(
+                    id="vllm",
+                    base_url="http://llm.local/v2",
+                    auth=AuthConfig(type="bearer", token="tok-2"),
+                )
+            },
+            models=cfg.models,
+            slots=cfg.slots,
+        )
+        await router.reload(new_cfg)
+        assert closed_loop not in router._loop_clients
+        assert closed_client.is_closed
+
+        deadline = time.monotonic() + 2.0
+        while not bg_client.is_closed and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert bg_client.is_closed
+
+        class _BrokenRetiredClient:
+            is_closed = False
+
+            async def aclose(self) -> None:
+                raise RuntimeError("cross-loop close boom")
+
+        router._retired_clients[999999] = _BrokenRetiredClient()
+        await router.aclose()
+        assert router._retired_clients == {}
+    finally:
+        bg_loop.call_soon_threadsafe(bg_loop.stop)
+        bg_thread.join(timeout=2)
+        bg_loop.close()
+
+
+async def test_stream_disable_retry_preserves_fallback_chain() -> None:
+    """验证 stream(disable_retry=True) 仅关闭单模型传输重试，主模型失败后仍按链降级至备选模型。"""
+    calls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        calls.append(body["model"])
+        if body["model"] == "primary-m":
+            return httpx.Response(503, json={"error": "busy"})
+        sse_body = (
+            'data: {"choices":[{"delta":{"content":"fallback-ok"}}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=sse_body,
+        )
+
+    cfg = LlmKitConfig(
+        providers={
+            "vllm": ProviderConfig(
+                id="vllm",
+                base_url="http://llm.local/v1",
+                auth=AuthConfig(type="bearer", token="tok"),
+            )
+        },
+        models={
+            "vllm/p": ModelSpec(
+                id="vllm/p", provider="vllm", model_name="primary-m", kind="chat", api="openai-completions"
+            ),
+            "vllm/b": ModelSpec(
+                id="vllm/b", provider="vllm", model_name="backup-m", kind="chat", api="openai-completions"
+            ),
+        },
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="vllm/p", fallbacks=("vllm/b",))},
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LlmRouter(
+        cfg,
+        http_client=client,
+        retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.0, max_delay_seconds=0.0),
+    )
+    chunks = [
+        ch
+        async for ch in router.chat("chat.main").stream(
+            [LlmMessage.text("user", "hi")],
+            disable_retry=True,
+        )
+    ]
+    assert calls == ["primary-m", "backup-m"]
+    assert "".join(c.delta for c in chunks if c.kind == "content_delta") == "fallback-ok"
+    await router.aclose()
+    await client.aclose()

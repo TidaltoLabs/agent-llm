@@ -16,6 +16,7 @@ from tidaltolabs.agent_llm.adapters import (
     RerankWireAdapter,
     SystemOneAdapter,
     WireApiRegistry,
+    decide_via_chat_client,
 )
 from tidaltolabs.agent_llm.assembly import (
     DEFAULT_TRANSFORM_REGISTRY,
@@ -110,6 +111,7 @@ from tidaltolabs.agent_llm.router import (
     DEFAULT_DECISION_SLOT,
     DEFAULT_EMBEDDING_SLOT,
     DEFAULT_RERANK_SLOT,
+    HttpClientFactory,
     LlmRouter,
     RoutedChatClient,
     RoutedDecisionClient,
@@ -153,7 +155,7 @@ from tidaltolabs.agent_llm.types import (
     normalize_finish_reason,
 )
 
-__version__ = "1.0.0b9"
+__version__ = "1.0.0b10"
 
 __all__ = [
     "__version__",
@@ -196,6 +198,7 @@ __all__ = [
     "FailurePolicy",
     "FileConfigSource",
     "GoogleGenAiAdapter",
+    "HttpClientFactory",
     "JudgmentInput",
     "JudgmentResult",
     "JudgmentSpec",
@@ -261,6 +264,7 @@ __all__ = [
     "complete_with_truncation_retry",
     "compute_backoff_delay",
     "context_window_for",
+    "decide_via_chat_client",
     "has_window_row",
     "is_malformed_tool_args",
     "is_retryable_error",

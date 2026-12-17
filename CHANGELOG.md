@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [1.0.0-beta.10] - 2026-12-17
+
+### 新增与优化
+- **`RoutedChatClient.stream()` 参数对称**：新增与 `complete()` 一致的 `disable_retry: bool = False`，关闭单模型传输重试同时保留降级链；
+- **`ChatStructuredDecisionAdapter` 轻量调用**：`decide()` 支持 `client`/`provider` 均传 `None`（由 `router_resolver` 驱动），新增公开纯辅助函数 `decide_via_chat_client()`；
+- **多事件循环与并发连接池**：`LlmRouter` 新增 `http_client_factory`（同步透传 `from_dict` / `from_file` / `from_source`）与 `loop_isolated_clients: bool`（`threading.RLock` 并发保护、主动淘汰已关闭循环、跨活跃循环安全异步关闭调度），覆盖 Celery Worker 等短生命周期循环场景；
+- 依全生态锁步统一升版至 `1.0.0b10`（`v1.0.0-beta.10`）。
+
 ## [1.0.0-beta.9] - 2026-12-17
 
 ### 版本同步
