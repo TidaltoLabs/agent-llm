@@ -1163,3 +1163,83 @@ async def test_m01_review_fixes_retry_adapters_handoff_and_loopback_stream() -> 
             assert fresh_c.timeout.read == pytest.approx(9.999)
     finally:
         await race_router.aclose()
+
+
+async def test_run_judgment_duck_typed_router_defense_and_disable_retry_probe() -> None:
+    """验证 run_judgment 兼容无 retry_policy/resolve_capability 的鸭子类型桥接并自动透传 disable_retry。"""
+    from tidaltolabs.agent_llm import SupportsJudgmentRouter
+
+    seen_disable_flags: list[bool | None] = []
+    calls = 0
+
+    class _CustomChatClient:
+        async def complete(
+            self,
+            _messages: Any,
+            *,
+            tools: Any = None,
+            options: Any = None,
+            disable_retry: bool = False,
+        ) -> ChatResponse:
+            nonlocal calls
+            _ = (tools, options)
+            calls += 1
+            seen_disable_flags.append(disable_retry)
+            if calls == 1:
+                raise RuntimeError("transient duck error")
+            return ChatResponse(content="OK")
+
+    class _MinimalBridgeRouter:
+        # 故意不实现 retry_policy 与 resolve_capability
+        def chat(self, slot: str = "chat.main") -> _CustomChatClient:
+            _ = slot
+            return _CustomChatClient()
+
+    bridge = _MinimalBridgeRouter()
+    assert isinstance(bridge, SupportsJudgmentRouter)
+    res = await run_judgment(
+        JudgmentSpec(name="duck_probe", output="text", max_attempts=2, failure_policy="fail_closed", max_tokens=64),
+        lambda _a, _r: JudgmentInput("inst", [], "do"),
+        router=bridge,
+        sleep_fn=lambda _s: asyncio.sleep(0),
+    )
+    # 无 retry_policy 时 RuntimeError 不在默认可重试异常内，直接 fail-closed 返回且绝不抛出 AttributeError
+    assert res.outcome == "failed" and res.error == "exception"
+    assert isinstance(res.exception, RuntimeError)
+    assert seen_disable_flags == [True]
+
+    # 对不可重试异常覆盖外层 429 重试与成功分支（使用 httpx.HTTPStatusError 429，无 retry_policy 属性）
+    calls_429 = 0
+
+    class _RateLimitClient:
+        async def complete(
+            self,
+            _messages: Any,
+            *,
+            tools: Any = None,
+            options: Any = None,
+            disable_retry: bool = False,
+        ) -> ChatResponse:
+            nonlocal calls_429
+            _ = (tools, options)
+            seen_disable_flags.append(disable_retry)
+            calls_429 += 1
+            if calls_429 == 1:
+                req = httpx.Request("POST", "https://mock.local")
+                raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
+            return ChatResponse(content="DONE")
+
+    class _RateLimitBridge:
+        def chat(self, slot: str = "chat.main") -> _RateLimitClient:
+            _ = slot
+            return _RateLimitClient()
+
+    res_429 = await run_judgment(
+        JudgmentSpec(name="duck_429", output="text", max_attempts=2, failure_policy="fail_open", max_tokens=64),
+        lambda _a, _r: JudgmentInput("inst", [], "do"),
+        router=_RateLimitBridge(),
+        model_id="custom/model",
+        sleep_fn=lambda _s: asyncio.sleep(0),
+    )
+    assert res_429.outcome == "ok" and res_429.value == "DONE" and calls_429 == 2
+    assert seen_disable_flags == [True, True, True]

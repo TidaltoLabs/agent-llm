@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [1.0.0-beta.12] - 2026-12-18
+
+### 新增与优化
+- **`SupportsJudgmentRouter` Protocol 与 `run_judgment()` 鸭子类型防御**：公开导出 `SupportsJudgmentRouter` 协议；`run_judgment()` 对未实现 `chat_by_model` / `resolve_capability` / `retry_policy` 的自定义 `LlmBridge` 或精简桩路由提供安全 `getattr` 回落（默认 32K 输出上限，避免异常分支抛 `AttributeError` 掩盖原始异常）；
+- **对称 `disable_retry` 签名探测**：通过 `_client_accepts_disable_retry()` 采用 `inspect.signature` 探测客户端 `complete()` 是否接收 `disable_retry`（不再仅判断 `RoutedChatClient` 实例），与 `decide_via_chat_client` 保持一致；
+- 依全生态锁步统一升版至 `1.0.0b12`（`v1.0.0-beta.12`）。
+
 ## [1.0.0-beta.11] - 2026-12-17
 
 ### 新增与优化

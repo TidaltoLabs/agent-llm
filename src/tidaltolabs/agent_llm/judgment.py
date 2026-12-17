@@ -7,7 +7,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from tidaltolabs.agent_llm.retry import (
     RetryPolicy,
@@ -23,6 +23,27 @@ from tidaltolabs.agent_llm.types import ChatOptions, ChatResponse, LlmMessage, T
 logger = logging.getLogger(__name__)
 
 FailurePolicy = Literal["fail_open", "fail_closed"]
+
+
+@runtime_checkable
+class SupportsJudgmentRouter(Protocol):
+    """判断型单步调用最小路由鸭子类型协议（兼容 `LlmRouter` 与宿主自定义桥接）。"""
+
+    def chat(self, slot: str = DEFAULT_CHAT_SLOT) -> Any: ...
+
+
+def _client_accepts_disable_retry(client: Any) -> bool:
+    """探测底层 ChatClient.complete 是否支持 `disable_retry` 形参（含 `RoutedChatClient`）。"""
+    if isinstance(client, RoutedChatClient):
+        return True
+    complete_fn = getattr(client, "complete", None)
+    if not callable(complete_fn):
+        return False
+    try:
+        sig = inspect.signature(complete_fn)
+    except (TypeError, ValueError):
+        return False
+    return "disable_retry" in sig.parameters
 
 
 @dataclass(frozen=True)
@@ -134,7 +155,7 @@ async def run_judgment(
     spec: JudgmentSpec,
     make_input: Callable[[int, Any], JudgmentInput],
     *,
-    router: LlmRouter,
+    router: SupportsJudgmentRouter | LlmRouter,
     slot: str | None = None,
     model_id: str | None = None,
     on_attempt: Callable[[str, int], Awaitable[None] | None] | None = None,
@@ -181,10 +202,16 @@ async def run_judgment(
 
     target = model_id if model_id is not None else (slot or DEFAULT_CHAT_SLOT)
     is_slot = model_id is None
-    client = router.chat_by_model(model_id) if model_id is not None else router.chat(target)
-    cap = router.resolve_capability(target, is_slot=is_slot)
+    if model_id is not None:
+        by_model = getattr(router, "chat_by_model", None)
+        client = by_model(model_id) if callable(by_model) else router.chat(target)
+    else:
+        client = router.chat(target)
+    resolve_cap = getattr(router, "resolve_capability", None)
+    cap = resolve_cap(target, is_slot=is_slot) if callable(resolve_cap) else None
 
-    cap_output = cap.max_output_tokens if cap.max_output_tokens and cap.max_output_tokens > 0 else 32_768
+    raw_max_out = getattr(cap, "max_output_tokens", None) if cap is not None else None
+    cap_output = raw_max_out if isinstance(raw_max_out, int) and raw_max_out > 0 else 32_768
     max_tokens_cap = max(spec.max_tokens, min(32_768, cap_output))
     cur_max_tokens = spec.max_tokens
 
@@ -211,13 +238,16 @@ async def run_judgment(
                 if allowed:
                     options = replace(options, **allowed)
 
-            # 始终跳过 Router 内层瞬时重试，由 run_judgment 单层掌控重试预算，彻底杜绝乘法放大
+            # 始终跳过客户端内层瞬时重试，由 run_judgment 单层掌控重试预算，彻底杜绝乘法放大
+            supports_disable_retry = _client_accepts_disable_retry(client)
+
             async def _invoke(
                 _msgs: list[LlmMessage] = messages,
                 _tools: list[dict[str, Any]] = tools_schema,
                 _opts: ChatOptions = options,
+                _disable: bool = supports_disable_retry,
             ) -> ChatResponse:
-                if isinstance(client, RoutedChatClient):
+                if _disable:
                     return await client.complete(_msgs, tools=_tools, options=_opts, disable_retry=True)
                 return await client.complete(_msgs, tools=_tools, options=_opts)
 
@@ -245,9 +275,10 @@ async def run_judgment(
             # 若已声明 spec.retry_policy，说明瞬时传输重试预算已在内层耗尽，不再被外层 attempt 再次乘法放大
             if spec.retry_policy is not None:
                 break
+            raw_policy = getattr(router, "retry_policy", None)
             eff_policy = (
-                router.retry_policy
-                if router.retry_policy.max_attempts > 1
+                raw_policy
+                if isinstance(raw_policy, RetryPolicy) and raw_policy.max_attempts > 1
                 else RetryPolicy(max_attempts=spec.max_attempts)
             )
             if not is_retryable_error(exc, policy=eff_policy):
@@ -280,7 +311,7 @@ async def run_judgment(
         value: Any
         if spec.output == "text":
             text_val = resp.content or ""
-            if not text_val and cap.reasoning_fallback_into_content and resp.thinking:
+            if not text_val and bool(getattr(cap, "reasoning_fallback_into_content", False)) and resp.thinking:
                 text_val = resp.thinking
             if not text_val.strip():
                 result.error = "no_output"

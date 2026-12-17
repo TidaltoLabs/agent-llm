@@ -79,6 +79,7 @@ from tidaltolabs.agent_llm.judgment import (
     JudgmentInput,
     JudgmentResult,
     JudgmentSpec,
+    SupportsJudgmentRouter,
     Verdict,
     build_judgment_messages,
     pick_forced_tool_call,
@@ -155,7 +156,7 @@ from tidaltolabs.agent_llm.types import (
     normalize_finish_reason,
 )
 
-__version__ = "1.0.0b11"
+__version__ = "1.0.0b12"
 
 __all__ = [
     "__version__",
@@ -242,6 +243,7 @@ __all__ = [
     "SlotNotFoundError",
     "StaticConfigSource",
     "SupportsChatComplete",
+    "SupportsJudgmentRouter",
     "SystemOneAdapter",
     "ThinkTagStreamParser",
     "ThinkingToggle",
