@@ -846,7 +846,7 @@ wheels = [
 
 [[package]]
 name = "tidaltolabs-agent-llm"
-version = "1.0.0b12"
+version = "1.0.0rc1"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
