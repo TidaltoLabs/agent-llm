@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, normalize_model_name
@@ -32,6 +32,9 @@ class HandoffPolicy:
     artifact_ref_fallback_label: str = "unnamed artifact"
     artifact_ref_template: str = "[Artifact reference: {label} ({kind}{uid_part}{status_part})]"
     empty_message_placeholder: str = "(empty)"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "modality_labels", dict(self.modality_labels))
 
 
 #: 默认语言中性跨模型转换文案策略（英文默认）
@@ -77,6 +80,169 @@ def _degrade_modality_block(block: LlmContentBlock, policy: HandoffPolicy = DEFA
     )
 
 
+def _normalize_messages_single_pass(
+    messages: Sequence[LlmMessage | Any],
+    *,
+    target_model: str = "",
+    target_api: str = "",
+    source_model: str | None = None,
+    supported_modalities: Iterable[str] | None = None,
+    unsupported_modality_policy: Literal["degrade_to_text", "drop", "raise"] = "degrade_to_text",
+    thinking_policy: Literal["auto", "preserve", "strip", "as_text"] = "auto",
+    normalize_tool_call_ids: bool = True,
+    handoff_policy: HandoffPolicy | None = None,
+    strict_target_replay: bool = False,
+    require_loop_thinking: bool = False,
+    diagnostics: list[str] | None = None,
+) -> list[LlmMessage]:
+    """单趟执行 thinking/signature 安全清洗、多模态降级与 tool_call_id 规范化。"""
+    policy = handoff_policy or DEFAULT_HANDOFF_POLICY
+    diag = diagnostics if diagnostics is not None else []
+    eff_modalities: frozenset[str] | None = None
+    if supported_modalities is not None:
+        eff_modalities = frozenset(supported_modalities)
+    elif target_model:
+        eff_modalities = DEFAULT_CAPABILITY_REGISTRY.resolve(target_model).input_modalities
+
+    coerced = [coerce_llm_message(raw) for raw in messages]
+    norm_target = normalize_model_name(target_model)
+    same_model_global = bool(source_model and target_model and normalize_model_name(source_model) == norm_target)
+    last_user_idx = -1
+    if strict_target_replay:
+        for i, m in enumerate(coerced):
+            if m.role == "user":
+                last_user_idx = i
+
+    id_map: dict[str, str] = {}
+    out: list[LlmMessage] = []
+
+    for idx, msg in enumerate(coerced):
+        new_blocks: list[LlmContentBlock] = []
+        is_assistant_strict = strict_target_replay and msg.role == "assistant"
+        is_compatible_replay = True
+        has_verified_source = False
+        in_active_tool_loop = False
+        strip_google_sigs = False
+        if is_assistant_strict:
+            src_model = msg.metadata.get("source_model")
+            src_api = msg.metadata.get("source_api")
+            same_model = src_model is None or normalize_model_name(str(src_model)) == norm_target
+            same_api = src_api is None or str(src_api) == target_api
+            is_compatible_replay = same_model and same_api
+            # 对带加密签名的消息要求存在明确来源元数据（或显式 preserve_thinking），防止未知来源签名跨网关触发 400
+            has_verified_source = (src_model is not None and src_api is not None) or bool(
+                msg.metadata.get("preserve_thinking")
+            )
+            # 跨轮次旧 assistant 的思考块在默认策略下剥离，仅保留最近 user 之后工具循环或显式 preserve_thinking
+            in_active_tool_loop = idx > last_user_idx and bool(
+                msg.metadata.get("preserve_thinking") or require_loop_thinking
+            )
+            strip_google_sigs = not is_compatible_replay or not has_verified_source or target_api != "google-genai"
+        elif msg.role == "assistant":
+            strip_google_sigs = (source_model is not None and not same_model_global) or bool(
+                target_api and target_api != "google-genai"
+            )
+
+        for blk in msg.blocks:
+            if blk.type == "thinking":
+                if is_assistant_strict:
+                    if not is_compatible_replay:
+                        code = "stripped_foreign_thinking_signature" if blk.signature else "stripped_foreign_thinking"
+                        diag.append(code)
+                        continue
+                    if blk.signature and not has_verified_source:
+                        diag.append("stripped_unverified_thinking_signature")
+                        continue
+                    if target_api == "anthropic-messages":
+                        if not blk.signature:
+                            diag.append("stripped_unsigned_anthropic_thinking")
+                            continue
+                        new_blocks.append(blk)
+                        continue
+                    if target_api == "google-genai":
+                        if blk.signature:
+                            new_blocks.append(blk)
+                        continue
+                    if target_api == "openai-completions":
+                        if in_active_tool_loop or msg.metadata.get("preserve_thinking"):
+                            new_blocks.append(blk)
+                        continue
+                    continue
+                if thinking_policy == "strip":
+                    continue
+                if thinking_policy == "as_text":
+                    if blk.thinking:
+                        new_blocks.append(LlmContentBlock(type="text", text=f"<thinking>{blk.thinking}</thinking>"))
+                    continue
+                if thinking_policy == "auto":
+                    # 跨模型切换时剥离异构 thinking；切往 Anthropic 若缺 signature 同样剥离防 400
+                    if source_model is not None and not same_model_global:
+                        continue
+                    if target_api == "anthropic-messages" and not blk.signature:
+                        continue
+                new_blocks.append(blk)
+                continue
+
+            if blk.type == "redacted_thinking":
+                if is_assistant_strict:
+                    if is_compatible_replay and has_verified_source and target_api == "anthropic-messages" and blk.data:
+                        new_blocks.append(blk)
+                    else:
+                        diag.append("stripped_redacted_thinking")
+                    continue
+                if thinking_policy in ("strip", "as_text"):
+                    continue
+                if thinking_policy == "auto":
+                    if not blk.data or target_api != "anthropic-messages":
+                        continue
+                    if source_model is not None and not same_model_global:
+                        continue
+                elif not blk.data:
+                    continue
+                new_blocks.append(blk)
+                continue
+
+            if blk.type in ("image", "audio", "file") and eff_modalities is not None and blk.type not in eff_modalities:
+                if unsupported_modality_policy == "raise":
+                    raise LlmError(
+                        "UNSUPPORTED_MODALITY",
+                        f"目标模型 {target_model or target_api or 'unknown'} 不支持模态 {blk.type!r}",
+                        status_code=400,
+                        retryable=False,
+                    )
+                if unsupported_modality_policy == "degrade_to_text":
+                    new_blocks.append(_degrade_modality_block(blk, policy))
+                continue
+
+            if strip_google_sigs and blk.type == "tool_call" and blk.signature:
+                if is_assistant_strict:
+                    diag.append("stripped_foreign_thought_signature")
+                blk = replace(blk, signature=None, arguments=dict(blk.arguments))
+
+            if normalize_tool_call_ids and blk.type in ("tool_call", "tool_result"):
+                norm_id = _normalize_call_id(blk.call_id, id_map)
+                if norm_id != blk.call_id:
+                    blk = replace(blk, call_id=norm_id)
+            new_blocks.append(blk)
+
+        if not new_blocks and msg.role in ("user", "assistant"):
+            new_blocks.append(LlmContentBlock(type="text", text=""))
+        out_meta = dict(msg.metadata)
+        if strip_google_sigs:
+            if "thought_signatures" in out_meta:
+                out_meta.pop("thought_signatures", None)
+                if is_assistant_strict and "stripped_foreign_thought_signature" not in diag:
+                    diag.append("stripped_foreign_thought_signature")
+        else:
+            raw_sigs = out_meta.get("thought_signatures")
+            if isinstance(raw_sigs, Mapping) and id_map:
+                out_meta["thought_signatures"] = {
+                    str(id_map.get(k, k)): v for k, v in raw_sigs.items()
+                }
+        out.append(LlmMessage(role=msg.role, blocks=tuple(new_blocks), metadata=out_meta))
+    return out
+
+
 def prepare_handoff_messages(
     messages: Sequence[LlmMessage | Any],
     *,
@@ -96,103 +262,17 @@ def prepare_handoff_messages(
     2. **多模态降级**：目标模型不支持 `image`/`audio`/`file` 时按策略降级占位、丢弃或报错；
     3. **Tool Call ID 规范化**：将非 `[A-Za-z0-9_-]` 或超长 ID 同步映射，确保配对不破坏。
     """
-    policy = handoff_policy or DEFAULT_HANDOFF_POLICY
-    eff_modalities: frozenset[str] | None = None
-    if supported_modalities is not None:
-        eff_modalities = frozenset(supported_modalities)
-    elif target_model:
-        eff_modalities = DEFAULT_CAPABILITY_REGISTRY.resolve(target_model).input_modalities
-
-    same_model = bool(
-        source_model
-        and target_model
-        and normalize_model_name(source_model) == normalize_model_name(target_model)
+    return _normalize_messages_single_pass(
+        messages,
+        target_model=target_model,
+        target_api=target_api,
+        source_model=source_model,
+        supported_modalities=supported_modalities,
+        unsupported_modality_policy=unsupported_modality_policy,
+        thinking_policy=thinking_policy,
+        normalize_tool_call_ids=normalize_tool_call_ids,
+        handoff_policy=handoff_policy,
     )
-    id_map: dict[str, str] = {}
-    out: list[LlmMessage] = []
-
-    for raw in messages:
-        msg = coerce_llm_message(raw)
-        new_blocks: list[LlmContentBlock] = []
-
-        for blk in msg.blocks:
-            if blk.type == "thinking":
-                if thinking_policy == "strip":
-                    continue
-                if thinking_policy == "as_text":
-                    if blk.thinking:
-                        new_blocks.append(LlmContentBlock(type="text", text=f"<thinking>{blk.thinking}</thinking>"))
-                    continue
-                if thinking_policy == "auto":
-                    # 跨模型切换时剥离异构 thinking；切往 Anthropic 若缺 signature 同样剥离防 400
-                    if source_model is not None and not same_model:
-                        continue
-                    if target_api == "anthropic-messages" and not blk.signature:
-                        continue
-                new_blocks.append(blk)
-                continue
-
-            if blk.type == "redacted_thinking":
-                if thinking_policy in ("strip", "as_text"):
-                    continue
-                if thinking_policy == "auto":
-                    if not blk.data or target_api != "anthropic-messages":
-                        continue
-                    if source_model is not None and not same_model:
-                        continue
-                elif not blk.data:
-                    continue
-                new_blocks.append(blk)
-                continue
-
-            if blk.type in ("image", "audio", "file") and eff_modalities is not None and blk.type not in eff_modalities:
-                if unsupported_modality_policy == "raise":
-                    raise LlmError(
-                        "UNSUPPORTED_MODALITY",
-                        f"目标模型 {target_model or target_api or 'unknown'} 不支持模态 {blk.type!r}",
-                        status_code=400,
-                        retryable=False,
-                    )
-                if unsupported_modality_policy == "degrade_to_text":
-                    new_blocks.append(_degrade_modality_block(blk, policy))
-                continue
-
-            if normalize_tool_call_ids and blk.type in ("tool_call", "tool_result"):
-                norm_id = _normalize_call_id(blk.call_id, id_map)
-                if norm_id != blk.call_id:
-                    blk = LlmContentBlock(
-                        type=blk.type,
-                        text=blk.text,
-                        thinking=blk.thinking,
-                        signature=blk.signature,
-                        data=blk.data,
-                        call_id=norm_id,
-                        name=blk.name,
-                        arguments=blk.arguments,
-                        content=blk.content,
-                        is_error=blk.is_error,
-                        url=blk.url,
-                        base64=blk.base64,
-                        mime_type=blk.mime_type,
-                        filename=blk.filename,
-                        audio_format=blk.audio_format,
-                        task_uid=blk.task_uid,
-                        task_type=blk.task_type,
-                        title=blk.title,
-                        status=blk.status,
-                    )
-            new_blocks.append(blk)
-
-        if not new_blocks and msg.role in ("user", "assistant"):
-            new_blocks.append(LlmContentBlock(type="text", text=""))
-        out_meta = dict(msg.metadata)
-        raw_sigs = out_meta.get("thought_signatures")
-        if isinstance(raw_sigs, Mapping) and id_map:
-            out_meta["thought_signatures"] = {
-                str(id_map.get(k, k)): v for k, v in raw_sigs.items()
-            }
-        out.append(LlmMessage(role=msg.role, blocks=tuple(new_blocks), metadata=out_meta))
-    return out
 
 
 def to_openai_completions_messages(

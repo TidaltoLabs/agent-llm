@@ -1,0 +1,14 @@
+{
+  "description": "OpenAI Chat Completions HTTP 200 SSE mid-stream inline error",
+  "protocol": "openai-completions",
+  "response": {
+    "status_code": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "sse_chunks": [
+      "data: {\"id\":\"chatcmpl-inl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"开始输出\"}}]}\n\n",
+      "data: {\"error\":{\"code\":\"server_error\",\"type\":\"server_error\",\"message\":\"gateway overloaded mid-stream\"}}\n\n"
+    ]
+  }
+}

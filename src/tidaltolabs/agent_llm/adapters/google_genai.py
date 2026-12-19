@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
 import httpx
 
 from tidaltolabs.agent_llm.adapters.base import (
+    BaseChatWireAdapter,
     map_httpx_errors,
     parse_json_object,
     raise_for_http_error,
@@ -18,12 +19,14 @@ from tidaltolabs.agent_llm.adapters.base import (
     raise_for_inline_error,
 )
 from tidaltolabs.agent_llm.assembly import (
-    DEFAULT_TRANSFORM_REGISTRY,
-    RequestTransformRegistry,
-    assemble_chat_request,
+    TransformContext,
+    clamp_temperature,
+    default_endpoint_for_path,
+    effective_max_tokens,
+    merge_extra_params,
+    unwrap_reasoning_effort,
 )
-from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, ModelCapabilityRegistry
-from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
+from tidaltolabs.agent_llm.handoff import to_google_genai_contents
 from tidaltolabs.agent_llm.streaming import iter_sse_events
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
@@ -37,19 +40,108 @@ from tidaltolabs.agent_llm.types import (
 )
 
 
-class GoogleGenAiAdapter:
+class GoogleGenAiAdapter(BaseChatWireAdapter):
     """Google Gemini / Vertex `generateContent` 流式与非流式适配器。"""
 
-    def __init__(
+    def build_endpoint(self, provider: ProviderConfig, model: ModelSpec, *, stream: bool) -> str:
+        """构建 Gemini `generateContent` / `streamGenerateContent` 端点 URL。"""
+        action = "streamGenerateContent" if stream else "generateContent"
+        return default_endpoint_for_path(provider, model, f"/models/{model.model_name}:{action}")
+
+    def build_extra_params(self, provider: ProviderConfig, model: ModelSpec, *, stream: bool) -> dict[str, str]:
+        """流式调用时注入 `alt=sse` 查询参数。"""
+        del provider, model
+        return {"alt": "sse"} if stream else {}
+
+    def build_request_body(
         self,
-        *,
-        capability_registry: ModelCapabilityRegistry | None = None,
-        preset_registry: ProviderPresetRegistry | None = None,
-        transform_registry: RequestTransformRegistry | None = None,
-    ) -> None:
-        self._capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
-        self._preset_registry = preset_registry or DEFAULT_PRESET_REGISTRY
-        self._transform_registry = transform_registry or DEFAULT_TRANSFORM_REGISTRY
+        ctx: TransformContext,
+        prepared_msgs: list[LlmMessage],
+        tools: Sequence[dict[str, Any]],
+        diagnostics: list[str],
+    ) -> dict[str, Any]:
+        """将统一消息与推理参数装配为 Google Gemini 请求体。"""
+        opts = ctx.options
+        sys_inst, contents = to_google_genai_contents(
+            prepared_msgs,
+            include_thought_parts=True,
+            handoff_policy=ctx.handoff_policy,
+        )
+        gen_cfg: dict[str, Any] = {"maxOutputTokens": effective_max_tokens(ctx)}
+
+        temp = clamp_temperature(opts.temperature, ctx.resolved, ctx.policy, diagnostics)
+        if temp is not None:
+            gen_cfg["temperature"] = temp
+        if opts.top_p is not None:
+            gen_cfg["topP"] = opts.top_p
+        if opts.top_k is not None:
+            gen_cfg["topK"] = int(opts.top_k)
+        if opts.stop:
+            gen_cfg["stopSequences"] = list(opts.stop)
+
+        if opts.response_format is not None:
+            rf = opts.response_format
+            if rf.get("type") in ("json_object", "json_schema"):
+                gen_cfg["responseMimeType"] = "application/json"
+                if rf.get("type") == "json_schema" and isinstance(rf.get("json_schema"), Mapping):
+                    schema = rf["json_schema"].get("schema")
+                    if isinstance(schema, Mapping):
+                        gen_cfg["responseSchema"] = dict(schema)
+
+        thinking_managed = bool(
+            opts.enable_thinking is not None
+            or opts.thinking_budget_tokens is not None
+            or (bool(ctx.resolved.compat.get("uses_thinking_level")) and opts.reasoning_effort)
+        )
+        if thinking_managed:
+            thinking_cfg: dict[str, Any] = {}
+            if opts.enable_thinking is False:
+                thinking_cfg["includeThoughts"] = False
+                thinking_cfg["thinkingBudget"] = 0
+            else:
+                thinking_cfg["includeThoughts"] = True
+                if bool(ctx.resolved.compat.get("uses_thinking_level")) and opts.reasoning_effort:
+                    effort_str = unwrap_reasoning_effort(opts.reasoning_effort)
+                    if effort_str:
+                        thinking_cfg["thinkingLevel"] = effort_str.upper()
+                elif opts.thinking_budget_tokens is not None:
+                    thinking_cfg["thinkingBudget"] = int(opts.thinking_budget_tokens)
+            gen_cfg["thinkingConfig"] = thinking_cfg
+
+        body: dict[str, Any] = {"contents": contents, "generationConfig": gen_cfg}
+        if sys_inst is not None:
+            body["systemInstruction"] = sys_inst
+
+        if tools:
+            decls = []
+            for t in tools:
+                raw_fn = t.get("function")
+                fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else t
+                decls.append({
+                    "name": fn.get("name"),
+                    "description": fn.get("description", ""),
+                    "parameters": fn.get("parameters", {"type": "object", "properties": {}}),
+                })
+            body["tools"] = [{"functionDeclarations": decls}]
+            if opts.tool_choice is not None:
+                if opts.tool_choice == "auto":
+                    body["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+                elif opts.tool_choice == "required":
+                    body["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
+                elif opts.tool_choice == "none":
+                    body["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
+                elif isinstance(opts.tool_choice, Mapping):
+                    fn_meta = opts.tool_choice.get("function")
+                    if isinstance(fn_meta, Mapping) and fn_meta.get("name"):
+                        body["toolConfig"] = {
+                            "functionCallingConfig": {
+                                "mode": "ANY",
+                                "allowedFunctionNames": [str(fn_meta["name"])],
+                            }
+                        }
+
+        merge_extra_params(ctx, body, strip_thinking=thinking_managed, nested_keys=("generationConfig",))
+        return body
 
     @staticmethod
     def _extract_usage(meta: dict[str, Any] | None) -> TokenUsage:
@@ -74,16 +166,13 @@ class GoogleGenAiAdapter:
         options: ChatOptions | None = None,
     ) -> AsyncIterator[ChatStreamChunk]:
         started = time.monotonic()
-        assembled = assemble_chat_request(
+        assembled = self._assemble_request(
             provider=provider,
             model=model,
             messages=messages,
             tools=tools,
             options=options,
             stream=True,
-            capability_registry=self._capability_registry,
-            preset_registry=self._preset_registry,
-            transform_registry=self._transform_registry,
         )
         usage = TokenUsage()
         tool_calls: list[ToolCall] = []
@@ -165,16 +254,13 @@ class GoogleGenAiAdapter:
         options: ChatOptions | None = None,
     ) -> ChatResponse:
         started = time.monotonic()
-        assembled = assemble_chat_request(
+        assembled = self._assemble_request(
             provider=provider,
             model=model,
             messages=messages,
             tools=tools,
             options=options,
             stream=False,
-            capability_registry=self._capability_registry,
-            preset_registry=self._preset_registry,
-            transform_registry=self._transform_registry,
         )
 
         with map_httpx_errors(provider.id, model.id):

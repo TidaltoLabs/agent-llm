@@ -1,0 +1,14 @@
+{
+  "description": "Google GenAI HTTP 200 SSE inline error with unknown custom code (must be non-retryable)",
+  "protocol": "google-genai",
+  "response": {
+    "status_code": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "sse_chunks": [
+      "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"半截文本\"}]}}]}\n\n",
+      "data: {\"error\":{\"status\":\"CUSTOM_POLICY_ABORT\",\"message\":\"unexpected vendor inline error\"}}\n\n"
+    ]
+  }
+}

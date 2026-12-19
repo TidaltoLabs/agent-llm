@@ -20,6 +20,7 @@ from tidaltolabs.agent_llm.adapters import (
 from tidaltolabs.agent_llm.assembly import (
     DEFAULT_TRANSFORM_REGISTRY,
     AssembledRequest,
+    RegistryBundle,
     RequestTransform,
     RequestTransformRegistry,
     TransformContext,
@@ -124,6 +125,7 @@ from tidaltolabs.agent_llm.router import (
     RoutedDecisionClient,
     RoutedEmbeddingClient,
     RoutedRerankClient,
+    RouterOptions,
 )
 from tidaltolabs.agent_llm.streaming import (
     MALFORMED_ARGS_KEYS,
@@ -236,6 +238,7 @@ __all__ = [
     "ProviderPreset",
     "ProviderPresetRegistry",
     "ReasoningField",
+    "RegistryBundle",
     "RequestTransform",
     "RequestTransformRegistry",
     "RerankItem",
@@ -247,6 +250,7 @@ __all__ = [
     "RoutedDecisionClient",
     "RoutedEmbeddingClient",
     "RoutedRerankClient",
+    "RouterOptions",
     "SlotBinding",
     "SlotNotFoundError",
     "StaticConfigSource",

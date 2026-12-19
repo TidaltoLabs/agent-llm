@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from tidaltolabs.agent_llm.assembly import AssembledRequest, RegistryBundle, RequestTransformRegistry
+    from tidaltolabs.agent_llm.capabilities import ModelCapabilityRegistry
+    from tidaltolabs.agent_llm.presets import ProviderPresetRegistry
 
 import httpx
 
@@ -257,6 +263,99 @@ def parse_json_object(response: httpx.Response, provider_id: str) -> dict[str, A
             retryable=True,
         )
     return data
+
+
+def parse_tool_arguments(raw_input: Any) -> tuple[dict[str, Any], str]:
+    """统一解析工具调用原始入参（字典、JSON 字符串或其他值），非字典或损坏 JSON 保留 `_raw`。"""
+    if isinstance(raw_input, dict):
+        return raw_input, json.dumps(raw_input, ensure_ascii=False)
+    if raw_input is None or raw_input == "":
+        return {}, ""
+    if not isinstance(raw_input, str):
+        raw_text = json.dumps(raw_input, ensure_ascii=False)
+        return {"_raw": raw_text}, raw_text
+    raw_text = raw_input
+    if not raw_text.strip():
+        return {}, raw_text
+    try:
+        loaded = json.loads(raw_text)
+        return (loaded if isinstance(loaded, dict) else {"_raw": raw_text}), raw_text
+    except json.JSONDecodeError:
+        return {"_raw": raw_text}, raw_text
+
+
+class BaseChatWireAdapter:
+    """内置对话适配器基类：统一管理 RegistryBundle 并复用五步请求装配入口。"""
+
+    def __init__(
+        self,
+        *,
+        registries: RegistryBundle | None = None,
+        capability_registry: ModelCapabilityRegistry | None = None,
+        preset_registry: ProviderPresetRegistry | None = None,
+        transform_registry: RequestTransformRegistry | None = None,
+    ) -> None:
+        from tidaltolabs.agent_llm.assembly import resolve_registry_bundle
+
+        self._registries = resolve_registry_bundle(
+            registries,
+            capability_registry=capability_registry,
+            preset_registry=preset_registry,
+            transform_registry=transform_registry,
+        )
+
+    @property
+    def _capability_registry(self) -> ModelCapabilityRegistry:
+        return self._registries.capability_registry
+
+    @_capability_registry.setter
+    def _capability_registry(self, value: ModelCapabilityRegistry) -> None:
+        from dataclasses import replace
+
+        self._registries = replace(self._registries, capability_registry=value)
+
+    @property
+    def _preset_registry(self) -> ProviderPresetRegistry:
+        return self._registries.preset_registry
+
+    @_preset_registry.setter
+    def _preset_registry(self, value: ProviderPresetRegistry) -> None:
+        from dataclasses import replace
+
+        self._registries = replace(self._registries, preset_registry=value)
+
+    @property
+    def _transform_registry(self) -> RequestTransformRegistry:
+        return self._registries.transform_registry
+
+    @_transform_registry.setter
+    def _transform_registry(self, value: RequestTransformRegistry) -> None:
+        from dataclasses import replace
+
+        self._registries = replace(self._registries, transform_registry=value)
+
+    def _assemble_request(
+        self,
+        *,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        messages: Sequence[LlmMessage | Any],
+        tools: Sequence[dict[str, Any]],
+        options: ChatOptions | None,
+        stream: bool,
+    ) -> AssembledRequest:
+        from tidaltolabs.agent_llm.assembly import assemble_chat_request
+
+        return assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=messages,
+            tools=tools,
+            options=options,
+            stream=stream,
+            registries=self._registries,
+            adapter=self,
+        )
 
 
 class ChatWireAdapter(Protocol):

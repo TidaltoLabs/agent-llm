@@ -18,6 +18,12 @@
   - `AnthropicMessagesAdapter` & `types.py`：新增 `redacted_thinking` 块与 `thinking_blocks` 字段，流式/非流式逐块保留多 `thinking` 独立 `signature`，空过滤后 assistant 回填 `empty_message_placeholder`，修复 `thinking_budget_tokens=0` 与超 `max_output_tokens` 钳制诊断；
   - `GoogleGenAiAdapter` & `handoff.py`：处理 `promptFeedback.blockReason` 映射至 `content_filter`，`normalize_finish_reason` 补充 `"image_safety"`/`"jailbreak"`/`"prompt_blocked"`，反查 `tool_result.name` 并透传 `id`，保留响应 `functionCall.id`。
 - **并发与工程健壮性**：`LlmRouter._borrow_http_client` 同一锁临界区内递增 `_inflight_counts` 消除 TOCTOU，`switch_slot` 加锁与快照解析，`_schedule_loop_close` 锁保护并跟踪跨 loop `Future`，`aclose()` 不强关在途 `_retired_clients` 且安全排空后台任务；`FileConfigSource` 改为 `asyncio.to_thread` 并记录热重载告警日志；`judgment.py` 扩展 `chat_options_overrides` 白名单、校验代码 Bug 零重试并单工具自动绑定 `tool_choice`。
+- **M34b 模块拆分、可插拔装配与怪癖加固**：
+  - 将 `router.py`（1,521 → 648 LOC）拆解为 `pool.py`（`HttpClientPool` 连接池与跨 loop 回收）、`routed_clients.py`（合并公共链路重试与 Failover 的四类 `Routed*Client`）及 `RouterOptions` 构造聚合对象；删除 0 调用死函数 `_should_use_slot`，抽出统一 `_lookup_model_pair` 与 `_resolve_is_slot`，保持原有公开与测试兼容属性；
+  - 将 `assembly.py`（1,127 → 472 LOC）内硬编码的 4 家协议请求体与默认端点下沉回各自 Chat Adapter，新增 `BaseChatWireAdapter` 与 `RegistryBundle` 收敛三注册表透传样板，`assemble_chat_request` 与 `explain_model` 恢复真正可插拔的 `WireApiRegistry` 动态分派；抽出 `adapters/base.py:parse_tool_arguments` 消除三处重复工具参数解析；
+  - 将 `capabilities.py`（711 → 529 LOC）的 JSON Schema 校验加载逻辑拆出至 `capabilities_loader.py` 并显式重导出；将 `assembly.py` 与 `handoff.py` 的双遍 thinking 清洗合并为单趟 `_normalize_messages_single_pass`，并将 `handoff.py` 21 行手写块克隆改为 `dataclasses.replace`；
+  - 对大规格 Spec / Options 数据类（`ProviderConfig`、`ModelSpec`、`ChatOptions`、`JudgmentSpec`、`ModelCapability`、`ResolvedCapability`、`ProviderPreset`、`TransformContext`、`AssembledRequest`、`RouterOptions`）启用 `kw_only=True`，并对可变 `dict`/`Sequence` 字段补齐 `__post_init__` 防污染拷贝；
+  - 补充空 `choices: []`、重复 `tool_call_id` / 复用 `index`、流中途断连（`RemoteProtocolError`）、多协议 HTTP 200 内联错误 VCR 夹具与可插拔 `WireApiRegistry` 回归用例。
 
 ## [1.0.0] - 2026-12-19
 

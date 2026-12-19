@@ -78,31 +78,111 @@ class WireApiRegistry:
             raise UnsupportedWireApiError("rerank", api)
         return self._rerank[api]
 
-    def sync_default_registries(
+    def clone(self) -> WireApiRegistry:
+        """浅克隆协议注册表字典，避免在派生路由器时原地污染调用方共享实例。"""
+        cloned = WireApiRegistry.__new__(WireApiRegistry)
+        cloned._chat = dict(self._chat)
+        cloned._decision = dict(self._decision)
+        cloned._embedding = dict(self._embedding)
+        cloned._rerank = dict(self._rerank)
+        return cloned
+
+    def _compute_registry_updates(
         self,
+        adapter: ChatWireAdapter,
         *,
-        capability_registry: Any | None = None,
-        preset_registry: Any | None = None,
-        transform_registry: Any | None = None,
-    ) -> None:
-        """当外部注入自定义能力/预设/变换注册表时，同步绑定仍引用全局默认表的内置对话适配器。"""
+        eff_cap: Any | None,
+        eff_pre: Any | None,
+        eff_tr: Any | None,
+    ) -> tuple[Any, dict[str, Any]] | None:
         from tidaltolabs.agent_llm.assembly import DEFAULT_TRANSFORM_REGISTRY
         from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY
         from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY
 
+        bundle = getattr(adapter, "_registries", None)
+        if bundle is None:
+            return None
+        updates: dict[str, Any] = {}
+        if (
+            eff_cap is not None
+            and eff_cap is not DEFAULT_CAPABILITY_REGISTRY
+            and bundle.capability_registry is DEFAULT_CAPABILITY_REGISTRY
+        ):
+            updates["capability_registry"] = eff_cap
+        if (
+            eff_pre is not None
+            and eff_pre is not DEFAULT_PRESET_REGISTRY
+            and bundle.preset_registry is DEFAULT_PRESET_REGISTRY
+        ):
+            updates["preset_registry"] = eff_pre
+        if (
+            eff_tr is not None
+            and eff_tr is not DEFAULT_TRANSFORM_REGISTRY
+            and bundle.transform_registry is DEFAULT_TRANSFORM_REGISTRY
+        ):
+            updates["transform_registry"] = eff_tr
+        return (bundle, updates) if updates else None
+
+    def with_synced_registries(
+        self,
+        *,
+        registries: Any | None = None,
+        capability_registry: Any | None = None,
+        preset_registry: Any | None = None,
+        transform_registry: Any | None = None,
+    ) -> WireApiRegistry:
+        """克隆注册表及受影响的内置对话适配器并绑定自定义注册表，绝不原地污染共享实例。"""
+        import copy
+        from dataclasses import replace
+
+        eff_cap = capability_registry if capability_registry is not None else getattr(
+            registries, "capability_registry", None
+        )
+        eff_pre = preset_registry if preset_registry is not None else getattr(
+            registries, "preset_registry", None
+        )
+        eff_tr = transform_registry if transform_registry is not None else getattr(
+            registries, "transform_registry", None
+        )
+        cloned = self.clone()
+        for api, adapter in list(cloned._chat.items()):
+            computed = self._compute_registry_updates(
+                adapter, eff_cap=eff_cap, eff_pre=eff_pre, eff_tr=eff_tr
+            )
+            if computed is not None:
+                bundle, updates = computed
+                adapter_copy = copy.copy(adapter)
+                adapter_copy._registries = replace(bundle, **updates)  # type: ignore[attr-defined]
+                cloned._chat[api] = adapter_copy
+        return cloned
+
+    def sync_default_registries(
+        self,
+        *,
+        registries: Any | None = None,
+        capability_registry: Any | None = None,
+        preset_registry: Any | None = None,
+        transform_registry: Any | None = None,
+    ) -> None:
+        """当外部注入自定义能力/预设/变换注册表时，原地同步仍引用全局默认表的内置对话适配器。"""
+        from dataclasses import replace
+
+        eff_cap = capability_registry if capability_registry is not None else getattr(
+            registries, "capability_registry", None
+        )
+        eff_pre = preset_registry if preset_registry is not None else getattr(
+            registries, "preset_registry", None
+        )
+        eff_tr = transform_registry if transform_registry is not None else getattr(
+            registries, "transform_registry", None
+        )
         for adapter in self._chat.values():
-            if (
-                capability_registry is not None
-                and getattr(adapter, "_capability_registry", None) is DEFAULT_CAPABILITY_REGISTRY
-            ):
-                adapter._capability_registry = capability_registry  # type: ignore[attr-defined]
-            if preset_registry is not None and getattr(adapter, "_preset_registry", None) is DEFAULT_PRESET_REGISTRY:
-                adapter._preset_registry = preset_registry  # type: ignore[attr-defined]
-            if (
-                transform_registry is not None
-                and getattr(adapter, "_transform_registry", None) is DEFAULT_TRANSFORM_REGISTRY
-            ):
-                adapter._transform_registry = transform_registry  # type: ignore[attr-defined]
+            computed = self._compute_registry_updates(
+                adapter, eff_cap=eff_cap, eff_pre=eff_pre, eff_tr=eff_tr
+            )
+            if computed is not None:
+                bundle, updates = computed
+                adapter._registries = replace(bundle, **updates)  # type: ignore[attr-defined]
 
 
 __all__ = [

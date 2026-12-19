@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -76,7 +78,7 @@ class AuthConfig:
         return f"AuthConfig(type={self.type!r}, token={masked!r}, header_name={self.header_name!r})"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ProviderConfig:
     """Layer 2：供应商端点与连接参数配置。"""
 
@@ -88,6 +90,10 @@ class ProviderConfig:
     proxy_url: str | None = None
     preset: str | None = None
     extra_options: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "default_headers", dict(self.default_headers))
+        object.__setattr__(self, "extra_options", dict(self.extra_options))
 
     @classmethod
     def from_preset(
@@ -121,7 +127,7 @@ class ProviderConfig:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ModelSpec:
     """Layer 3：具体模型档案，绑定 Provider 与 Wire API 协议族。"""
 
@@ -135,6 +141,9 @@ class ModelSpec:
     compat: dict[str, Any] = field(default_factory=dict)
     cost_per_million_input: float = 0.0
     cost_per_million_output: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "compat", dict(self.compat))
 
 
 @dataclass(frozen=True)
@@ -156,17 +165,14 @@ class LlmKitConfig:
     models: dict[str, ModelSpec] = field(default_factory=dict)
     slots: dict[str, SlotBinding] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "providers", dict(self.providers))
+        object.__setattr__(self, "models", dict(self.models))
+        object.__setattr__(self, "slots", dict(self.slots))
+
 
 LlmBlockType = Literal[
-    "text",
-    "thinking",
-    "redacted_thinking",
-    "tool_call",
-    "tool_result",
-    "image",
-    "audio",
-    "file",
-    "artifact_ref",
+    "text", "thinking", "redacted_thinking", "tool_call", "tool_result", "image", "audio", "file", "artifact_ref",
 ]
 
 _VALID_MESSAGE_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"})
@@ -262,7 +268,7 @@ class TokenUsage:
         return round(min(100.0, (self.cached_tokens / self.prompt_tokens) * 100.0), 2)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ChatOptions:
     """对话推理请求参数。"""
 
@@ -282,6 +288,15 @@ class ChatOptions:
     unsupported_param_policy: UnsupportedParamPolicy | None = None
     extra_params: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.stop is not None:
+            object.__setattr__(self, "stop", tuple(self.stop))
+        if isinstance(self.tool_choice, (dict, list)):
+            object.__setattr__(self, "tool_choice", copy.deepcopy(self.tool_choice))
+        if isinstance(self.response_format, dict):
+            object.__setattr__(self, "response_format", copy.deepcopy(self.response_format))
+        object.__setattr__(self, "extra_params", dict(self.extra_params))
+
 
 @dataclass(frozen=True)
 class ChatStreamChunk:
@@ -296,6 +311,9 @@ class ChatStreamChunk:
     thinking_signature: str | None = None
     thought_signatures: dict[str, str] = field(default_factory=dict)
     thinking_blocks: tuple[LlmContentBlock, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "thought_signatures", dict(self.thought_signatures))
 
     @property
     def normalized_finish_reason(self) -> NormalizedFinishReason:
@@ -319,6 +337,9 @@ class ChatResponse:
     thinking_blocks: tuple[LlmContentBlock, ...] = ()
     api: str = ""
     diagnostics: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "thought_signatures", dict(self.thought_signatures))
 
     @property
     def normalized_finish_reason(self) -> NormalizedFinishReason:
@@ -549,8 +570,6 @@ def coerce_llm_message(item: LlmMessage | Mapping[str, Any] | Any) -> LlmMessage
                         if isinstance(raw_args, Mapping):
                             args_dict = dict(raw_args)
                         elif isinstance(raw_args, str) and raw_args.strip():
-                            import json
-
                             try:
                                 parsed = json.loads(raw_args)
                                 args_dict = parsed if isinstance(parsed, dict) else {"_raw": raw_args}
@@ -580,51 +599,38 @@ def coerce_llm_message(item: LlmMessage | Mapping[str, Any] | Any) -> LlmMessage
     )
 
 
+def _parse_block_fields(src: Any, *, is_map: bool) -> LlmContentBlock:
+    get = (lambda k, d=None: src.get(k, d)) if is_map else (lambda k, d=None: getattr(src, k, d))
+    btype = _validate_block_type(str(get("type") or "text"))
+    is_err = (
+        bool(src.get("is_error") if "is_error" in src else src.get("isError", False))
+        if is_map
+        else bool(getattr(src, "is_error", False))
+    )
+    return LlmContentBlock(
+        type=btype,
+        text=str(get("text") or ""),
+        thinking=str(get("thinking") or ""),
+        signature=get("signature"),
+        data=str(get("data") or ""),
+        call_id=str(get("call_id") or (get("callId") if is_map else "") or ""),
+        name=str(get("name") or ""),
+        arguments=dict(get("arguments") or {}),
+        content=str(get("content") or ""),
+        is_error=is_err,
+        url=get("url"),
+        base64=get("base64"),
+        mime_type=str(get("mime_type") or (get("mimeType") if is_map else None) or "image/png"),
+        filename=get("filename"),
+        audio_format=get("audio_format") or (get("audioFormat") if is_map else None),
+        task_uid=str(get("task_uid") or (get("taskUid") if is_map else "") or ""),
+        task_type=str(get("task_type") or (get("taskType") if is_map else "") or ""),
+        title=str(get("title") or ""),
+        status=str(get("status") or ""),
+    )
+
+
 def _coerce_block(b: Any) -> LlmContentBlock:
     if isinstance(b, LlmContentBlock):
         return b
-    if isinstance(b, Mapping):
-        btype = _validate_block_type(str(b.get("type") or "text"))
-        return LlmContentBlock(
-            type=btype,
-            text=str(b.get("text") or ""),
-            thinking=str(b.get("thinking") or ""),
-            signature=b.get("signature"),
-            data=str(b.get("data") or ""),
-            call_id=str(b.get("call_id") or b.get("callId") or ""),
-            name=str(b.get("name") or ""),
-            arguments=dict(b.get("arguments") or {}),
-            content=str(b.get("content") or ""),
-            is_error=bool(b.get("is_error") if "is_error" in b else b.get("isError", False)),
-            url=b.get("url"),
-            base64=b.get("base64"),
-            mime_type=str(b.get("mime_type") or b.get("mimeType") or "image/png"),
-            filename=b.get("filename"),
-            audio_format=b.get("audio_format") or b.get("audioFormat"),
-            task_uid=str(b.get("task_uid") or b.get("taskUid") or ""),
-            task_type=str(b.get("task_type") or b.get("taskType") or ""),
-            title=str(b.get("title") or ""),
-            status=str(b.get("status") or ""),
-        )
-    btype = _validate_block_type(str(getattr(b, "type", "text")))
-    return LlmContentBlock(
-        type=btype,
-        text=str(getattr(b, "text", "")),
-        thinking=str(getattr(b, "thinking", "")),
-        signature=getattr(b, "signature", None),
-        data=str(getattr(b, "data", "") or ""),
-        call_id=str(getattr(b, "call_id", "")),
-        name=str(getattr(b, "name", "")),
-        arguments=dict(getattr(b, "arguments", {}) or {}),
-        content=str(getattr(b, "content", "")),
-        is_error=bool(getattr(b, "is_error", False)),
-        url=getattr(b, "url", None),
-        base64=getattr(b, "base64", None),
-        mime_type=str(getattr(b, "mime_type", "image/png")),
-        filename=getattr(b, "filename", None),
-        audio_format=getattr(b, "audio_format", None),
-        task_uid=str(getattr(b, "task_uid", "")),
-        task_type=str(getattr(b, "task_type", "")),
-        title=str(getattr(b, "title", "")),
-        status=str(getattr(b, "status", "")),
-    )
+    return _parse_block_fields(b, is_map=isinstance(b, Mapping))

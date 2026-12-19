@@ -2,28 +2,32 @@
 
 from __future__ import annotations
 
-import json
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
 import httpx
 
 from tidaltolabs.agent_llm.adapters.base import (
+    BaseChatWireAdapter,
     map_httpx_errors,
     parse_json_object,
+    parse_tool_arguments,
     raise_for_http_error,
     raise_for_http_error_async,
     raise_for_inline_error,
 )
 from tidaltolabs.agent_llm.assembly import (
-    DEFAULT_TRANSFORM_REGISTRY,
-    RequestTransformRegistry,
-    assemble_chat_request,
+    TransformContext,
+    clamp_temperature,
+    default_endpoint_for_path,
+    effective_max_tokens,
+    merge_extra_params,
+    record_diagnostic,
+    unwrap_reasoning_effort,
 )
-from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, ModelCapabilityRegistry
 from tidaltolabs.agent_llm.errors import LlmError
-from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
+from tidaltolabs.agent_llm.handoff import to_openai_responses_input
 from tidaltolabs.agent_llm.streaming import iter_sse_events
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
@@ -37,19 +41,118 @@ from tidaltolabs.agent_llm.types import (
 )
 
 
-class OpenAiResponsesAdapter:
+class OpenAiResponsesAdapter(BaseChatWireAdapter):
     """OpenAI `/v1/responses` 流式与非流式适配器。"""
 
-    def __init__(
+    def build_endpoint(self, provider: ProviderConfig, model: ModelSpec, *, stream: bool) -> str:
+        """构建 Responses API 目标端点 URL。"""
+        del stream
+        return default_endpoint_for_path(provider, model, "/responses")
+
+    def build_request_body(
         self,
-        *,
-        capability_registry: ModelCapabilityRegistry | None = None,
-        preset_registry: ProviderPresetRegistry | None = None,
-        transform_registry: RequestTransformRegistry | None = None,
-    ) -> None:
-        self._capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
-        self._preset_registry = preset_registry or DEFAULT_PRESET_REGISTRY
-        self._transform_registry = transform_registry or DEFAULT_TRANSFORM_REGISTRY
+        ctx: TransformContext,
+        prepared_msgs: list[LlmMessage],
+        tools: Sequence[dict[str, Any]],
+        diagnostics: list[str],
+    ) -> dict[str, Any]:
+        """将统一消息与推理参数装配为 OpenAI Responses 协议请求体。"""
+        opts = ctx.options
+        instructions, input_items = to_openai_responses_input(prepared_msgs, handoff_policy=ctx.handoff_policy)
+        body: dict[str, Any] = {
+            "model": ctx.model.model_name,
+            "input": input_items,
+            "max_output_tokens": effective_max_tokens(ctx),
+            "stream": ctx.stream,
+        }
+        if instructions:
+            body["instructions"] = instructions
+
+        reasoning_active = False
+        thinking_managed = False
+        eff_effort = unwrap_reasoning_effort(opts.reasoning_effort)
+        if eff_effort:
+            reasoning_obj: dict[str, Any] = {"effort": eff_effort}
+            if eff_effort.lower() != "none":
+                reasoning_obj["summary"] = "auto"
+                reasoning_active = True
+            body["reasoning"] = reasoning_obj
+            thinking_managed = True
+        elif opts.enable_thinking is True:
+            body["reasoning"] = {"effort": "medium", "summary": "auto"}
+            reasoning_active = True
+            thinking_managed = True
+        elif opts.enable_thinking is False:
+            thinking_managed = True
+
+        temp_blocked = reasoning_active and not bool(
+            ctx.resolved.compat.get("supports_temperature_with_thinking", True)
+        )
+        temp = clamp_temperature(opts.temperature, ctx.resolved, ctx.policy, diagnostics)
+        if temp is not None:
+            if temp_blocked:
+                record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    "dropped_temperature_with_thinking",
+                    f"Responses 推理模型 {ctx.model.model_name} 开启思考时不支持 temperature={temp}",
+                )
+            else:
+                body["temperature"] = temp
+
+        if opts.top_p is not None:
+            if temp_blocked:
+                record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    "dropped_top_p_with_thinking",
+                    f"Responses 推理模型 {ctx.model.model_name} 开启思考时不支持 top_p={opts.top_p}",
+                )
+            else:
+                body["top_p"] = opts.top_p
+
+        if opts.top_k is not None:
+            record_diagnostic(ctx.policy, diagnostics, "dropped_top_k", "OpenAI Responses API 不支持 top_k")
+        if opts.stop:
+            record_diagnostic(ctx.policy, diagnostics, "dropped_stop", "OpenAI Responses API 不支持 stop 参数")
+
+        if opts.response_format is not None:
+            rf = dict(opts.response_format)
+            if rf.get("type") == "json_schema" and isinstance(rf.get("json_schema"), Mapping):
+                js = dict(rf["json_schema"])
+                text_fmt: dict[str, Any] = {
+                    "type": "json_schema",
+                    "name": str(js.get("name") or "response_schema"),
+                    "schema": js.get("schema") or {"type": "object"},
+                }
+                if "strict" in js:
+                    text_fmt["strict"] = bool(js["strict"])
+                body["text"] = {"format": text_fmt}
+            else:
+                body["text"] = {"format": rf}
+
+        if tools:
+            mapped_tools: list[dict[str, Any]] = []
+            for t in tools:
+                raw_fn = t.get("function")
+                fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else t
+                mapped_tools.append({
+                    "type": "function",
+                    "name": fn.get("name"),
+                    "description": fn.get("description", ""),
+                    "parameters": fn.get("parameters", {}),
+                })
+            body["tools"] = mapped_tools
+            if opts.tool_choice is not None:
+                if isinstance(opts.tool_choice, Mapping) and isinstance(opts.tool_choice.get("function"), Mapping):
+                    body["tool_choice"] = {"type": "function", "name": opts.tool_choice["function"].get("name")}
+                else:
+                    body["tool_choice"] = opts.tool_choice
+
+        do_strip = thinking_managed and bool(ctx.resolved.compat.get("strip_conflicting_thinking_keys", True))
+        nested = ("text",) if do_strip else ("reasoning", "text")
+        merge_extra_params(ctx, body, strip_thinking=thinking_managed, nested_keys=nested)
+        return body
 
     @staticmethod
     def _extract_usage(raw: dict[str, Any] | None) -> TokenUsage:
@@ -100,16 +203,13 @@ class OpenAiResponsesAdapter:
         options: ChatOptions | None = None,
     ) -> AsyncIterator[ChatStreamChunk]:
         started = time.monotonic()
-        assembled = assemble_chat_request(
+        assembled = self._assemble_request(
             provider=provider,
             model=model,
             messages=messages,
             tools=tools,
             options=options,
             stream=True,
-            capability_registry=self._capability_registry,
-            preset_registry=self._preset_registry,
-            transform_registry=self._transform_registry,
         )
         usage = TokenUsage()
         tool_calls: list[ToolCall] = []
@@ -407,16 +507,13 @@ class OpenAiResponsesAdapter:
         options: ChatOptions | None = None,
     ) -> ChatResponse:
         started = time.monotonic()
-        assembled = assemble_chat_request(
+        assembled = self._assemble_request(
             provider=provider,
             model=model,
             messages=messages,
             tools=tools,
             options=options,
             stream=False,
-            capability_registry=self._capability_registry,
-            preset_registry=self._preset_registry,
-            transform_registry=self._transform_registry,
         )
 
         with map_httpx_errors(provider.id, model.id):
@@ -476,10 +573,4 @@ class OpenAiResponsesAdapter:
 
 
 def _safe_json_dict(raw: str) -> dict[str, Any]:
-    if not raw.strip():
-        return {}
-    try:
-        loaded = json.loads(raw)
-        return loaded if isinstance(loaded, dict) else {"_raw": raw}
-    except json.JSONDecodeError:
-        return {"_raw": raw}
+    return parse_tool_arguments(raw)[0]

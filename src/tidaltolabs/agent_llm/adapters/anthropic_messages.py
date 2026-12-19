@@ -2,28 +2,31 @@
 
 from __future__ import annotations
 
-import json
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
 import httpx
 
 from tidaltolabs.agent_llm.adapters.base import (
+    BaseChatWireAdapter,
     map_httpx_errors,
     parse_json_object,
+    parse_tool_arguments,
     raise_for_http_error,
     raise_for_http_error_async,
     raise_for_inline_error,
 )
 from tidaltolabs.agent_llm.assembly import (
-    DEFAULT_TRANSFORM_REGISTRY,
-    RequestTransformRegistry,
-    assemble_chat_request,
+    TransformContext,
+    clamp_temperature,
+    default_endpoint_for_path,
+    effective_max_tokens,
+    merge_extra_params,
+    record_diagnostic,
 )
-from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, ModelCapabilityRegistry
 from tidaltolabs.agent_llm.errors import LlmError
-from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
+from tidaltolabs.agent_llm.handoff import to_anthropic_messages
 from tidaltolabs.agent_llm.streaming import iter_sse_events
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
@@ -38,39 +41,204 @@ from tidaltolabs.agent_llm.types import (
 )
 
 
-def _parse_anthropic_tool_input(raw_input: Any) -> tuple[dict[str, Any], str]:
-    """统一解析 Anthropic `tool_use` 原始入参（字符串或字典），非字典或损坏 JSON 保留 `_raw`。"""
-    if isinstance(raw_input, dict):
-        return raw_input, json.dumps(raw_input, ensure_ascii=False)
-    if raw_input is None or raw_input == "":
-        return {}, ""
-    if not isinstance(raw_input, str):
-        raw_text = json.dumps(raw_input, ensure_ascii=False)
-        return {"_raw": raw_text}, raw_text
-    raw_text = raw_input
-    parsed: dict[str, Any] = {}
-    if raw_text.strip():
-        try:
-            loaded = json.loads(raw_text)
-            parsed = loaded if isinstance(loaded, dict) else {"_raw": raw_text}
-        except json.JSONDecodeError:
-            parsed = {"_raw": raw_text}
-    return parsed, raw_text
-
-
-class AnthropicMessagesAdapter:
+class AnthropicMessagesAdapter(BaseChatWireAdapter):
     """Anthropic `/v1/messages` 流式与非流式适配器。"""
 
-    def __init__(
+    def build_endpoint(self, provider: ProviderConfig, model: ModelSpec, *, stream: bool) -> str:
+        """构建 Anthropic Messages 端点 URL（兼容 base_url 末尾已含 `/v1` 的中转网关）。"""
+        del stream
+        base = provider.base_url.rstrip("/")
+        msg_path = "/messages" if base.endswith("/v1") else "/v1/messages"
+        return default_endpoint_for_path(provider, model, msg_path)
+
+    def build_extra_headers(self, provider: ProviderConfig, model: ModelSpec, *, stream: bool) -> dict[str, str]:
+        """若未显式声明，自动注入默认 `anthropic-version` 请求头。"""
+        del model, stream
+        if any(k.lower() == "anthropic-version" for k in provider.default_headers):
+            return {}
+        return {"anthropic-version": "2023-06-01"}
+
+    def build_request_body(
         self,
-        *,
-        capability_registry: ModelCapabilityRegistry | None = None,
-        preset_registry: ProviderPresetRegistry | None = None,
-        transform_registry: RequestTransformRegistry | None = None,
-    ) -> None:
-        self._capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
-        self._preset_registry = preset_registry or DEFAULT_PRESET_REGISTRY
-        self._transform_registry = transform_registry or DEFAULT_TRANSFORM_REGISTRY
+        ctx: TransformContext,
+        prepared_msgs: list[LlmMessage],
+        tools: Sequence[dict[str, Any]],
+        diagnostics: list[str],
+    ) -> dict[str, Any]:
+        """将统一消息与推理参数装配为 Anthropic Messages 协议请求体。"""
+        opts = ctx.options
+        use_cache = str(ctx.resolved.compat.get("cache_strategy") or "") == "anthropic_cache_control"
+        system_payload, msgs = to_anthropic_messages(
+            prepared_msgs,
+            enable_cache_control=use_cache,
+            handoff_policy=ctx.handoff_policy,
+        )
+        max_toks = effective_max_tokens(ctx)
+        body: dict[str, Any] = {
+            "model": ctx.model.model_name,
+            "messages": msgs,
+            "max_tokens": max_toks,
+            "stream": ctx.stream,
+        }
+        if system_payload is not None:
+            body["system"] = system_payload
+
+        thinking_on = opts.enable_thinking is True or (
+            opts.enable_thinking is None and opts.thinking_budget_tokens is not None
+        )
+        if thinking_on:
+            raw_budget = 4096 if opts.thinking_budget_tokens is None else int(opts.thinking_budget_tokens)
+            budget = raw_budget
+            max_out_cap = ctx.resolved.max_output_tokens or ctx.model.max_output_tokens
+            if max_out_cap is not None and 0 < max_out_cap <= 1024:
+                record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    f"anthropic_thinking_budget_unsatisfiable:{max_out_cap}",
+                    f"Anthropic 输出上限 {max_out_cap} <= 1024，无法满足最小扩展思考预算要求，已跳过启用 thinking",
+                )
+                thinking_on = False
+            else:
+                if budget < 1024:
+                    budget = 1024
+                    record_diagnostic(
+                        ctx.policy,
+                        diagnostics,
+                        f"clamped_min_anthropic_thinking_budget:{raw_budget}->1024",
+                        f"Anthropic 扩展思考预算最小为 1024，已将 thinking_budget_tokens={raw_budget} 钳制为 1024",
+                    )
+                if max_toks <= budget:
+                    desired_max = budget + 1024
+                    if max_out_cap is not None and max_out_cap > 0 and desired_max > max_out_cap:
+                        body["max_tokens"] = max_out_cap
+                        record_diagnostic(
+                            ctx.policy,
+                            diagnostics,
+                            f"clamped_anthropic_max_tokens:{desired_max}->{max_out_cap}",
+                            f"Anthropic max_tokens={desired_max} 超出模型输出上限 {max_out_cap}，已钳制",
+                        )
+                        if budget >= max_out_cap:
+                            orig_budget = budget
+                            budget = max(1024, max_out_cap - 1024)
+                            record_diagnostic(
+                                ctx.policy,
+                                diagnostics,
+                                f"clamped_anthropic_thinking_budget:{orig_budget}->{budget}",
+                                f"Anthropic thinking_budget_tokens={orig_budget} 超出可用输出上限，已钳制为 {budget}",
+                            )
+                    else:
+                        body["max_tokens"] = desired_max
+                        diagnostics.append(f"raised_anthropic_max_tokens:{max_toks}->{desired_max}")
+                body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+
+        if thinking_on:
+            if opts.temperature is not None and abs(float(opts.temperature) - 1.0) < 1e-6:
+                body["temperature"] = opts.temperature
+            elif opts.temperature is not None:
+                record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    "dropped_anthropic_temperature_with_thinking",
+                    f"Anthropic 启用扩展思考时要求 temperature=1.0 或省略，已处理 temperature={opts.temperature}",
+                )
+            if opts.top_p is not None:
+                record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    "dropped_anthropic_top_p_with_thinking",
+                    "Anthropic 启用扩展思考时不支持 top_p",
+                )
+        else:
+            temp = clamp_temperature(opts.temperature, ctx.resolved, ctx.policy, diagnostics)
+            if temp is not None:
+                body["temperature"] = temp
+            if opts.top_p is not None:
+                if temp is not None and bool(ctx.resolved.compat.get("mutually_exclusive_temp_top_p", True)):
+                    record_diagnostic(
+                        ctx.policy,
+                        diagnostics,
+                        "dropped_top_p_mutually_exclusive_with_temperature",
+                        "Anthropic 禁止同时传 temperature 与 top_p，优先保留 temperature 并忽略 top_p",
+                    )
+                else:
+                    body["top_p"] = opts.top_p
+
+        if opts.top_k is not None:
+            if thinking_on:
+                record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    "dropped_anthropic_top_k_with_thinking",
+                    "Anthropic 启用扩展思考时不支持 top_k",
+                )
+            else:
+                body["top_k"] = opts.top_k
+        if opts.stop:
+            body["stop_sequences"] = list(opts.stop)
+
+        if opts.response_format is not None:
+            rf = opts.response_format
+            rf_type = rf.get("type")
+            if rf_type == "json_schema" and isinstance(rf.get("json_schema"), Mapping):
+                schema = rf["json_schema"].get("schema") or {"type": "object"}
+                body["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
+            elif rf_type == "json_object":
+                body["output_config"] = {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+            elif rf_type not in (None, "text"):
+                record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    "dropped_unsupported_response_format",
+                    f"Anthropic 不支持 response_format.type={rf_type!r}",
+                )
+
+        if tools:
+            mapped: list[dict[str, Any]] = []
+            for t in tools:
+                raw_fn = t.get("function")
+                fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else t
+                mapped.append({
+                    "name": fn.get("name"),
+                    "description": fn.get("description", ""),
+                    "input_schema": fn.get("parameters", {"type": "object", "properties": {}}),
+                })
+            if use_cache and mapped:
+                mapped[-1]["cache_control"] = {"type": "ephemeral"}
+            body["tools"] = mapped
+            if opts.tool_choice is not None:
+                if opts.tool_choice == "auto":
+                    body["tool_choice"] = {"type": "auto"}
+                elif opts.tool_choice == "required":
+                    if thinking_on:
+                        record_diagnostic(
+                            ctx.policy,
+                            diagnostics,
+                            "downgraded_anthropic_tool_choice_with_thinking",
+                            "Anthropic 启用扩展思考时不支持 forced tool_choice='required'，已降级为 auto",
+                        )
+                        body["tool_choice"] = {"type": "auto"}
+                    else:
+                        body["tool_choice"] = {"type": "any"}
+                elif opts.tool_choice == "none":
+                    body["tool_choice"] = {"type": "none"}
+                elif isinstance(opts.tool_choice, Mapping):
+                    fn_meta = opts.tool_choice.get("function")
+                    if isinstance(fn_meta, Mapping) and fn_meta.get("name"):
+                        if thinking_on:
+                            record_diagnostic(
+                                ctx.policy,
+                                diagnostics,
+                                "downgraded_anthropic_tool_choice_with_thinking",
+                                f"Anthropic 启用扩展思考时不支持指定工具 {fn_meta['name']!r}，已降级为 auto",
+                            )
+                            body["tool_choice"] = {"type": "auto"}
+                        else:
+                            body["tool_choice"] = {"type": "tool", "name": str(fn_meta["name"])}
+                    else:
+                        body["tool_choice"] = dict(opts.tool_choice)
+
+        merge_extra_params(ctx, body, strip_thinking=(thinking_on or opts.enable_thinking is not None))
+        return body
 
     @staticmethod
     def _extract_usage(raw: dict[str, Any] | None) -> TokenUsage:
@@ -99,16 +267,13 @@ class AnthropicMessagesAdapter:
         options: ChatOptions | None = None,
     ) -> AsyncIterator[ChatStreamChunk]:
         started = time.monotonic()
-        assembled = assemble_chat_request(
+        assembled = self._assemble_request(
             provider=provider,
             model=model,
             messages=messages,
             tools=tools,
             options=options,
             stream=True,
-            capability_registry=self._capability_registry,
-            preset_registry=self._preset_registry,
-            transform_registry=self._transform_registry,
         )
         usage = TokenUsage()
         finish_reason = "stop"
@@ -192,7 +357,7 @@ class AnthropicMessagesAdapter:
                         idx = int(payload.get("index", 0))
                         blk_info = active_blocks.pop(idx, None)
                         if blk_info is not None:
-                            parsed, raw_args = _parse_anthropic_tool_input(blk_info["raw"])
+                            parsed, raw_args = parse_tool_arguments(blk_info["raw"])
                             tool_calls.append(
                                 ToolCall(
                                     id=blk_info["id"],
@@ -247,7 +412,7 @@ class AnthropicMessagesAdapter:
         # 流在 max_tokens 截断或早断时可能未发 content_block_stop，需统一 flush 未闭合 tool_use 块
         for idx in sorted(active_blocks):
             blk_info = active_blocks[idx]
-            parsed, raw_args = _parse_anthropic_tool_input(blk_info["raw"])
+            parsed, raw_args = parse_tool_arguments(blk_info["raw"])
             tool_calls.append(
                 ToolCall(
                     id=blk_info["id"],
@@ -296,16 +461,13 @@ class AnthropicMessagesAdapter:
         options: ChatOptions | None = None,
     ) -> ChatResponse:
         started = time.monotonic()
-        assembled = assemble_chat_request(
+        assembled = self._assemble_request(
             provider=provider,
             model=model,
             messages=messages,
             tools=tools,
             options=options,
             stream=False,
-            capability_registry=self._capability_registry,
-            preset_registry=self._preset_registry,
-            transform_registry=self._transform_registry,
         )
 
         with map_httpx_errors(provider.id, model.id):
@@ -342,7 +504,7 @@ class AnthropicMessagesAdapter:
                 if redacted_data:
                     thinking_blocks.append(LlmContentBlock(type="redacted_thinking", data=redacted_data))
             elif btype == "tool_use":
-                args, raw_args = _parse_anthropic_tool_input(blk.get("input"))
+                args, raw_args = parse_tool_arguments(blk.get("input"))
                 tcs.append(
                     ToolCall(
                         id=str(blk.get("id") or ""),

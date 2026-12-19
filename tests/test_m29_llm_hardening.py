@@ -1004,7 +1004,7 @@ async def test_m29b_router_closed_watch_retry_and_decision_prompt_regressions(tm
     @contextlib.asynccontextmanager
     async def _slow_factory(_provider: ProviderConfig) -> AsyncIterator[httpx.AsyncClient]:
         created_gate.set()
-        await proceed_gate.wait()
+        await asyncio.wait_for(proceed_gate.wait(), timeout=5.0)
         async with httpx.AsyncClient() as c:
             created_holder.append(c)
             yield c
@@ -1017,7 +1017,7 @@ async def test_m29b_router_closed_watch_retry_and_decision_prompt_regressions(tm
             pass
 
     t_borrow = asyncio.create_task(_borrow_task())
-    await created_gate.wait()
+    await asyncio.wait_for(created_gate.wait(), timeout=5.0)
     await router_race.aclose()
     proceed_gate.set()
     with pytest.raises(LlmError) as exc_race:

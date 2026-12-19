@@ -63,7 +63,7 @@ class JudgmentInput:
     directive: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class JudgmentSpec:
     """判断型单步 LLM 调用的强制声明契约（无默认 `failure_policy` 与无默认 `max_tokens`）。"""
 
@@ -95,6 +95,8 @@ class JudgmentSpec:
             raise ValueError(f"判断型能力 {self.name!r} 的 max_tokens 必须为正整数：{self.max_tokens!r}")
         if self.output not in ("tool", "text"):
             raise ValueError(f"判断型能力 {self.name!r} 的 output 非法：{self.output!r}")
+        if self.chat_options_overrides is not None:
+            object.__setattr__(self, "chat_options_overrides", dict(self.chat_options_overrides))
 
 
 @dataclass

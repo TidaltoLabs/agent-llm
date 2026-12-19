@@ -650,10 +650,10 @@ async def test_p2_router_non_isolated_factory_concurrent_aclose_no_leak() -> Non
     async def _use_plain() -> None:
         async with router_plain._borrow_http_client(cfg.providers["p"]):
             entered.set()
-            await release.wait()
+            await asyncio.wait_for(release.wait(), timeout=5.0)
 
     t1 = asyncio.create_task(_use_plain())
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
     await router_plain.aclose()
     with pytest.raises(LlmError) as exc1:
         async with router_plain._borrow_http_client(cfg.providers["p"]):
@@ -679,10 +679,10 @@ async def test_p2_router_non_isolated_factory_concurrent_aclose_no_leak() -> Non
     async def _use_acm() -> None:
         async with router_acm._borrow_http_client(cfg.providers["p"]):
             entered_acm.set()
-            await release_acm.wait()
+            await asyncio.wait_for(release_acm.wait(), timeout=5.0)
 
     t2 = asyncio.create_task(_use_acm())
-    await entered_acm.wait()
+    await asyncio.wait_for(entered_acm.wait(), timeout=5.0)
     await router_acm.aclose()
     with pytest.raises(LlmError) as exc2:
         async with router_acm._borrow_http_client(cfg.providers["p"]):
@@ -692,3 +692,417 @@ async def test_p2_router_non_isolated_factory_concurrent_aclose_no_leak() -> Non
     await t2
     assert len(acm_clients) == 1 and acm_clients[0].is_closed is True
     assert acm_exits == 1
+
+
+class _DroppingSseStream(httpx.AsyncByteStream):
+    """在产出指定分片后模拟底层 TCP 断连 / 协议截断异常。"""
+
+    def __init__(self, chunks: list[str], exc: Exception) -> None:
+        self._chunks = [c.encode("utf-8") for c in chunks]
+        self._exc = exc
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for piece in self._chunks:
+            yield piece
+        raise self._exc
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_vcr_quirk_empty_choices_and_duplicate_tool_call_id() -> None:
+    """回放空 choices: []（非流式/流式）及重复 tool_call_id / 复用 index 的网关怪癖。"""
+    provider = ProviderConfig.from_preset("openai", api_key="sk-redacted-vcr")
+    model = ModelSpec(
+        id="oa/vcr-quirk",
+        provider="openai",
+        model_name="gpt-4o",
+        kind="chat",
+        api="openai-completions",
+    )
+
+    fix_sync = _load_vcr_fixture("openai_completions", "empty_choices_200.json")
+    async with httpx.AsyncClient(transport=_build_vcr_transport(fix_sync)) as client:
+        resp = await OpenAiCompletionsAdapter().complete(
+            client=client,
+            provider=provider,
+            model=model,
+            messages=[LlmMessage.text("user", "hi")],
+        )
+    assert resp.content == ""
+    assert resp.tool_calls == ()
+    assert resp.finish_reason == "stop"
+    assert resp.usage.prompt_tokens == 18
+
+    fix_sse = _load_vcr_fixture("openai_completions", "sse_empty_choices_and_duplicate_tool_call_id.json")
+    async with httpx.AsyncClient(transport=_build_vcr_transport(fix_sse)) as client:
+        chunks = [
+            c
+            async for c in OpenAiCompletionsAdapter().stream(
+                client=client,
+                provider=provider,
+                model=model,
+                messages=[LlmMessage.text("user", "查询天气和时间")],
+            )
+        ]
+    done = chunks[-1]
+    assert done.kind == "done"
+    assert done.normalized_finish_reason == "tool_calls"
+    assert len(done.tool_calls) == 2
+    assert done.tool_calls[0].id == "call_dup_1"
+    assert done.tool_calls[0].name == "get_weather"
+    assert done.tool_calls[0].arguments == {"city": "Beijing"}
+    assert done.tool_calls[1].id == "call_dup_2"
+    assert done.tool_calls[1].name == "get_time"
+    assert done.tool_calls[1].arguments == {"tz": "Asia/Shanghai"}
+
+
+@pytest.mark.asyncio
+async def test_vcr_quirk_mid_stream_disconnect_and_inline_errors() -> None:
+    """回放流中途断连/截断异常与多协议 HTTP 200 内联错误。"""
+    p_oa = ProviderConfig.from_preset("openai", api_key="sk-redacted-vcr")
+    m_oa = ModelSpec(
+        id="oa/vcr-inl",
+        provider="openai",
+        model_name="gpt-4o",
+        kind="chat",
+        api="openai-completions",
+    )
+
+    # 1. OpenAI Completions SSE 中途内联错误（server_error -> 500, retryable=True）
+    fix_oa_err = _load_vcr_fixture("openai_completions", "sse_inline_error_mid_stream.json")
+    async with httpx.AsyncClient(transport=_build_vcr_transport(fix_oa_err)) as client:
+        seen_oa: list[str] = []
+        with pytest.raises(LlmError) as oa_exc:
+            async for ch in OpenAiCompletionsAdapter().stream(
+                client=client,
+                provider=p_oa,
+                model=m_oa,
+                messages=[LlmMessage.text("user", "go")],
+            ):
+                if ch.kind == "content_delta":
+                    seen_oa.append(ch.delta)
+    assert seen_oa == ["开始输出"]
+    assert oa_exc.value.error_code == "server_error"
+    assert oa_exc.value.status_code == 500
+    assert oa_exc.value.retryable is True
+
+    # 2. Google GenAI SSE 未知内联错误码（默认 retryable=False）
+    p_gg = ProviderConfig.from_preset("google", api_key="redacted-google-key")
+    m_gg = ModelSpec(
+        id="gg/vcr-inl",
+        provider="google",
+        model_name="gemini-2.5-pro",
+        kind="chat",
+        api="google-genai",
+    )
+    fix_gg_err = _load_vcr_fixture("google_genai", "sse_inline_error_unknown_code.json")
+    async with httpx.AsyncClient(transport=_build_vcr_transport(fix_gg_err)) as client:
+        seen_gg: list[str] = []
+        with pytest.raises(LlmError) as gg_exc:
+            async for ch in GoogleGenAiAdapter().stream(
+                client=client,
+                provider=p_gg,
+                model=m_gg,
+                messages=[LlmMessage.text("user", "go")],
+            ):
+                if ch.kind == "content_delta":
+                    seen_gg.append(ch.delta)
+    assert seen_gg == ["半截文本"]
+    assert gg_exc.value.error_code == "CUSTOM_POLICY_ABORT"
+    assert gg_exc.value.retryable is False
+
+    # 3. 流中途 TCP 断连 / RemoteProtocolError 映射为可重试 LLM_NETWORK_ERROR
+    mid_drop_chunks = [
+        'data: {"id":"chatcmpl-drop","choices":[{"index":0,"delta":{"content":"前半段"}}]}\n\n',
+    ]
+    transport_drop = httpx.MockTransport(
+        lambda _r: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_DroppingSseStream(mid_drop_chunks, httpx.RemoteProtocolError("peer closed mid-stream")),
+        )
+    )
+    async with httpx.AsyncClient(transport=transport_drop) as client:
+        got_before_drop: list[str] = []
+        with pytest.raises(LlmError) as drop_exc:
+            async for ch in OpenAiCompletionsAdapter().stream(
+                client=client,
+                provider=p_oa,
+                model=m_oa,
+                messages=[LlmMessage.text("user", "go")],
+            ):
+                if ch.kind == "content_delta":
+                    got_before_drop.append(ch.delta)
+    assert got_before_drop == ["前半段"]
+    assert drop_exc.value.error_code == "LLM_NETWORK_ERROR"
+    assert drop_exc.value.status_code == 503
+    assert drop_exc.value.retryable is True
+
+
+def test_m34b_pluggable_wire_registry_router_options_and_defensive_copies() -> None:
+    """验证 WireApiRegistry 可插拔自定义适配器、RouterOptions、kw_only 与防污染拷贝。"""
+    from tidaltolabs.agent_llm import (
+        RegistryBundle,
+        RouterOptions,
+        WireApiRegistry,
+    )
+    from tidaltolabs.agent_llm.assembly import TransformContext
+
+    class _CustomChatAdapter:
+        def build_endpoint(self, provider: ProviderConfig, model: ModelSpec, *, stream: bool) -> str:
+            return f"{provider.base_url.rstrip('/')}/custom/{model.model_name}:{'stream' if stream else 'sync'}"
+
+        def build_extra_headers(self, provider: ProviderConfig, model: ModelSpec, *, stream: bool) -> dict[str, str]:
+            return {"X-Custom-Wire": "v1"}
+
+        def build_extra_params(self, provider: ProviderConfig, model: ModelSpec, *, stream: bool) -> dict[str, str]:
+            return {"mode": "sse" if stream else "json"}
+
+        def build_request_body(
+            self,
+            ctx: TransformContext,
+            prepared_msgs: list[LlmMessage],
+            tools: Any,
+            diagnostics: list[str],
+        ) -> dict[str, Any]:
+            return {"custom_model": ctx.model.model_name, "msg_count": len(prepared_msgs)}
+
+        def stream(self, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        async def complete(self, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+    w_reg = WireApiRegistry()
+    w_reg.register_chat("acme-wire", _CustomChatAdapter())
+    raw_headers = {"X-Init": "1"}
+    provider = ProviderConfig(id="acme", base_url="https://acme.example", default_headers=raw_headers)
+    raw_headers["X-Mutated"] = "2"
+    assert "X-Mutated" not in provider.default_headers
+
+    raw_compat = {"supports_top_k": False}
+    model = ModelSpec(
+        id="acme/m1",
+        provider="acme",
+        model_name="acme-large",
+        kind="chat",
+        api="acme-wire",
+        compat=raw_compat,
+    )
+    raw_compat["supports_top_k"] = True
+    assert model.compat["supports_top_k"] is False
+
+    router = LlmRouter(
+        LlmKitConfig(
+            providers={"acme": provider},
+            models={"acme/m1": model},
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="acme/m1")},
+        ),
+        options=RouterOptions(wire_registry=w_reg),
+    )
+    assembled = router.assemble_chat_request("chat.main", [LlmMessage.text("user", "hi")], stream=True)
+    assert assembled.url == "https://acme.example/custom/acme-large:stream"
+    assert assembled.headers["X-Custom-Wire"] == "v1"
+    assert assembled.params["mode"] == "sse"
+    assert assembled.body == {"custom_model": "acme-large", "msg_count": 1}
+
+    explanation = router.explain_model("chat.main")
+    assert explanation["url"] == "https://acme.example/custom/acme-large:stream"
+    assert isinstance(RegistryBundle(), RegistryBundle)
+
+    # 验证大规格 Spec / Options 启用 kw_only=True
+    with pytest.raises(TypeError):
+        ChatOptions(True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        ModelSpec("m", "p", "n", "chat", "openai-completions")  # type: ignore[call-arg]
+
+
+@pytest.mark.asyncio
+async def test_m34b_red_team_fixes_handoff_wire_isolation_pool_and_ping() -> None:
+    """红队回归：handoff 跨模/跨协议剥离签名、共享 WireApiRegistry 隔离、pool 异常回收与 ping Fail-Open。"""
+    from tidaltolabs.agent_llm import (
+        DEFAULT_CAPABILITY_REGISTRY,
+        ModelCapability,
+        ModelCapabilityRegistry,
+        WireApiRegistry,
+        prepare_handoff_messages,
+    )
+    from tidaltolabs.agent_llm.pool import HttpClientPool
+
+    # 1. [P1] prepare_handoff_messages 在未开启 strict_target_replay 时也剥离跨模/跨协议 Google 签名
+    src_msg = LlmMessage(
+        role="assistant",
+        blocks=(
+            LlmContentBlock(
+                type="tool_call",
+                call_id="call_g1",
+                name="lookup",
+                arguments={"q": "x"},
+                signature="gsig_tool_1",
+            ),
+        ),
+        metadata={"thought_signatures": {"call_g1": "gsig_meta_1"}},
+    )
+    # 跨模型（gemini-2.5-pro -> gemini-2.5-flash）
+    h_cross_model = prepare_handoff_messages(
+        [src_msg],
+        source_model="gemini-2.5-pro",
+        target_model="gemini-2.5-flash",
+        target_api="google-genai",
+    )
+    assert h_cross_model[0].blocks[0].signature is None
+    assert "thought_signatures" not in h_cross_model[0].metadata
+
+    # 跨协议（-> openai-completions，即使未传 source_model）
+    h_cross_api = prepare_handoff_messages(
+        [src_msg],
+        target_model="gpt-4o",
+        target_api="openai-completions",
+    )
+    assert h_cross_api[0].blocks[0].signature is None
+    assert "thought_signatures" not in h_cross_api[0].metadata
+
+    # 2. [P1] 两个 LlmRouter 共享同一外部 WireApiRegistry 但传入不同 capability_registry 时互不串味
+    shared_wire = WireApiRegistry()
+    cap_a = ModelCapabilityRegistry().with_overrides([
+        ModelCapability(match="custom-iso", kind="exact", context_window=11_000, max_output_tokens=1_024)
+    ])
+    cap_b = ModelCapabilityRegistry().with_overrides([
+        ModelCapability(match="custom-iso", kind="exact", context_window=22_000, max_output_tokens=2_048)
+    ])
+    p_iso = ProviderConfig(id="p", base_url="http://mock.example/v1", auth=AuthConfig(type="none"))
+    m_iso = ModelSpec(id="p/m", provider="p", model_name="custom-iso", kind="chat", api="openai-completions")
+    cfg_iso = LlmKitConfig(
+        providers={"p": p_iso},
+        models={"p/m": m_iso},
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
+    )
+    r_a = LlmRouter(cfg_iso, wire_registry=shared_wire, capability_registry=cap_a)
+    r_b = LlmRouter(cfg_iso, wire_registry=shared_wire, capability_registry=cap_b)
+    assert shared_wire.get_chat("openai-completions")._capability_registry is DEFAULT_CAPABILITY_REGISTRY  # type: ignore[attr-defined]
+    assert r_a.wire_registry.get_chat("openai-completions")._capability_registry is cap_a  # type: ignore[attr-defined]
+    assert r_b.wire_registry.get_chat("openai-completions")._capability_registry is cap_b  # type: ignore[attr-defined]
+    assert r_a.assemble_chat_request("chat.main", [LlmMessage.text("user", "hi")]).body["max_tokens"] == 1_024
+    assert r_b.assemble_chat_request("chat.main", [LlmMessage.text("user", "hi")]).body["max_tokens"] == 2_048
+
+    # 3. [P1] HttpClientPool.borrow 在 lock 块异常时安全关闭 created，避免泄漏
+    created_clients: list[httpx.AsyncClient] = []
+    calls = {"n": 0}
+
+    def _boom_get_provider(_pid: str) -> ProviderConfig | None:
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("boom inside lock")
+        return p_iso
+
+    def _plain_fac(_p: ProviderConfig) -> httpx.AsyncClient:
+        c = httpx.AsyncClient()
+        created_clients.append(c)
+        return c
+
+    pool = HttpClientPool(
+        get_provider=_boom_get_provider,
+        http_client_factory=_plain_fac,
+        loop_isolated_clients=True,
+    )
+    with pytest.raises(RuntimeError, match="boom inside lock"):
+        async with pool.borrow(p_iso):
+            pass
+    assert len(created_clients) == 1 and created_clients[0].is_closed is True
+
+    # 4. [P2] schedule_loop_close 对未运行 loop 直接返回 False（不产生 unawaited coroutine 警告）
+    idle_loop = asyncio.new_event_loop()
+    try:
+        dummy_client = httpx.AsyncClient()
+        try:
+            assert pool.schedule_loop_close(idle_loop, dummy_client) is False
+        finally:
+            await dummy_client.aclose()
+    finally:
+        idle_loop.close()
+
+    # 5. [P2] ChatOptions 深拷贝 tool_choice 与 response_format，防止外部就地污染
+    raw_tc: dict[str, Any] = {"type": "function", "function": {"name": "search"}}
+    raw_rf: dict[str, Any] = {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}}
+    opts = ChatOptions(tool_choice=raw_tc, response_format=raw_rf)
+    raw_tc["function"]["name"] = "hijacked"
+    raw_rf["json_schema"]["name"] = "hijacked"
+    assert isinstance(opts.tool_choice, dict) and opts.tool_choice["function"]["name"] == "search"
+    assert isinstance(opts.response_format, dict) and opts.response_format["json_schema"]["name"] == "s"
+
+    # 6. [P2] aclose 后 ping 遵循 Fail-Open 返回 error_code="ROUTER_CLOSED"
+    await r_a.aclose()
+    ping_res = await r_a.ping("chat.main")
+    assert ping_res.ok is False and ping_res.error_code == "ROUTER_CLOSED"
+
+    # 7. [P2] _resolve_target_pair 在 override_slot 场景下同样校验 expected_kind
+    m_emb = ModelSpec(id="p/e", provider="p", model_name="emb-1", kind="embedding", api="openai-embeddings")
+    r_kind = LlmRouter(
+        LlmKitConfig(
+            providers={"p": p_iso},
+            models={"p/m": m_iso, "p/e": m_emb},
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
+        )
+    )
+    # 模拟绕过 override_slot 直接写入跨 kind 覆盖，确保 _resolve_target_pair 严格拦截
+    token = r_kind._slot_overrides.set({"chat.main": "p/e"})
+    try:
+        from tidaltolabs.agent_llm import ModelNotFoundError
+
+        with pytest.raises(ModelNotFoundError):
+            r_kind._resolve_target_pair("chat.main", is_slot=True)
+    finally:
+        r_kind._slot_overrides.reset(token)
+
+    # 8. [P1] borrow() 在 discard_created 异步回收点被取消时，不泄漏现有客户端 _inflight_counts
+    cancel_pool = HttpClientPool(
+        get_provider=lambda _pid: p_iso,
+        http_client_factory=lambda _p: httpx.AsyncClient(),
+        loop_isolated_clients=True,
+    )
+    entered_discard = asyncio.Event()
+
+    async def _blocking_safe_aclose(_c: httpx.AsyncClient) -> None:
+        entered_discard.set()
+        await asyncio.sleep(10)
+
+    orig_safe_aclose = cancel_pool.safe_aclose_client
+
+    async with cancel_pool.borrow(p_iso) as first_client:
+        cancel_pool.safe_aclose_client = _blocking_safe_aclose  # type: ignore[method-assign,assignment]
+        cid = id(first_client)
+        assert cancel_pool._inflight_counts.get(cid, 0) == 1
+
+        async def _concurrent_borrow() -> None:
+            async with cancel_pool.borrow(p_iso):
+                pass
+
+        orig_create = cancel_pool._create_provider_http_client
+        loop = asyncio.get_running_loop()
+        loop_pool = cancel_pool._loop_clients[loop]
+        del loop_pool[p_iso.id]
+
+        created_discard: list[httpx.AsyncClient] = []
+
+        async def _race_create(p: ProviderConfig) -> httpx.AsyncClient:
+            new_c = await orig_create(p)
+            created_discard.append(new_c)
+            loop_pool[p_iso.id] = first_client
+            return new_c
+
+        cancel_pool._create_provider_http_client = _race_create  # type: ignore[method-assign,assignment]
+        task = asyncio.create_task(_concurrent_borrow())
+        await asyncio.wait_for(entered_discard.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # 无论 discard_created 回收点是否被取消，first_client 引用计数都必须准确回落为 1
+        assert cancel_pool._inflight_counts.get(cid, 0) == 1
+        cancel_pool._create_provider_http_client = orig_create  # type: ignore[method-assign]
+        cancel_pool.safe_aclose_client = orig_safe_aclose  # type: ignore[method-assign]
+        for dc in created_discard:
+            await dc.aclose()
+    assert cancel_pool._inflight_counts.get(cid, 0) == 0
+    await cancel_pool.aclose()

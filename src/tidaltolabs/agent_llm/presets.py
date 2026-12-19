@@ -33,7 +33,7 @@ _ALLOWED_PRESET_KEYS: frozenset[str] = frozenset(
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ProviderPreset:
     """不可变的供应商网关接入预设。"""
 
@@ -49,6 +49,11 @@ class ProviderPreset:
     default_compat: Mapping[str, Any] = field(default_factory=dict)
     models_endpoint_path: str | None = None
     api_version_default: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "default_headers", dict(self.default_headers))
+        object.__setattr__(self, "default_compat", dict(self.default_compat))
+        object.__setattr__(self, "url_patterns", tuple(self.url_patterns))
 
     def matches_url(self, base_url: str) -> bool:
         """判断给定 base_url 是否命中当前预设特征。"""

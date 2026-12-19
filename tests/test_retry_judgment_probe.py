@@ -1099,13 +1099,12 @@ async def test_m01_review_fixes_round2_decision_judgment_and_reload_race() -> No
     )
 
     # 6. 第二轮复审回归：reload 竞态不污染 _owned_clients、run_judgment 透传 retry_policy 等
-    from tidaltolabs.agent_llm.adapters.anthropic_messages import _parse_anthropic_tool_input
-    from tidaltolabs.agent_llm.adapters.base import _parse_retry_after
+    from tidaltolabs.agent_llm.adapters.base import _parse_retry_after, parse_tool_arguments
     from tidaltolabs.agent_llm.types import DecisionResult
 
     assert _parse_retry_after(httpx.Response(429, headers={"Retry-After": "inf"})) is None
-    assert _parse_anthropic_tool_input(0) == ({"_raw": "0"}, "0")
-    assert _parse_anthropic_tool_input(False) == ({"_raw": "false"}, "false")
+    assert parse_tool_arguments(0) == ({"_raw": "0"}, "0")
+    assert parse_tool_arguments(False) == ({"_raw": "false"}, "false")
 
     with pytest.raises(ValueError):
         JudgmentSpec(

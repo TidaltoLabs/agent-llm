@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import copy
 import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Literal
@@ -10,22 +10,25 @@ from typing import Any, Literal
 import httpx
 
 from tidaltolabs.agent_llm.adapters.base import (
+    BaseChatWireAdapter,
     map_httpx_errors,
     parse_json_object,
+    parse_tool_arguments,
     raise_for_http_error,
     raise_for_http_error_async,
     raise_for_inline_error,
 )
 from tidaltolabs.agent_llm.assembly import (
-    DEFAULT_TRANSFORM_REGISTRY,
-    RequestTransformRegistry,
-    assemble_chat_request,
+    TransformContext,
+    clamp_temperature,
+    default_endpoint_for_path,
+    effective_max_tokens,
+    merge_extra_params,
+    record_diagnostic,
+    strip_cache_control_from_messages,
+    unwrap_reasoning_effort,
 )
-from tidaltolabs.agent_llm.capabilities import (
-    DEFAULT_CAPABILITY_REGISTRY,
-    ModelCapabilityRegistry,
-)
-from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
+from tidaltolabs.agent_llm.handoff import to_openai_completions_messages
 from tidaltolabs.agent_llm.streaming import (
     ThinkTagStreamParser,
     ToolCallAccumulator,
@@ -44,19 +47,189 @@ from tidaltolabs.agent_llm.types import (
 )
 
 
-class OpenAiCompletionsAdapter:
+class OpenAiCompletionsAdapter(BaseChatWireAdapter):
     """标准 `/chat/completions` 适配器，吸收五步统一装配、参数治理与推理流字段差异。"""
 
-    def __init__(
+    def build_endpoint(self, provider: ProviderConfig, model: ModelSpec, *, stream: bool) -> str:
+        """构建 Chat Completions 目标端点 URL。"""
+        del stream
+        return default_endpoint_for_path(provider, model, "/chat/completions")
+
+    def build_request_body(
         self,
-        *,
-        capability_registry: ModelCapabilityRegistry | None = None,
-        preset_registry: ProviderPresetRegistry | None = None,
-        transform_registry: RequestTransformRegistry | None = None,
-    ) -> None:
-        self._capability_registry = capability_registry or DEFAULT_CAPABILITY_REGISTRY
-        self._preset_registry = preset_registry or DEFAULT_PRESET_REGISTRY
-        self._transform_registry = transform_registry or DEFAULT_TRANSFORM_REGISTRY
+        ctx: TransformContext,
+        prepared_msgs: list[LlmMessage],
+        tools: Sequence[dict[str, Any]],
+        diagnostics: list[str],
+    ) -> dict[str, Any]:
+        """将统一消息与推理参数装配为 OpenAI Chat Completions 协议请求体。"""
+        opts = ctx.options
+        compat = ctx.resolved.compat
+        wire_msgs = to_openai_completions_messages(
+            prepared_msgs,
+            use_developer_role=bool(compat.get("supports_developer_role", False)),
+            flatten_text_content_list=bool(compat.get("flatten_text_content_list", False)),
+            non_null_assistant_content=bool(compat.get("requires_non_null_assistant_content", False)),
+            include_reasoning_content=bool(compat.get("requires_reasoning_content_in_tool_loop", False)),
+            include_tool_result_name=bool(compat.get("requires_tool_result_name", False)),
+            handoff_policy=ctx.handoff_policy,
+        )
+        if bool(compat.get("drop_cache_control", True)):
+            strip_cache_control_from_messages(wire_msgs)
+
+        body: dict[str, Any] = {
+            "model": ctx.model.model_name,
+            "messages": wire_msgs,
+            "stream": ctx.stream,
+        }
+        if ctx.stream and bool(compat.get("supports_usage_in_streaming", True)):
+            body["stream_options"] = {"include_usage": True}
+
+        max_field = str(compat.get("max_tokens_field") or "max_tokens")
+        body[max_field] = effective_max_tokens(ctx)
+
+        eff_ctrl = str(compat.get("thinking_control") or ctx.resolved.thinking_toggle or "none")
+        reasoning_active = False
+        thinking_managed = False
+
+        if eff_ctrl == "qwen_chat_template" and opts.enable_thinking is not None:
+            eff_thinking = bool(opts.enable_thinking)
+            template_kwargs: dict[str, Any] = {"enable_thinking": eff_thinking}
+            if eff_thinking:
+                reasoning_active = True
+                if opts.preserve_thinking is not None:
+                    template_kwargs["preserve_thinking"] = opts.preserve_thinking
+                eff_str = unwrap_reasoning_effort(opts.reasoning_effort)
+                if eff_str:
+                    body["reasoning_effort"] = eff_str
+            body["chat_template_kwargs"] = template_kwargs
+            thinking_managed = True
+        elif eff_ctrl == "dashscope" and (opts.enable_thinking is not None or opts.thinking_budget_tokens is not None):
+            eff_thinking = True if opts.enable_thinking is None else bool(opts.enable_thinking)
+            body["enable_thinking"] = eff_thinking
+            if eff_thinking:
+                reasoning_active = True
+                if opts.thinking_budget_tokens is not None:
+                    body["thinking_budget"] = int(opts.thinking_budget_tokens)
+            thinking_managed = True
+        elif eff_ctrl in ("deepseek_thinking", "zai") and (
+            opts.enable_thinking is not None or opts.clear_thinking is not None
+        ):
+            t_obj: dict[str, Any] = {
+                "type": "enabled" if (opts.enable_thinking is None or opts.enable_thinking) else "disabled"
+            }
+            reasoning_active = t_obj["type"] == "enabled"
+            if opts.clear_thinking is not None and eff_ctrl == "zai":
+                t_obj["clear_thinking"] = bool(opts.clear_thinking)
+            body["thinking"] = t_obj
+            if reasoning_active:
+                eff_str = unwrap_reasoning_effort(opts.reasoning_effort)
+                if eff_str:
+                    body["reasoning_effort"] = eff_str
+            thinking_managed = True
+        elif eff_ctrl == "volcengine" and opts.enable_thinking is not None:
+            body["thinking"] = {"type": "enabled" if opts.enable_thinking else "disabled"}
+            reasoning_active = bool(opts.enable_thinking)
+            thinking_managed = True
+        elif eff_ctrl == "minimax" and opts.enable_thinking is not None:
+            body["reasoning_split"] = bool(opts.enable_thinking)
+            reasoning_active = bool(opts.enable_thinking)
+            thinking_managed = True
+        elif eff_ctrl == "ollama" and opts.enable_thinking is not None:
+            body["think"] = bool(opts.enable_thinking)
+            reasoning_active = bool(opts.enable_thinking)
+            thinking_managed = True
+        elif eff_ctrl == "openrouter":
+            eff_str = unwrap_reasoning_effort(opts.reasoning_effort)
+            if eff_str:
+                body["reasoning"] = {"effort": eff_str}
+                reasoning_active = eff_str.lower() != "none"
+                thinking_managed = True
+            elif opts.enable_thinking is not None:
+                body["reasoning"] = {"enabled": bool(opts.enable_thinking)}
+                reasoning_active = bool(opts.enable_thinking)
+                thinking_managed = True
+        elif eff_ctrl == "openai_effort" and opts.reasoning_effort:
+            eff_str = unwrap_reasoning_effort(opts.reasoning_effort)
+            if eff_str:
+                body["reasoning_effort"] = eff_str
+                reasoning_active = eff_str.lower() != "none"
+                thinking_managed = True
+
+        if eff_ctrl == "zai" and compat.get("zai_tool_stream") and ctx.stream and tools:
+            body["tool_stream"] = True
+
+        budget_field = str(compat.get("thinking_budget_field") or "none")
+        if (
+            opts.enable_thinking is not False
+            and opts.thinking_budget_tokens is not None
+            and budget_field != "none"
+            and budget_field not in body
+        ):
+            body[budget_field] = int(opts.thinking_budget_tokens)
+
+        temp_blocked = reasoning_active and not bool(compat.get("supports_temperature_with_thinking", True))
+        temp = clamp_temperature(opts.temperature, ctx.resolved, ctx.policy, diagnostics)
+        if temp is not None:
+            if temp_blocked:
+                record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    "dropped_temperature_with_thinking",
+                    f"模型 {ctx.model.model_name} 启用推理时不支持 temperature={temp}",
+                )
+            else:
+                body["temperature"] = temp
+
+        if opts.top_p is not None:
+            if temp_blocked:
+                record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    "dropped_top_p_with_thinking",
+                    f"模型 {ctx.model.model_name} 启用推理时不支持 top_p={opts.top_p}",
+                )
+            else:
+                body["top_p"] = opts.top_p
+
+        if opts.presence_penalty is not None:
+            if not bool(compat.get("supports_presence_penalty", True)) or temp_blocked:
+                record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    "dropped_presence_penalty",
+                    f"模型 {ctx.model.model_name} 当前模式不支持 presence_penalty={opts.presence_penalty}",
+                )
+            else:
+                body["presence_penalty"] = opts.presence_penalty
+
+        if opts.top_k is not None:
+            if compat.get("supports_top_k") is False:
+                record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    "dropped_top_k",
+                    f"网关/模型 {ctx.model.model_name} 不支持 top_k={opts.top_k}",
+                )
+            else:
+                body["top_k"] = opts.top_k
+
+        if opts.stop:
+            body["stop"] = list(opts.stop)
+        if opts.response_format is not None:
+            body["response_format"] = copy.deepcopy(opts.response_format)
+        if tools:
+            tool_list = [copy.deepcopy(t) for t in tools]
+            if bool(compat.get("drop_cache_control", True)):
+                for t in tool_list:
+                    if isinstance(t, dict):
+                        t.pop("cache_control", None)
+            body["tools"] = tool_list
+            if opts.tool_choice is not None:
+                body["tool_choice"] = copy.deepcopy(opts.tool_choice)
+
+        merge_extra_params(ctx, body, strip_thinking=thinking_managed)
+        return body
 
     @staticmethod
     def _extract_content_parts(raw: Any) -> str:
@@ -146,16 +319,13 @@ class OpenAiCompletionsAdapter:
         options: ChatOptions | None = None,
     ) -> AsyncIterator[ChatStreamChunk]:
         started = time.monotonic()
-        assembled = assemble_chat_request(
+        assembled = self._assemble_request(
             provider=provider,
             model=model,
             messages=messages,
             tools=tools,
             options=options,
             stream=True,
-            capability_registry=self._capability_registry,
-            preset_registry=self._preset_registry,
-            transform_registry=self._transform_registry,
         )
 
         think_parser = ThinkTagStreamParser()
@@ -266,16 +436,13 @@ class OpenAiCompletionsAdapter:
         options: ChatOptions | None = None,
     ) -> ChatResponse:
         started = time.monotonic()
-        assembled = assemble_chat_request(
+        assembled = self._assemble_request(
             provider=provider,
             model=model,
             messages=messages,
             tools=tools,
             options=options,
             stream=False,
-            capability_registry=self._capability_registry,
-            preset_registry=self._preset_registry,
-            transform_registry=self._transform_registry,
         )
 
         with map_httpx_errors(provider.id, model.id):
@@ -311,17 +478,7 @@ class OpenAiCompletionsAdapter:
         parsed_calls: list[ToolCall] = []
         for tc in msg.get("tool_calls") or ():
             fn = tc.get("function") or {}
-            raw_args = str(fn.get("arguments") or "")
-            args_dict: dict[str, Any] = {}
-            if raw_args.strip():
-                try:
-                    loaded = json.loads(raw_args)
-                    if isinstance(loaded, dict):
-                        args_dict = loaded
-                    else:
-                        args_dict = {"_raw": raw_args}
-                except json.JSONDecodeError:
-                    args_dict = {"_raw": raw_args}
+            args_dict, raw_args = parse_tool_arguments(fn.get("arguments"))
             parsed_calls.append(
                 ToolCall(
                     id=str(tc.get("id") or ""),

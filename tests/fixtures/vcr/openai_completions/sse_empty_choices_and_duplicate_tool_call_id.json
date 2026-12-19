@@ -1,0 +1,19 @@
+{
+  "description": "OpenAI Chat Completions SSE with empty choices frames and duplicate tool_call_id reuse",
+  "protocol": "openai-completions",
+  "response": {
+    "status_code": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "sse_chunks": [
+      "data: {\"id\":\"chatcmpl-dup-1\",\"choices\":[]}\n\n",
+      "data: {\"id\":\"chatcmpl-dup-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_dup_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n",
+      "data: {\"id\":\"chatcmpl-dup-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_dup_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\\\"Beijing\\\"}\"}}]}}]}\n\n",
+      "data: {\"id\":\"chatcmpl-dup-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_dup_2\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{\\\"tz\\\":\\\"Asia/Shanghai\\\"}\"}}]}}]}\n\n",
+      "data: {\"id\":\"chatcmpl-dup-1\",\"choices\":[]}\n\n",
+      "data: {\"id\":\"chatcmpl-dup-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":35,\"completion_tokens\":22,\"total_tokens\":57}}\n\n",
+      "data: [DONE]\n\n"
+    ]
+  }
+}

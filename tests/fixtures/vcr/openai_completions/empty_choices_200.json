@@ -1,0 +1,20 @@
+{
+  "description": "OpenAI Chat Completions HTTP 200 empty choices quirk from gateway",
+  "protocol": "openai-completions",
+  "response": {
+    "status_code": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "json_body": {
+      "id": "chatcmpl-vcr-empty-choices",
+      "model": "gpt-4o",
+      "choices": [],
+      "usage": {
+        "prompt_tokens": 18,
+        "completion_tokens": 0,
+        "total_tokens": 18
+      }
+    }
+  }
+}
