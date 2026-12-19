@@ -1,0 +1,23 @@
+{
+  "protocol": "openai-completions",
+  "case": "rate_limit_429_http_date",
+  "description": "HTTP 429 携带 RFC 7231 HTTP-date 格式 Retry-After 响应头",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions"
+  },
+  "response": {
+    "status_code": 429,
+    "headers": {
+      "Content-Type": "application/json",
+      "Retry-After": "Wed, 21 Oct 2099 07:28:00 GMT"
+    },
+    "json_body": {
+      "error": {
+        "code": "rate_limit_exceeded",
+        "type": "rate_limit_error",
+        "message": "Rate limit reached for redacted-org"
+      }
+    }
+  }
+}

@@ -475,8 +475,8 @@ def test_unknown_model_zero_pollution_fallback_across_four_apis() -> None:
 
 
 @pytest.mark.asyncio
-async def test_openai_responses_anthropic_and_google_genai_wire_roundtrip() -> None:
-    """验证 OpenAI Responses、Anthropic Messages 与 Google GenAI 的完整请求组装与流式/非流式解析。"""
+async def test_openai_responses_wire_roundtrip() -> None:
+    """验证 OpenAI Responses 的请求组装、reasoning.effort 与非流式推理摘要解析。"""
     # 1. OpenAI Responses：reasoning.effort、output_tokens_details.reasoning_tokens、非流式 reasoning 摘要
     p_oa = ProviderConfig.from_preset("openai", api_key="sk-oa")
     m_resp = ModelSpec(id="oa/o3-resp", provider="openai", model_name="o3", kind="chat", api="openai-responses")
@@ -531,6 +531,10 @@ async def test_openai_responses_anthropic_and_google_genai_wire_roundtrip() -> N
     assert out_resp.usage.reasoning_tokens == 9
     assert out_resp.normalized_finish_reason == "stop"
 
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_wire_roundtrip() -> None:
+    """验证 Anthropic Messages 的 thinking 预算抬升、cache_control 与流式 signature_delta 提取。"""
     # 2. Anthropic Messages：thinking 预算自动抬升 max_tokens、cache_control、流式 signature_delta 提取
     p_ant = ProviderConfig.from_preset("anthropic", api_key="sk-ant")
     m_ant = ModelSpec(
@@ -606,6 +610,10 @@ async def test_openai_responses_anthropic_and_google_genai_wire_roundtrip() -> N
     assert chunks[-1].thinking_signature == "sig_live_88"
     assert chunks[-1].normalized_finish_reason == "stop"
 
+
+@pytest.mark.asyncio
+async def test_google_genai_wire_roundtrip() -> None:
+    """验证 Google GenAI 的 Gemini 3 thinkingLevel、thoughtSignature 往返与 thoughtsTokenCount 提取。"""
     # 3. Google GenAI：Gemini 3 thinkingLevel + thoughtSignature 往返 + thoughtsTokenCount 提取
     p_gg = ProviderConfig.from_preset("google", api_key="g-key")
     m_g3 = ModelSpec(id="gg/g3", provider="google", model_name="gemini-3-flash", kind="chat", api="google-genai")

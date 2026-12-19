@@ -224,8 +224,8 @@ async def test_transient_retry_router_backoff_fallback_and_stream() -> None:
         await router_s.aclose()
 
 
-@pytest.mark.asyncio
-async def test_judgment_spec_and_run_judgment() -> None:
+def test_judgment_spec_validation_messages_and_drift() -> None:
+    """验证 JudgmentSpec 参数校验、build_judgment_messages 与工具名漂移容错。"""
     with pytest.raises(ValueError):
         JudgmentSpec(
             name="bad",
@@ -289,10 +289,10 @@ async def test_judgment_spec_and_run_judgment() -> None:
     assert picked is not None and picked.arguments == {"is_genuine": False}
     assert pick_forced_tool_call(resp_drift, "submit_recheck", tolerate_name_drift=False) is None
 
-    # 1. tool 模式 + validate feedback 第2次通过 + 观测回调
-    attempts_seen: list[int] = []
-    directives_seen: list[str] = []
-    schema = [
+
+def _sample_judgment_tool_schema() -> list[dict[str, Any]]:
+    """构造判定测试共用的单工具 schema。"""
+    return [
         {
             "type": "function",
             "function": {
@@ -301,6 +301,15 @@ async def test_judgment_spec_and_run_judgment() -> None:
             },
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_run_judgment_tool_repair_and_feedback() -> None:
+    """验证 tool 模式 validate feedback 第 2 次修正通过与尝试观测回调。"""
+    # 1. tool 模式 + validate feedback 第2次通过 + 观测回调
+    attempts_seen: list[int] = []
+    directives_seen: list[str] = []
+    schema = _sample_judgment_tool_schema()
     spec_tool = JudgmentSpec(
         name="repair_test",
         output="tool",
@@ -368,6 +377,11 @@ async def test_judgment_spec_and_run_judgment() -> None:
     finally:
         await router_j.aclose()
 
+
+@pytest.mark.asyncio
+async def test_run_judgment_fail_closed_fallback_and_no_output() -> None:
+    """验证 fail_closed 截断、reasoning fallback、fail_open 异常兜底与 no_output 场景。"""
+    schema = _sample_judgment_tool_schema()
     # 2. fail_closed 截断 / 报错耗尽返回 failed；text reasoning fallback 成功
     def handler_fail_or_text(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -848,8 +862,8 @@ async def test_m01_reload_defers_close_chat_decision_zero_conf_handoff_and_probe
         await router_iso.aclose()
 
 
-async def test_m01_review_fixes_retry_adapters_handoff_and_loopback_stream() -> None:
-    """复审回归：RetryPolicy 语义、Responses incomplete、Anthropic 截断/同角合并、file 往返与真实 TCP 流式测试。"""
+async def test_m01_review_fixes_retry_adapters_and_handoff() -> None:
+    """复审回归：RetryPolicy 语义、Responses incomplete、Anthropic 截断/同角合并与 file 往返。"""
     from tidaltolabs.agent_llm import (
         ChatResponse,
         ChatStructuredDecisionAdapter,
@@ -977,6 +991,11 @@ async def test_m01_review_fixes_retry_adapters_handoff_and_loopback_stream() -> 
         )
     assert dec_res.ok is False and dec_res.error_code == "DECISION_CHAT_INVALID_JSON"
 
+
+async def test_m01_review_fixes_loopback_stream_mid_drop_and_503() -> None:
+    """复审回归：首字吐出后中途失败绝不重试或切备选，以及真实 TCP loopback 流式 503 读体。"""
+    from tidaltolabs.agent_llm import LlmError, parse_config_dict
+
     # 5. 首字吐出后中途失败绝不重试或切备选 + 真实 TCP loopback 流式错误读体
     seen_models: list[str] = []
     got_first = asyncio.Event()
@@ -1049,6 +1068,35 @@ async def test_m01_review_fixes_retry_adapters_handoff_and_loopback_stream() -> 
         await tcp_hc.aclose()
         server.close()
         await server.wait_closed()
+
+
+async def test_m01_review_fixes_round2_decision_judgment_and_reload_race() -> None:
+    """第二轮复审回归：reload 竞态不污染 _owned_clients、run_judgment 透传 retry_policy 等。"""
+    from tidaltolabs.agent_llm import (
+        ChatResponse,
+        ChatStructuredDecisionAdapter,
+        DecisionQuestion,
+        ModelSpec,
+        parse_config_dict,
+    )
+
+    cfg_anth = parse_config_dict(
+        {
+            "providers": {"ant": {"id": "ant", "base_url": "http://mock.local"}},
+            "models": {
+                "c": {"id": "c", "provider": "ant", "model_name": "c", "kind": "chat", "api": "anthropic-messages"}
+            },
+            "slots": {"chat.main": {"slot": "chat.main", "kind": "chat", "primary": "c"}},
+        }
+    )
+    dec_model = ModelSpec(
+        id="dec",
+        provider="ant",
+        model_name="dec",
+        kind="decision",
+        api="chat-structured-decision",
+        compat={"target_chat_model": "c"},
+    )
 
     # 6. 第二轮复审回归：reload 竞态不污染 _owned_clients、run_judgment 透传 retry_policy 等
     from tidaltolabs.agent_llm.adapters.anthropic_messages import _parse_anthropic_tool_input

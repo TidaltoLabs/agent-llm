@@ -1,0 +1,19 @@
+{
+  "protocol": "openai-responses",
+  "case": "sse_response_failed",
+  "description": "OpenAI Responses SSE 流式返回 response.failed（status=failed）",
+  "request": {
+    "method": "POST",
+    "path": "/v1/responses"
+  },
+  "response": {
+    "status_code": 200,
+    "headers": {
+      "Content-Type": "text/event-stream"
+    },
+    "sse_chunks": [
+      "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"部分输出\"}\n\n",
+      "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"Upstream generation failed for redacted-req\"}}}\n\n"
+    ]
+  }
+}

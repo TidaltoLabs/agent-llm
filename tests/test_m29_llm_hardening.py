@@ -860,17 +860,8 @@ def _raise_type_error() -> Verdict:
 
 
 @pytest.mark.asyncio
-async def test_m29b_review_regressions(tmp_path: Path) -> None:
-    """回归验证 M29b 独立审查全部 P0 / P1 / P2 修复项。"""
-    import contextlib
-    from collections.abc import AsyncIterator
-
-    from tidaltolabs.agent_llm import (
-        ChatStructuredDecisionAdapter,
-        ProviderConfigError,
-        parse_config_dict,
-    )
-
+async def test_m29b_responses_and_tool_call_accumulator_regressions() -> None:
+    """回归验证 M29b：OpenAiResponsesAdapter 跨 item_id/call_id 参数合并与流末 flush。"""
     # 1. [P0] OpenAiResponsesAdapter.stream() 跨 item_id / call_id 合并参数
     p_oa = ProviderConfig.from_preset("openai", api_key="sk")
     m_resp = ModelSpec(id="oa/o3", provider="openai", model_name="o3", kind="chat", api="openai-responses")
@@ -923,6 +914,10 @@ async def test_m29b_review_regressions(tmp_path: Path) -> None:
     assert len(u_chunks[-1].tool_calls) == 1
     assert u_chunks[-1].tool_calls[0].arguments == {"x": 42}
 
+
+@pytest.mark.asyncio
+async def test_m29b_inline_error_and_anthropic_error_regressions() -> None:
+    """回归验证 M29b：ToolCallAccumulator、内联错误 Unicode/数字 status 与 Anthropic error 事件。"""
     # 2. [P1] ToolCallAccumulator：同 index 不同 id 分配新槽位 + 累积式全名覆写
     acc = ToolCallAccumulator()
     acc.feed_delta([{"index": 0, "id": "id_a", "function": {"name": "get_", "arguments": "{}"}}])
@@ -978,6 +973,15 @@ async def test_m29b_review_regressions(tmp_path: Path) -> None:
                     pass
             assert exc_ae.value.status_code == exp_status
             assert exc_ae.value.retryable is exp_retry
+
+
+@pytest.mark.asyncio
+async def test_m29b_router_closed_watch_retry_and_decision_prompt_regressions(tmp_path: Path) -> None:
+    """回归验证 M29b：路由器关闭拒借/竞态回收、watch 失败重试与决策提示词默认模板。"""
+    import contextlib
+    from collections.abc import AsyncIterator
+
+    from tidaltolabs.agent_llm import ChatStructuredDecisionAdapter
 
     # 5. [P1] LlmRouter.aclose() 后 _closed=True 拒绝新建；创建期间关闭立即回收新建客户端
     cfg_r = LlmKitConfig(
@@ -1053,6 +1057,15 @@ async def test_m29b_review_regressions(tmp_path: Path) -> None:
     assert "Input state:" in default_prompt
     custom_prompt = ChatStructuredDecisionAdapter._build_prompt("hello", qs, prompt_template="S={state}|Q={questions}")
     assert custom_prompt.startswith("S=hello|Q=")
+
+
+@pytest.mark.asyncio
+async def test_m29b_assembly_sse_google_and_config_regressions() -> None:
+    """回归验证 M29b：assembly 浅合并/思考预算、SSE 空格规则、Google finishReason 与严格配置校验。"""
+    from tidaltolabs.agent_llm import ProviderConfigError, parse_config_dict
+
+    p_oa = ProviderConfig.from_preset("openai", api_key="sk")
+    p_ant = ProviderConfig.from_preset("anthropic", api_key="sk-ant")
 
     # 8. [P2] assembly: Responses reasoning 浅合并 & Anthropic 自动抬升/不可满足最小思考预算诊断
     m_resp_keep = ModelSpec(

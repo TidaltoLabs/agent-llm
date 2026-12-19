@@ -114,10 +114,27 @@ class OpenAiResponsesAdapter:
         usage = TokenUsage()
         tool_calls: list[ToolCall] = []
         pending_calls: dict[str, dict[str, str]] = {}
+        pending_arg_parts: dict[str, list[tuple[int, str]]] = {}
+        pending_done_args: set[str] = set()
+        order_seq = 0
         call_id_to_item_id: dict[str, str] = {}
         completed_item_ids: set[str] = set()
         completed_call_ids: set[str] = set()
         finish_reason_override: str | None = None
+
+        def _append_arg_part(key: str, piece: str) -> None:
+            nonlocal order_seq
+            if piece:
+                order_seq += 1
+                pending_arg_parts.setdefault(key, []).append((order_seq, piece))
+
+        def _merge_sorted_parts(
+            parts_a: list[tuple[int, str]],
+            parts_b: list[tuple[int, str]],
+        ) -> list[tuple[int, str]]:
+            merged = parts_a + parts_b
+            merged.sort(key=lambda item: item[0])
+            return merged
 
         def _resolve_pending_key(raw_item_id: str, raw_call_id: str) -> str:
             if raw_item_id and raw_item_id in pending_calls:
@@ -164,18 +181,43 @@ class OpenAiResponsesAdapter:
                             item_id = raw_item_id or raw_call_id
                             call_id = raw_call_id or item_id
                             if item_id:
-                                # 若先收到仅带 call_id 的 delta，则将其参数合并迁移至 item_id 槽位
+                                # 若先收到仅带 call_id 或 item_id 的孤儿 delta，逐分片按到达序号归并迁移至 item_id 槽位
+                                orphan_parts = (
+                                    pending_arg_parts.pop(call_id, [])
+                                    if call_id and call_id != item_id
+                                    else []
+                                )
+                                orphan_done = bool(call_id and call_id != item_id and call_id in pending_done_args)
+                                if orphan_done:
+                                    pending_done_args.discard(call_id)
                                 orphan = (
                                     pending_calls.pop(call_id, None)
                                     if call_id and call_id != item_id
                                     else None
                                 )
                                 existing = pending_calls.get(item_id)
+                                existing_parts = pending_arg_parts.get(item_id, [])
+                                existing_done = item_id in pending_done_args
                                 init_args = str(item.get("arguments") or "")
-                                if orphan and orphan.get("arguments"):
-                                    init_args = init_args or orphan["arguments"]
-                                elif existing and existing.get("arguments"):
-                                    init_args = init_args or existing["arguments"]
+                                if init_args:
+                                    pending_arg_parts.pop(item_id, None)
+                                    pending_done_args.add(item_id)
+                                elif existing_done:
+                                    init_args = existing["arguments"] if existing else ""
+                                    pending_arg_parts.pop(item_id, None)
+                                elif orphan_done:
+                                    init_args = orphan["arguments"] if orphan else ""
+                                    pending_arg_parts.pop(item_id, None)
+                                    pending_done_args.add(item_id)
+                                else:
+                                    merged_parts = _merge_sorted_parts(orphan_parts, existing_parts)
+                                    if merged_parts:
+                                        pending_arg_parts[item_id] = merged_parts
+                                        init_args = "".join(piece for _, piece in merged_parts)
+                                    else:
+                                        init_args = (orphan["arguments"] if orphan else "") or (
+                                            existing["arguments"] if existing else ""
+                                        )
                                 pending_calls[item_id] = {
                                     "call_id": call_id,
                                     "name": str(
@@ -200,7 +242,10 @@ class OpenAiResponsesAdapter:
                             call_id_to_item_id[raw_call_id] = slot_key
                             if not slot["call_id"]:
                                 slot["call_id"] = raw_call_id
-                        slot["arguments"] += delta_str
+                        # 若已收到权威 arguments.done，则不再将迟到分片拼接覆盖完整参数
+                        if slot_key not in pending_done_args:
+                            _append_arg_part(slot_key, delta_str)
+                            slot["arguments"] += delta_str
                         if delta_str:
                             yield ChatStreamChunk(
                                 kind="tool_call_delta",
@@ -228,6 +273,8 @@ class OpenAiResponsesAdapter:
                                 arg_slot["call_id"] = raw_call_id
                         if payload.get("arguments") is not None:
                             arg_slot["arguments"] = str(payload["arguments"])
+                            pending_arg_parts.pop(slot_key, None)
+                            pending_done_args.add(slot_key)
                         if payload.get("name"):
                             arg_slot["name"] = str(payload["name"])
                     elif etype == "response.output_item.done":
@@ -236,11 +283,38 @@ class OpenAiResponsesAdapter:
                             raw_item_id = str(item.get("id") or payload.get("item_id") or "")
                             raw_call_id = str(item.get("call_id") or "")
                             slot_key = _resolve_pending_key(raw_item_id, raw_call_id)
+                            done_parts = pending_arg_parts.pop(slot_key, [])
+                            done_is_done = slot_key in pending_done_args
+                            pending_done_args.discard(slot_key)
                             done_slot = pending_calls.pop(slot_key, None)
+                            extra_parts: list[tuple[int, str]] = []
+                            extra_is_done = False
+                            extra_slot: dict[str, str] | None = None
                             if raw_call_id and raw_call_id != slot_key:
+                                extra_parts = pending_arg_parts.pop(raw_call_id, [])
+                                extra_is_done = raw_call_id in pending_done_args
+                                pending_done_args.discard(raw_call_id)
                                 extra_slot = pending_calls.pop(raw_call_id, None)
-                                if done_slot is None:
-                                    done_slot = extra_slot
+                            if done_slot is None:
+                                done_slot = extra_slot
+                            elif extra_slot is not None:
+                                # 任一槽位若已通过 arguments.done 给出权威完整参数，则优先使用而不与孤儿分片拼接
+                                if done_is_done:
+                                    merged_args = done_slot.get("arguments", "")
+                                elif extra_is_done:
+                                    merged_args = extra_slot.get("arguments", "")
+                                else:
+                                    merged_parts = _merge_sorted_parts(done_parts, extra_parts)
+                                    merged_args = (
+                                        "".join(piece for _, piece in merged_parts)
+                                        if merged_parts
+                                        else (done_slot.get("arguments") or extra_slot.get("arguments", ""))
+                                    )
+                                done_slot = {
+                                    "call_id": done_slot.get("call_id") or extra_slot.get("call_id", ""),
+                                    "name": done_slot.get("name") or extra_slot.get("name", ""),
+                                    "arguments": merged_args,
+                                }
                             call_id = str(
                                 raw_call_id or (done_slot["call_id"] if done_slot else "") or raw_item_id or slot_key
                             )

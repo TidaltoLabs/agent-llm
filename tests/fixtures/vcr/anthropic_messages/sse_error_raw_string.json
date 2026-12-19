@@ -1,0 +1,19 @@
+{
+  "protocol": "anthropic-messages",
+  "case": "sse_error_raw_string",
+  "description": "Anthropic SSE event: error 携带原始字符串 error 字段时保留原始信息",
+  "request": {
+    "method": "POST",
+    "path": "/v1/messages"
+  },
+  "response": {
+    "status_code": 200,
+    "headers": {
+      "Content-Type": "text/event-stream"
+    },
+    "sse_chunks": [
+      "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+      "event: error\ndata: {\"error\":\"raw string\"}\n\n"
+    ]
+  }
+}

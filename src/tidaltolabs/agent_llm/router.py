@@ -151,6 +151,8 @@ class RoutedChatClient:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    if isinstance(exc, LlmError) and exc.error_code == "ROUTER_CLOSED":
+                        raise
                     last_exc = exc
                     # 一旦已经开始向调用方吐字，绝不静默切换模型重头拼接，直接上抛
                     if emitted_any:
@@ -201,6 +203,8 @@ class RoutedChatClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if isinstance(exc, LlmError) and exc.error_code == "ROUTER_CLOSED":
+                    raise
                 last_exc = exc
                 if idx == len(chain) - 1:
                     raise
@@ -251,6 +255,7 @@ class RoutedDecisionClient:
         policy = RetryPolicy(max_attempts=1) if disable_retry else self._router.retry_policy
         sleep = self._router._sleep_fn or asyncio.sleep
         last_res = DecisionResult(ok=False, error_code="DECISION_FAILED")
+        router_closed = False
         for provider, model in chain:
             adapter = self._router.wire_registry.get_decision(model.api)
             for attempt in range(1, policy.max_attempts + 1):
@@ -269,6 +274,14 @@ class RoutedDecisionClient:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    if isinstance(exc, LlmError) and exc.error_code == "ROUTER_CLOSED":
+                        last_res = DecisionResult(
+                            ok=False,
+                            error_code="ROUTER_CLOSED",
+                            model=model.model_name,
+                        )
+                        router_closed = True
+                        break
                     last_res = DecisionResult(
                         ok=False,
                         error_code="DECISION_ADAPTER_EXCEPTION",
@@ -288,6 +301,8 @@ class RoutedDecisionClient:
                 ):
                     await sleep(compute_backoff_delay(attempt, policy))
                     continue
+                break
+            if router_closed:
                 break
 
         if not fail_open:
@@ -344,6 +359,8 @@ class RoutedEmbeddingClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if isinstance(exc, LlmError) and exc.error_code == "ROUTER_CLOSED":
+                    raise
                 last_exc = exc
                 if idx == len(chain) - 1:
                     raise
@@ -389,6 +406,7 @@ class RoutedRerankClient:
         policy = RetryPolicy(max_attempts=1) if disable_retry else self._router.retry_policy
         sleep = self._router._sleep_fn or asyncio.sleep
         last_res = RerankResult(ok=False, error_code="RERANK_FAILED")
+        router_closed = False
         for provider, model in chain:
             adapter = self._router.wire_registry.get_rerank(model.api)
             for attempt in range(1, policy.max_attempts + 1):
@@ -405,6 +423,14 @@ class RoutedRerankClient:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    if isinstance(exc, LlmError) and exc.error_code == "ROUTER_CLOSED":
+                        last_res = RerankResult(
+                            ok=False,
+                            error_code="ROUTER_CLOSED",
+                            model=model.model_name,
+                        )
+                        router_closed = True
+                        break
                     last_res = RerankResult(
                         ok=False,
                         error_code="RERANK_ADAPTER_EXCEPTION",
@@ -424,6 +450,8 @@ class RoutedRerankClient:
                 ):
                     await sleep(compute_backoff_delay(attempt, policy))
                     continue
+                break
+            if router_closed:
                 break
 
         if not fail_open:

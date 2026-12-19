@@ -1,0 +1,22 @@
+{
+  "protocol": "openai-completions",
+  "case": "inline_insufficient_quota_200",
+  "description": "HTTP 200 内联永久性错误 insufficient_quota（断言 retryable=False）",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions"
+  },
+  "response": {
+    "status_code": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "json_body": {
+      "error": {
+        "code": "insufficient_quota",
+        "type": "insufficient_quota",
+        "message": "Account quota exhausted for redacted-tenant"
+      }
+    }
+  }
+}

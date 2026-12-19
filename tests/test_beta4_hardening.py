@@ -540,26 +540,19 @@ async def test_b6_rc_llm_fixes_handoff_thinking_streaming_and_router() -> None:
                 pass
 
 
-async def test_b6_r2_llm_adapters_capabilities_router_fixes(tmp_path: Any) -> None:
-    """验证 b6-r2：HTTP200 内联 error、关闭思考不注预算、能力层优先级、路由覆盖、Gemini ping 与配置/handoff 边界。"""
+async def test_b6_r2_inline_errors_thinking_and_capabilities_fixes() -> None:
+    """验证 b6-r2：HTTP200 内联 error、关闭思考不注预算、Google/Anthropic 合并与能力层优先级。"""
     import httpx
     import pytest
 
     from tidaltolabs.agent_llm import (
         DEFAULT_CAPABILITY_REGISTRY,
         ChatOptions,
-        DecisionQuestion,
-        LlmContentBlock,
         LlmError,
-        LlmMessage,
-        LlmRouter,
         ModelCapability,
         ModelSpec,
         ProviderConfig,
-        ProviderConfigError,
         assemble_chat_request,
-        load_config_file,
-        prepare_handoff_messages,
     )
     from tidaltolabs.agent_llm.adapters.google_genai import GoogleGenAiAdapter
     from tidaltolabs.agent_llm.adapters.openai_completions import OpenAiCompletionsAdapter
@@ -670,6 +663,25 @@ async def test_b6_r2_llm_adapters_capabilities_router_fixes(tmp_path: Any) -> No
         (ModelCapability(match="custom-x", kind="exact", provider_preset="generic", context_window=77_000),)
     )
     assert reg.resolve("custom-x", provider_preset="generic").context_window == 77_000
+
+
+async def test_b6_r2_router_override_decision_gemini_ping_and_handoff(tmp_path: Any) -> None:
+    """验证 b6-r2：路由覆盖优先级、空决策 JSON 拒绝、Gemini ping、handoff 重映射与坏 JSON 包装。"""
+    import httpx
+    import pytest
+
+    from tidaltolabs.agent_llm import (
+        DecisionQuestion,
+        LlmContentBlock,
+        LlmMessage,
+        LlmRouter,
+        ProviderConfigError,
+        load_config_file,
+        prepare_handoff_messages,
+    )
+
+    def _mock_client(handler: Any) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
     # 5. LlmRouter override > slot > model 统一解析，以及 Gemini /models 探活解析
     router = LlmRouter.from_dict(

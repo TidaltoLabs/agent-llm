@@ -9,7 +9,7 @@ import json
 import threading
 import time
 import warnings
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -157,7 +157,7 @@ async def test_dict_config_from_file_v1_dedup_and_rerank_fallback(tmp_path: Path
     import tidaltolabs.agent_llm as pkg
     from tidaltolabs.agent_llm import DecisionQuestion
 
-    assert pkg.__version__ == "1.0.0"
+    assert pkg.__version__ == "1.1.0rc1"
 
     dict_cfg = {
         "providers": {
@@ -650,8 +650,9 @@ async def test_stream_disable_retry_preserves_fallback_chain() -> None:
     await client.aclose()
 
 
-def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> None:
-    """验证真实本地 keep-alive socket 跨 asyncio.run() 时，aclose_current_loop 与 factory 均零 ResourceWarning。"""
+@contextlib.contextmanager
+def _local_keepalive_server() -> Iterator[tuple[LlmKitConfig, ProviderConfig]]:
+    """启动本地 HTTP/1.1 keep-alive 桩服务，返回对应配置与供应商对象。"""
     payload = json.dumps(
         {
             "id": "chatcmpl-ka",
@@ -681,28 +682,36 @@ def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> No
     port = httpd.server_address[1]
     server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     server_thread.start()
-
+    cfg = LlmKitConfig(
+        providers={
+            "vllm": ProviderConfig(
+                id="vllm",
+                base_url=f"http://127.0.0.1:{port}/v1",
+                auth=AuthConfig(type="bearer", token="tok"),
+            )
+        },
+        models={
+            "vllm/qwen": ModelSpec(
+                id="vllm/qwen",
+                provider="vllm",
+                model_name="qwen3",
+                kind="chat",
+                api="openai-completions",
+            )
+        },
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="vllm/qwen")},
+    )
     try:
-        cfg = LlmKitConfig(
-            providers={
-                "vllm": ProviderConfig(
-                    id="vllm",
-                    base_url=f"http://127.0.0.1:{port}/v1",
-                    auth=AuthConfig(type="bearer", token="tok"),
-                )
-            },
-            models={
-                "vllm/qwen": ModelSpec(
-                    id="vllm/qwen",
-                    provider="vllm",
-                    model_name="qwen3",
-                    kind="chat",
-                    api="openai-completions",
-                )
-            },
-            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="vllm/qwen")},
-        )
+        yield cfg, cfg.providers["vllm"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        server_thread.join(timeout=2)
 
+
+def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> None:
+    """验证真实本地 keep-alive socket 跨 asyncio.run() 时，aclose_current_loop 与 factory 均零 ResourceWarning。"""
+    with _local_keepalive_server() as (cfg, provider_vllm):
         # 1. loop_isolated_clients=True + 退出循环前显式调用 aclose_current_loop()
         router_iso = LlmRouter(cfg, loop_isolated_clients=True)
 
@@ -744,7 +753,6 @@ def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> No
         assert asyncio.run(router_fac.aclose_current_loop()) == 0
 
         router_inflight = LlmRouter(cfg, loop_isolated_clients=True)
-        provider_vllm = cfg.providers["vllm"]
 
         async def _test_inflight_and_stale_cleanup() -> None:
             async with router_inflight._borrow_http_client(provider_vllm) as active_client:
@@ -766,6 +774,11 @@ def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> No
             assert active_client.is_closed is True
 
         asyncio.run(_test_inflight_and_stale_cleanup())
+
+
+def test_pooled_plain_and_early_closed_factory_keepalive() -> None:
+    """验证工厂池化协同、普通 AsyncClient 工厂、提前关闭 ACM 退栈与无 running loop 兜底。"""
+    with _local_keepalive_server() as (cfg, provider_vllm):
         # 4. RC2：http_client_factory 与 loop_isolated_clients=True 协同（同 loop 复用、切 loop 隔离）
         created_clients: list[httpx.AsyncClient] = []
         exited_count = 0
@@ -845,15 +858,11 @@ def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> No
         assert len(router_early._client_exit_cbs) == 0
 
         # 显式验证无 running loop 时 aclose_current_loop 返回 0（在 asyncio.run 外手动驱动单步协程）
-        coro = router_inflight.aclose_current_loop()
+        coro = router_early.aclose_current_loop()
         try:
             coro.send(None)
         except StopIteration as stop:
             assert stop.value == 0
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        server_thread.join(timeout=2)
 
 
 def test_llm_router_replaced_closed_client_and_cross_thread_acm_exit() -> None:

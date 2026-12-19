@@ -1,0 +1,20 @@
+{
+  "protocol": "google-genai",
+  "case": "sse_text_tool_and_thought_signature",
+  "description": "Google GenAI SSE 流式正常思考、文本、工具调用与 thoughtSignature 保真",
+  "request": {
+    "method": "POST",
+    "path": "/v1beta/models/gemini-2.5-pro:streamGenerateContent"
+  },
+  "response": {
+    "status_code": 200,
+    "headers": {
+      "Content-Type": "text/event-stream"
+    },
+    "sse_chunks": [
+      "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"先分析币种。\",\"thought\":true,\"thoughtSignature\":\"gsig_s_think_1\"}]}}]}\n\n",
+      "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"正在获取\"}]}}]}\n\n",
+      "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"最新报价。\"},{\"functionCall\":{\"id\":\"call_gg_s_1\",\"name\":\"get_fx_rate\",\"args\":{\"base\":\"EUR\",\"quote\":\"CNY\"}},\"thoughtSignature\":\"gsig_s_tool_1\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":25,\"candidatesTokenCount\":18,\"totalTokenCount\":43,\"thoughtsTokenCount\":6}}\n\n"
+    ]
+  }
+}

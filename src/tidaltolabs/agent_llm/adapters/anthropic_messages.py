@@ -218,6 +218,13 @@ class AnthropicMessagesAdapter:
                         raw_err = payload.get("error")
                         if isinstance(raw_err, dict):
                             raise_for_inline_error({"error": raw_err}, provider.id, model.api)
+                        elif raw_err is not None and str(raw_err).strip():
+                            raise LlmError(
+                                "anthropic_stream_error",
+                                f"{provider.id} Anthropic 流式返回 error 事件: {raw_err}",
+                                status_code=502,
+                                retryable=False,
+                            )
                         elif payload.get("type") or payload.get("message"):
                             raise_for_inline_error(
                                 {

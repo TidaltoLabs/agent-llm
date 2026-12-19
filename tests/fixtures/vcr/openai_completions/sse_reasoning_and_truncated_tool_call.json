@@ -1,0 +1,22 @@
+{
+  "protocol": "openai-completions",
+  "case": "sse_reasoning_and_truncated_tool_call",
+  "description": "多分片 reasoning_content 与 tool_calls 参数增量截断（finish_reason=length）",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions"
+  },
+  "response": {
+    "status_code": 200,
+    "headers": {
+      "Content-Type": "text/event-stream"
+    },
+    "sse_chunks": [
+      "data: {\"id\":\"chatcmpl-vcr-01\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"先分析用户意图，\"},\"finish_reason\":null}]}\n\n",
+      "data: {\"id\":\"chatcmpl-vcr-01\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"再决定调用检索工具。\"},\"finish_reason\":null}]}\n\n",
+      "data: {\"id\":\"chatcmpl-vcr-01\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_vcr_trunc_1\",\"type\":\"function\",\"function\":{\"name\":\"search_docs\",\"arguments\":\"{\\\"query\\\":\\\"季度\"}}]},\"finish_reason\":null}]}\n\n",
+      "data: {\"id\":\"chatcmpl-vcr-01\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"营收报告\\\"\"}}]},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":256,\"total_tokens\":376,\"completion_tokens_details\":{\"reasoning_tokens\":64}}}\n\n",
+      "data: [DONE]\n\n"
+    ]
+  }
+}

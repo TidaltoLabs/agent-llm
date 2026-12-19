@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## [Unreleased]
+## [1.1.0-rc.1] - 2026-12-19
 
 ### 破坏性变更
 - **`SystemOneAdapter` 降格为显式可插拔适配器**：从顶层 `__init__.py`、`adapters/__init__.py` 及 `WireApiRegistry` 默认决策协议注册表中移除 `SystemOneAdapter` / `"systemone"`，避免核心路由层隐式强绑定私有决策端点。需继续使用的宿主请改用 `from tidaltolabs.agent_llm.adapters.systemone import SystemOneAdapter, register_systemone_adapter` 并显式注册（`register_systemone_adapter(router, max_concurrency=8)`）。

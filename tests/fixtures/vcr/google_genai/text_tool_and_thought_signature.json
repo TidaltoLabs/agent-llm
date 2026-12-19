@@ -1,0 +1,51 @@
+{
+  "protocol": "google-genai",
+  "case": "text_tool_and_thought_signature",
+  "description": "Google GenAI 非流式正常文本、工具调用与 thoughtSignature 保真",
+  "request": {
+    "method": "POST",
+    "path": "/v1beta/models/gemini-2.5-pro:generateContent"
+  },
+  "response": {
+    "status_code": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "json_body": {
+      "candidates": [
+        {
+          "finishReason": "STOP",
+          "content": {
+            "parts": [
+              {
+                "text": "需要查询实时汇率。",
+                "thought": true,
+                "thoughtSignature": "gsig_think_vcr_01"
+              },
+              {
+                "text": "我来帮你查询汇率。"
+              },
+              {
+                "functionCall": {
+                  "id": "call_gg_vcr_1",
+                  "name": "get_fx_rate",
+                  "args": {
+                    "base": "USD",
+                    "quote": "CNY"
+                  }
+                },
+                "thoughtSignature": "gsig_tool_vcr_01"
+              }
+            ]
+          }
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 30,
+        "candidatesTokenCount": 22,
+        "totalTokenCount": 52,
+        "thoughtsTokenCount": 8
+      }
+    }
+  }
+}

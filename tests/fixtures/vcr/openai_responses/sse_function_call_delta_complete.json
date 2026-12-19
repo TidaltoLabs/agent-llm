@@ -1,0 +1,25 @@
+{
+  "protocol": "openai-responses",
+  "case": "sse_function_call_delta_complete",
+  "description": "OpenAI Responses 完整正常回放：推理摘要增量、文本增量与 function_call_arguments.delta 多分片",
+  "request": {
+    "method": "POST",
+    "path": "/v1/responses"
+  },
+  "response": {
+    "status_code": 200,
+    "headers": {
+      "Content-Type": "text/event-stream"
+    },
+    "sse_chunks": [
+      "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"核对参数范围。\"}\n\n",
+      "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"正在查询\"}\n\n",
+      "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"天气数据。\"}\n\n",
+      "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_vcr_01\",\"type\":\"function_call\",\"call_id\":\"call_vcr_resp_1\",\"name\":\"get_weather\"}}\n\n",
+      "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_vcr_01\",\"delta\":\"{\\\"city\\\":\"}\n\n",
+      "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_vcr_01\",\"delta\":\"\\\"Shanghai\\\",\\\"unit\\\":\\\"c\\\"}\"}\n\n",
+      "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_vcr_01\",\"type\":\"function_call\",\"call_id\":\"call_vcr_resp_1\",\"name\":\"get_weather\"}}\n\n",
+      "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":48,\"output_tokens\":32,\"total_tokens\":80,\"output_tokens_details\":{\"reasoning_tokens\":10}}}}\n\n"
+    ]
+  }
+}
