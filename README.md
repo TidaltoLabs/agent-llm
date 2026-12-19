@@ -24,7 +24,7 @@ flowchart TB
 
 ## 安装
 
-当前总仓统一预发布基准为 **`1.0.0`**（要求 Python `>=3.11`）：
+当前总仓正式版基准为 **`1.0.0`**（要求 Python `>=3.10`）：
 
 ```bash
 # uv（推荐）
@@ -34,7 +34,7 @@ uv add "tidaltolabs-agent-llm==1.0.0"
 pip install "tidaltolabs-agent-llm==1.0.0"
 ```
 
-运行时依赖：`httpx>=0.27`、`pyyaml>=6.0`。
+运行时依赖：`httpx>=0.27,<1.0`、`pyyaml>=6.0`。
 
 ## 快速上手
 
