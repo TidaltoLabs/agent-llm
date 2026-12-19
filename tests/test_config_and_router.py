@@ -762,6 +762,84 @@ def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> No
             assert active_client.is_closed is True
 
         asyncio.run(_test_inflight_and_stale_cleanup())
+        # 4. RC2：http_client_factory 与 loop_isolated_clients=True 协同（同 loop 复用、切 loop 隔离）
+        created_clients: list[httpx.AsyncClient] = []
+        exited_count = 0
+
+        @contextlib.asynccontextmanager
+        async def _pooled_factory(provider: ProviderConfig) -> AsyncIterator[httpx.AsyncClient]:
+            nonlocal exited_count
+            async with httpx.AsyncClient(timeout=provider.timeout_ms / 1000.0) as client:
+                created_clients.append(client)
+                yield client
+            exited_count += 1
+
+        router_pooled_fac = LlmRouter(
+            cfg,
+            http_client_factory=_pooled_factory,
+            loop_isolated_clients=True,
+        )
+
+        async def _round_pooled() -> tuple[int, int]:
+            async with router_pooled_fac._borrow_http_client(provider_vllm) as c1:
+                await router_pooled_fac.chat("chat.main").complete([LlmMessage.text("user", "p1")])
+            async with router_pooled_fac._borrow_http_client(provider_vllm) as c2:
+                await router_pooled_fac.chat("chat.main").complete([LlmMessage.text("user", "p2")])
+            closed = await router_pooled_fac.aclose_current_loop()
+            assert closed == 1
+            return id(c1), id(c2)
+
+        with warnings.catch_warnings(record=True) as caught_pooled:
+            warnings.simplefilter("always", ResourceWarning)
+            id1a, id1b = asyncio.run(_round_pooled())
+            id2a, id2b = asyncio.run(_round_pooled())
+            gc.collect()
+        assert id1a == id1b
+        assert id2a == id2b
+        assert len(created_clients) == 2
+        assert exited_count == 2
+        assert all(c.is_closed for c in created_clients)
+        assert not [w for w in caught_pooled if issubclass(w.category, ResourceWarning)]
+
+        # 5. RC2：同时兼容直接返回 httpx.AsyncClient（非 ACM）的普通工厂
+        plain_clients: list[httpx.AsyncClient] = []
+
+        def _plain_factory(provider: ProviderConfig) -> httpx.AsyncClient:
+            c = httpx.AsyncClient(timeout=provider.timeout_ms / 1000.0)
+            plain_clients.append(c)
+            return c
+
+        router_plain_fac = LlmRouter(cfg, http_client_factory=_plain_factory, loop_isolated_clients=False)
+        asyncio.run(router_plain_fac.chat("chat.main").complete([LlmMessage.text("user", "plain")]))
+        assert len(plain_clients) == 1 and plain_clients[0].is_closed
+
+        # 6. RC2 审查补强：客户端提前关闭后仍执行 ACM 退栈回调避免泄漏
+        exited_early = 0
+
+        @contextlib.asynccontextmanager
+        async def _early_close_factory(provider: ProviderConfig) -> AsyncIterator[httpx.AsyncClient]:
+            nonlocal exited_early
+            async with httpx.AsyncClient(timeout=provider.timeout_ms / 1000.0) as client:
+                yield client
+            exited_early += 1
+
+        router_early = LlmRouter(
+            cfg,
+            http_client_factory=_early_close_factory,
+            loop_isolated_clients=True,
+        )
+
+        async def _test_early_closed_acm_exit() -> None:
+            async with router_early._borrow_http_client(provider_vllm) as c:
+                await c.aclose()
+                assert c.is_closed is True
+            closed_cnt = await router_early.aclose_current_loop()
+            assert closed_cnt == 1
+
+        asyncio.run(_test_early_closed_acm_exit())
+        assert exited_early == 1
+        assert len(router_early._client_exit_cbs) == 0
+
         # 显式验证无 running loop 时 aclose_current_loop 返回 0（在 asyncio.run 外手动驱动单步协程）
         coro = router_inflight.aclose_current_loop()
         try:

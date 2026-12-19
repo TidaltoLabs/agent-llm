@@ -69,7 +69,10 @@ DEFAULT_DECISION_SLOT = "decision.default"
 DEFAULT_EMBEDDING_SLOT = "embedding.default"
 DEFAULT_RERANK_SLOT = "rerank.default"
 
-HttpClientFactory = Callable[[ProviderConfig], contextlib.AbstractAsyncContextManager[httpx.AsyncClient]]
+HttpClientFactory = Callable[
+    [ProviderConfig],
+    contextlib.AbstractAsyncContextManager[httpx.AsyncClient] | httpx.AsyncClient,
+]
 
 
 class RoutedChatClient:
@@ -438,13 +441,12 @@ class LlmRouter:
         self._sleep_fn = sleep_fn
         self._external_http_client = http_client
         self._http_client_factory = http_client_factory
-        self._loop_isolated_clients = bool(
-            loop_isolated_clients and http_client is None and http_client_factory is None
-        )
+        self._loop_isolated_clients = bool(loop_isolated_clients and http_client is None)
         self._owned_clients: dict[str, httpx.AsyncClient] = {}
         self._loop_clients: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[str, httpx.AsyncClient]
         ] = weakref.WeakKeyDictionary()
+        self._client_exit_cbs: dict[int, Callable[[], Awaitable[None]]] = {}
         self._inflight_counts: dict[int, int] = {}
         self._retired_clients: dict[int, httpx.AsyncClient] = {}
         self._pool_lock = threading.RLock()
@@ -560,8 +562,38 @@ class LlmRouter:
             kwargs["proxy"] = provider.proxy_url
         return httpx.AsyncClient(**kwargs)
 
+    async def _create_provider_http_client(self, provider: ProviderConfig) -> httpx.AsyncClient:
+        """创建托管 HTTP 客户端；若配置了 `http_client_factory`，兼容 ACM 与普通 AsyncClient。"""
+        if self._http_client_factory is None:
+            return self._build_provider_http_client(provider)
+        produced = self._http_client_factory(provider)
+        if isinstance(produced, httpx.AsyncClient):
+            return produced
+        client = await produced.__aenter__()
+
+        async def _exit() -> None:
+            await produced.__aexit__(None, None, None)
+
+        with self._pool_lock:
+            self._client_exit_cbs[id(client)] = _exit
+        return client
+
     async def _safe_aclose_client(self, client: httpx.AsyncClient) -> None:
-        """安全关闭单个客户端实例，吞掉跨事件循环或已关闭底层传输产生的非致命异常。"""
+        """安全关闭单个客户端实例（优先执行 ACM 退栈回调），吞掉跨事件循环或底层传输关闭的非致命异常。"""
+        cid = id(client)
+        with self._pool_lock:
+            exit_cb = self._client_exit_cbs.pop(cid, None)
+        if exit_cb is not None:
+            try:
+                await exit_cb()
+            except Exception:
+                pass
+            if not client.is_closed:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+            return
         if client.is_closed:
             return
         try:
@@ -575,9 +607,9 @@ class LlmRouter:
         for lp in [lp for lp in list(self._loop_clients.keys()) if lp.is_closed()]:
             pool = self._loop_clients.pop(lp, {})
             for client in pool.values():
-                if client.is_closed:
-                    continue
                 cid = id(client)
+                if client.is_closed and cid not in self._client_exit_cbs:
+                    continue
                 if self._inflight_counts.get(cid, 0) > 0:
                     self._retired_clients[cid] = client
                 else:
@@ -631,10 +663,17 @@ class LlmRouter:
 
     @contextlib.asynccontextmanager
     async def _borrow_http_client(self, provider: ProviderConfig) -> AsyncIterator[httpx.AsyncClient]:
-        """借用连接池并记录在途引用计数；主动淘汰已关闭循环池并在末次请求退出后关闭退役池。"""
-        if self._http_client_factory is not None:
-            async with self._http_client_factory(provider) as custom_client:
-                yield custom_client
+        """借用连接池并记录在途引用计数；支持 `http_client_factory` 与 `loop_isolated_clients=True` 协同池化。"""
+        if self._http_client_factory is not None and not self._loop_isolated_clients:
+            produced = self._http_client_factory(provider)
+            if isinstance(produced, httpx.AsyncClient):
+                try:
+                    yield produced
+                finally:
+                    await self._safe_aclose_client(produced)
+            else:
+                async with produced as custom_client:
+                    yield custom_client
             return
         if self._external_http_client is not None:
             yield self._external_http_client
@@ -646,8 +685,47 @@ class LlmRouter:
                     stale_closed = self._collect_closed_loop_clients_locked()
         for stale_client in stale_closed:
             await self._safe_aclose_client(stale_client)
+        need_factory_create = False
+        is_stale_provider = False
+        client: httpx.AsyncClient | None = None
         with self._pool_lock:
-            client = self._get_http_client(provider)
+            if self._http_client_factory is not None and self._loop_isolated_clients:
+                current = self._config.providers.get(provider.id)
+                loop = asyncio.get_running_loop()
+                pool = self._loop_clients.setdefault(loop, {})
+                if current == provider:
+                    existing = pool.get(provider.id)
+                    if existing is not None and not existing.is_closed:
+                        client = existing
+                    else:
+                        need_factory_create = True
+                else:
+                    need_factory_create = True
+                    is_stale_provider = True
+            else:
+                client = self._get_http_client(provider)
+        if need_factory_create:
+            created = await self._create_provider_http_client(provider)
+            discard_created: httpx.AsyncClient | None = None
+            with self._pool_lock:
+                # 工厂异步创建期间可能发生 reload()，重获锁后必须二次校验当前配置未变更
+                if is_stale_provider or self._config.providers.get(provider.id) != provider:
+                    client = created
+                    self._retired_clients[id(created)] = created
+                else:
+                    loop = asyncio.get_running_loop()
+                    pool = self._loop_clients.setdefault(loop, {})
+                    existing = pool.get(provider.id)
+                    if existing is not None and not existing.is_closed:
+                        client = existing
+                        discard_created = created
+                    else:
+                        pool[provider.id] = created
+                        client = created
+            if discard_created is not None:
+                await self._safe_aclose_client(discard_created)
+        assert client is not None
+        with self._pool_lock:
             cid = id(client)
             self._inflight_counts[cid] = self._inflight_counts.get(cid, 0) + 1
         try:
@@ -1080,7 +1158,7 @@ class LlmRouter:
                 for lp, pool in list(self._loop_clients.items()):
                     for pid in stale_ids:
                         client = pool.pop(pid, None)
-                        if client is None or client.is_closed:
+                        if client is None or (client.is_closed and id(client) not in self._client_exit_cbs):
                             continue
                         cid = id(client)
                         if self._inflight_counts.get(cid, 0) > 0:
@@ -1115,9 +1193,9 @@ class LlmRouter:
             if self._loop_clients:
                 cur_pool = self._loop_clients.pop(running_loop, {})
                 for client in cur_pool.values():
-                    if client.is_closed:
-                        continue
                     cid = id(client)
+                    if client.is_closed and cid not in self._client_exit_cbs:
+                        continue
                     if self._inflight_counts.get(cid, 0) > 0:
                         self._retired_clients[cid] = client
                     else:
@@ -1153,7 +1231,7 @@ class LlmRouter:
                 for lp in list(self._loop_clients.keys()):
                     other_pool = self._loop_clients.pop(lp, {})
                     for client in other_pool.values():
-                        if client.is_closed:
+                        if client.is_closed and id(client) not in self._client_exit_cbs:
                             continue
                         to_schedule.append((lp, client))
             to_close_now.extend(self._retired_clients.values())
