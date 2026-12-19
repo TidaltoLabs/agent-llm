@@ -38,6 +38,7 @@ async def decide_via_chat_client(
     max_tokens: int = 512,
     min_label_mass: float | None = None,
     timeout_sec: float | None = None,
+    prompt_template: str | None = None,
 ) -> DecisionResult:
     """直接复用任意兼容 `complete()` 的 ChatClient 执行结构化 JSON 决策判定。"""
     _ = min_label_mass
@@ -46,7 +47,7 @@ async def decide_via_chat_client(
         return DecisionResult(ok=True, model=model_name, native_probability=False)
 
     try:
-        prompt = ChatStructuredDecisionAdapter._build_prompt(state, questions)
+        prompt = ChatStructuredDecisionAdapter._build_prompt(state, questions, prompt_template=prompt_template)
         complete_kwargs: dict[str, Any] = {
             "options": ChatOptions(
                 enable_thinking=enable_thinking,
@@ -104,10 +105,10 @@ async def decide_via_chat_client(
         if val is None:
             return None
         if isinstance(val, bool):
-            raise ValueError("布尔值不能作为数值字段")
+            raise ValueError("Boolean value cannot be used as a numeric field")
         num = float(val)
         if not math.isfinite(num):
-            raise ValueError(f"非有限浮点数：{val!r}")
+            raise ValueError(f"Non-finite float value: {val!r}")
         return num
 
     answers: dict[str, DecisionAnswer] = {}
@@ -174,7 +175,13 @@ class ChatStructuredDecisionAdapter:
     """`chat-structured-decision` 适配器：在无独立 System One 集群时复用轻量 Chat 模型降级判定。"""
 
     @staticmethod
-    def _build_prompt(state: Mapping[str, Any] | str, questions: Mapping[str, DecisionQuestion]) -> str:
+    def _build_prompt(
+        state: Mapping[str, Any] | str,
+        questions: Mapping[str, DecisionQuestion],
+        *,
+        prompt_template: str | None = None,
+    ) -> str:
+        """构造语言中性英文默认结构化决策提示词（支持通过 `prompt_template` 自定义模板）。"""
         state_text = json.dumps(state, ensure_ascii=False) if isinstance(state, Mapping) else str(state)
         q_desc: dict[str, Any] = {}
         for qname, q in questions.items():
@@ -183,14 +190,19 @@ class ChatStructuredDecisionAdapter:
                 entry["criteria"] = q.criteria
             q_desc[qname] = entry
 
+        questions_json = json.dumps(q_desc, ensure_ascii=False)
+        if prompt_template:
+            return prompt_template.format(state=state_text, questions=questions_json)
         return (
-            "你是一个严格的结构化分类与评分引擎。请根据输入状态逐题作答，并仅输出一个 JSON 对象，键名与题目一致。\n"
-            "输出格式约束：\n"
-            "- type='choice'：输出 {\"choice\": \"<key>\", \"confidence\": 0.0~1.0}\n"
-            "- type='noul'：输出 {\"noul\": 0.0~1.0, \"confidence\": 0.0~1.0}\n"
-            "- type='score'：输出 {\"score\": <0..len-1 数值>, \"confidence\": 0.0~1.0}\n\n"
-            f"输入状态：\n{state_text}\n\n"
-            f"待评估题目：\n{json.dumps(q_desc, ensure_ascii=False)}"
+            "You are a strict structured classification and scoring engine. "
+            "Answer each question based on the input state and output ONLY a single JSON object "
+            "whose keys match the question names.\n"
+            "Output schema rules:\n"
+            '- type="choice": {"choice": "<key>", "confidence": 0.0..1.0}\n'
+            '- type="noul": {"noul": 0.0..1.0, "confidence": 0.0..1.0}\n'
+            '- type="score": {"score": <number in 0..len-1>, "confidence": 0.0..1.0}\n\n'
+            f"Input state:\n{state_text}\n\n"
+            f"Questions:\n{questions_json}"
         )
 
     @staticmethod
@@ -265,4 +277,5 @@ class ChatStructuredDecisionAdapter:
             max_tokens=int(model.compat.get("max_tokens") or 512),
             min_label_mass=min_label_mass,
             timeout_sec=timeout_sec,
+            prompt_template=model.compat.get("prompt_template"),
         )

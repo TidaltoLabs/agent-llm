@@ -18,6 +18,8 @@ from tidaltolabs.agent_llm.capabilities import (
 )
 from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.handoff import (
+    DEFAULT_HANDOFF_POLICY,
+    HandoffPolicy,
     prepare_handoff_messages,
     to_anthropic_messages,
     to_google_genai_contents,
@@ -50,6 +52,7 @@ class TransformContext:
     stream: bool
     api: str
     policy: UnsupportedParamPolicy
+    handoff_policy: HandoffPolicy = DEFAULT_HANDOFF_POLICY
 
 
 @dataclass(frozen=True)
@@ -234,6 +237,7 @@ def prepare_messages_for_target(
     target_api: str,
     resolved_cap: ResolvedCapability,
     diagnostics: list[str] | None = None,
+    handoff_policy: HandoffPolicy | None = None,
 ) -> list[LlmMessage]:
     """针对目标模型与协议执行切模清洗与同模型签名/同轮思考保真（类 DSH replay.ts）。"""
     diag = diagnostics if diagnostics is not None else []
@@ -297,6 +301,13 @@ def prepare_messages_for_target(
                     continue
                 continue
 
+            if blk.type == "redacted_thinking":
+                if is_compatible_replay and has_verified_source and target_api == "anthropic-messages" and blk.data:
+                    new_blocks.append(blk)
+                else:
+                    diag.append("stripped_redacted_thinking")
+                continue
+
             if blk.type == "tool_call":
                 if blk.signature and (
                     not is_compatible_replay or not has_verified_source or target_api != "google-genai"
@@ -332,6 +343,7 @@ def prepare_messages_for_target(
         unsupported_modality_policy="degrade_to_text",
         thinking_policy="preserve",
         normalize_tool_call_ids=True,
+        handoff_policy=handoff_policy,
     )
 
 
@@ -391,6 +403,7 @@ def _assemble_openai_completions(
         non_null_assistant_content=bool(compat.get("requires_non_null_assistant_content", False)),
         include_reasoning_content=bool(compat.get("requires_reasoning_content_in_tool_loop", False)),
         include_tool_result_name=bool(compat.get("requires_tool_result_name", False)),
+        handoff_policy=ctx.handoff_policy,
     )
     if bool(compat.get("drop_cache_control", True)):
         _strip_cache_control_from_messages(wire_msgs)
@@ -574,7 +587,7 @@ def _assemble_openai_responses(
     diagnostics: list[str],
 ) -> dict[str, Any]:
     opts = ctx.options
-    instructions, input_items = to_openai_responses_input(prepared_msgs)
+    instructions, input_items = to_openai_responses_input(prepared_msgs, handoff_policy=ctx.handoff_policy)
     body: dict[str, Any] = {
         "model": ctx.model.model_name,
         "input": input_items,
@@ -588,10 +601,17 @@ def _assemble_openai_responses(
     thinking_managed = False
     eff_effort = _unwrap_reasoning_effort(opts.reasoning_effort)
     if eff_effort:
-        body["reasoning"] = {"effort": eff_effort}
-        reasoning_active = eff_effort.lower() != "none"
+        reasoning_obj: dict[str, Any] = {"effort": eff_effort}
+        if eff_effort.lower() != "none":
+            reasoning_obj["summary"] = "auto"
+            reasoning_active = True
+        body["reasoning"] = reasoning_obj
         thinking_managed = True
-    elif opts.enable_thinking is not None:
+    elif opts.enable_thinking is True:
+        body["reasoning"] = {"effort": "medium", "summary": "auto"}
+        reasoning_active = True
+        thinking_managed = True
+    elif opts.enable_thinking is False:
         thinking_managed = True
 
     temp = _clamp_temperature(opts.temperature, ctx.resolved, ctx.policy, diagnostics)
@@ -669,11 +689,17 @@ def _assemble_openai_responses(
         extra = dict(opts.extra_params)
         if thinking_managed and bool(ctx.resolved.compat.get("strip_conflicting_thinking_keys", True)):
             extra = strip_thinking_keys(extra, source=f"model:{ctx.model.id}")
-        extra_gen_cfg = extra.pop("generationConfig", None)
-        if isinstance(extra_gen_cfg, Mapping) and isinstance(body.get("generationConfig"), dict):
-            body["generationConfig"] = {**body["generationConfig"], **dict(extra_gen_cfg)}
-        elif extra_gen_cfg is not None:
-            body["generationConfig"] = extra_gen_cfg
+        else:
+            extra_reasoning = extra.pop("reasoning", None)
+            if isinstance(extra_reasoning, Mapping) and isinstance(body.get("reasoning"), dict):
+                body["reasoning"] = {**body["reasoning"], **dict(extra_reasoning)}
+            elif extra_reasoning is not None:
+                body["reasoning"] = extra_reasoning
+        extra_text = extra.pop("text", None)
+        if isinstance(extra_text, Mapping) and isinstance(body.get("text"), dict):
+            body["text"] = {**body["text"], **dict(extra_text)}
+        elif extra_text is not None:
+            body["text"] = extra_text
         body.update(extra)
     return body
 
@@ -686,7 +712,11 @@ def _assemble_anthropic_messages(
 ) -> dict[str, Any]:
     opts = ctx.options
     use_cache = str(ctx.resolved.compat.get("cache_strategy") or "") == "anthropic_cache_control"
-    system_payload, msgs = to_anthropic_messages(prepared_msgs, enable_cache_control=use_cache)
+    system_payload, msgs = to_anthropic_messages(
+        prepared_msgs,
+        enable_cache_control=use_cache,
+        handoff_policy=ctx.handoff_policy,
+    )
     max_toks = _effective_max_tokens(ctx)
     body: dict[str, Any] = {
         "model": ctx.model.model_name,
@@ -701,10 +731,51 @@ def _assemble_anthropic_messages(
         opts.enable_thinking is None and opts.thinking_budget_tokens is not None
     )
     if thinking_on:
-        budget = opts.thinking_budget_tokens or 4096
-        if max_toks <= budget:
-            body["max_tokens"] = budget + 1024
-        body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        raw_budget = 4096 if opts.thinking_budget_tokens is None else int(opts.thinking_budget_tokens)
+        budget = raw_budget
+        max_out_cap = ctx.resolved.max_output_tokens or ctx.model.max_output_tokens
+        if max_out_cap is not None and 0 < max_out_cap <= 1024:
+            # Anthropic 要求 budget_tokens >= 1024 且 max_tokens > budget_tokens；上限 <= 1024 时不可满足
+            _record_diagnostic(
+                ctx.policy,
+                diagnostics,
+                f"anthropic_thinking_budget_unsatisfiable:{max_out_cap}",
+                f"Anthropic 输出上限 {max_out_cap} <= 1024，无法满足最小扩展思考预算要求，已跳过启用 thinking",
+            )
+            thinking_on = False
+        else:
+            if budget < 1024:
+                budget = 1024
+                _record_diagnostic(
+                    ctx.policy,
+                    diagnostics,
+                    f"clamped_min_anthropic_thinking_budget:{raw_budget}->1024",
+                    f"Anthropic 扩展思考预算最小为 1024，已将 thinking_budget_tokens={raw_budget} 钳制为 1024",
+                )
+            if max_toks <= budget:
+                desired_max = budget + 1024
+                if max_out_cap is not None and max_out_cap > 0 and desired_max > max_out_cap:
+                    body["max_tokens"] = max_out_cap
+                    _record_diagnostic(
+                        ctx.policy,
+                        diagnostics,
+                        f"clamped_anthropic_max_tokens:{desired_max}->{max_out_cap}",
+                        f"Anthropic max_tokens={desired_max} 超出模型输出上限 {max_out_cap}，已钳制",
+                    )
+                    if budget >= max_out_cap:
+                        orig_budget = budget
+                        budget = max(1024, max_out_cap - 1024)
+                        _record_diagnostic(
+                            ctx.policy,
+                            diagnostics,
+                            f"clamped_anthropic_thinking_budget:{orig_budget}->{budget}",
+                            f"Anthropic thinking_budget_tokens={orig_budget} 超出可用输出上限，已钳制为 {budget}",
+                        )
+                else:
+                    body["max_tokens"] = desired_max
+                    diagnostics.append(f"raised_anthropic_max_tokens:{max_toks}->{desired_max}")
+            body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    if thinking_on:
         if opts.temperature is not None and abs(float(opts.temperature) - 1.0) < 1e-6:
             body["temperature"] = opts.temperature
         elif opts.temperature is not None:
@@ -827,7 +898,11 @@ def _assemble_google_genai(
     diagnostics: list[str],
 ) -> dict[str, Any]:
     opts = ctx.options
-    sys_inst, contents = to_google_genai_contents(prepared_msgs, include_thought_parts=True)
+    sys_inst, contents = to_google_genai_contents(
+        prepared_msgs,
+        include_thought_parts=True,
+        handoff_policy=ctx.handoff_policy,
+    )
     gen_cfg: dict[str, Any] = {"maxOutputTokens": _effective_max_tokens(ctx)}
 
     temp = _clamp_temperature(opts.temperature, ctx.resolved, ctx.policy, diagnostics)
@@ -951,11 +1026,13 @@ def assemble_chat_request(
     capability_registry: ModelCapabilityRegistry | None = None,
     preset_registry: ProviderPresetRegistry | None = None,
     transform_registry: RequestTransformRegistry | None = None,
+    handoff_policy: HandoffPolicy | None = None,
 ) -> AssembledRequest:
     """五步统一装配管线（既用于真实 Wire 发送，也支持消费方零网络开销干跑自证）。"""
     cap_reg = capability_registry or DEFAULT_CAPABILITY_REGISTRY
     pre_reg = preset_registry or DEFAULT_PRESET_REGISTRY
     tr_reg = transform_registry or DEFAULT_TRANSFORM_REGISTRY
+    eff_handoff = handoff_policy or DEFAULT_HANDOFF_POLICY
     opts = options or ChatOptions()
 
     # 1. 网关预设与四层能力叠加解析
@@ -984,6 +1061,7 @@ def assemble_chat_request(
         stream=stream,
         api=model.api,
         policy=policy,
+        handoff_policy=eff_handoff,
     )
 
     # 2. 消息预处理 + 跨模型签名保护
@@ -993,6 +1071,7 @@ def assemble_chat_request(
         target_api=model.api,
         resolved_cap=resolved,
         diagnostics=diagnostics,
+        handoff_policy=eff_handoff,
     )
 
     # 3. 构造标准 Wire 协议请求体并执行参数治理

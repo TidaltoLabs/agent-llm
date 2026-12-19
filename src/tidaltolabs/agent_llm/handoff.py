@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from tidaltolabs.agent_llm.capabilities import DEFAULT_CAPABILITY_REGISTRY, normalize_model_name
@@ -17,20 +18,38 @@ from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.types import LlmContentBlock, LlmMessage, coerce_llm_message
 
 _VALID_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_MODALITY_LABELS: dict[str, str] = {
-    "image": "图片",
-    "audio": "音频",
-    "file": "文件",
-}
 
 
-def _format_artifact_ref_text(block: LlmContentBlock) -> str:
+@dataclass(frozen=True)
+class HandoffPolicy:
+    """跨模型上下文转换语言中性文案策略（宿主可注入本地化模板）。"""
+
+    modality_labels: Mapping[str, str] = field(
+        default_factory=lambda: {"image": "image", "audio": "audio", "file": "file"}
+    )
+    unsupported_modality_template: str = "[Attachment {label}{extra}: unsupported by current model, degraded]"
+    unsupported_modality_extra_template: str = " ({filename})"
+    artifact_ref_fallback_label: str = "unnamed artifact"
+    artifact_ref_template: str = "[Artifact reference: {label} ({kind}{uid_part}{status_part})]"
+    empty_message_placeholder: str = "(empty)"
+
+
+#: 默认语言中性跨模型转换文案策略（英文默认）
+DEFAULT_HANDOFF_POLICY = HandoffPolicy()
+
+
+def _format_artifact_ref_text(block: LlmContentBlock, policy: HandoffPolicy = DEFAULT_HANDOFF_POLICY) -> str:
     """将跨轮次的产物引用块安全降级为结构化文本摘要，避免切换供应商后静默丢失上下文。"""
-    label = block.title or block.task_uid or block.filename or "未命名产物"
+    label = block.title or block.task_uid or block.filename or policy.artifact_ref_fallback_label
     kind = block.task_type or "async_job"
     uid_part = f", uid={block.task_uid}" if block.task_uid and block.task_uid != label else ""
     status_part = f", status={block.status}" if block.status else ""
-    return f"[异步产物引用: {label} ({kind}{uid_part}{status_part})]"
+    return policy.artifact_ref_template.format(
+        label=label,
+        kind=kind,
+        uid_part=uid_part,
+        status_part=status_part,
+    )
 
 
 def _normalize_call_id(raw_id: str, mapping: dict[str, str]) -> str:
@@ -45,10 +64,17 @@ def _normalize_call_id(raw_id: str, mapping: dict[str, str]) -> str:
     return normalized
 
 
-def _degrade_modality_block(block: LlmContentBlock) -> LlmContentBlock:
-    label = _MODALITY_LABELS.get(block.type, block.type)
-    extra = f"（{block.filename}）" if block.filename else ""
-    return LlmContentBlock(type="text", text=f"[附件{label}{extra}：当前模型不支持该模态输入，已降级]")
+def _degrade_modality_block(block: LlmContentBlock, policy: HandoffPolicy = DEFAULT_HANDOFF_POLICY) -> LlmContentBlock:
+    label = policy.modality_labels.get(block.type, block.type)
+    extra = (
+        policy.unsupported_modality_extra_template.format(filename=block.filename)
+        if block.filename
+        else ""
+    )
+    return LlmContentBlock(
+        type="text",
+        text=policy.unsupported_modality_template.format(label=label, extra=extra),
+    )
 
 
 def prepare_handoff_messages(
@@ -61,14 +87,16 @@ def prepare_handoff_messages(
     unsupported_modality_policy: Literal["degrade_to_text", "drop", "raise"] = "degrade_to_text",
     thinking_policy: Literal["auto", "preserve", "strip", "as_text"] = "auto",
     normalize_tool_call_ids: bool = True,
+    handoff_policy: HandoffPolicy | None = None,
 ) -> list[LlmMessage]:
     """在跨模型 / 跨协议切换前预处理消息序列（类 pi-ai `transformMessages`）。
 
     处理三类切换兼容性问题：
-    1. **Thinking / Signature 切换保护**：同模型保留原生 `thinking`，跨模型自动剥离或转写；
+    1. **Thinking / Signature 切换保护**：同模型保留原生 `thinking` / `redacted_thinking`，跨模型自动剥离或转写；
     2. **多模态降级**：目标模型不支持 `image`/`audio`/`file` 时按策略降级占位、丢弃或报错；
     3. **Tool Call ID 规范化**：将非 `[A-Za-z0-9_-]` 或超长 ID 同步映射，确保配对不破坏。
     """
+    policy = handoff_policy or DEFAULT_HANDOFF_POLICY
     eff_modalities: frozenset[str] | None = None
     if supported_modalities is not None:
         eff_modalities = frozenset(supported_modalities)
@@ -104,6 +132,19 @@ def prepare_handoff_messages(
                 new_blocks.append(blk)
                 continue
 
+            if blk.type == "redacted_thinking":
+                if thinking_policy in ("strip", "as_text"):
+                    continue
+                if thinking_policy == "auto":
+                    if not blk.data or target_api != "anthropic-messages":
+                        continue
+                    if source_model is not None and not same_model:
+                        continue
+                elif not blk.data:
+                    continue
+                new_blocks.append(blk)
+                continue
+
             if blk.type in ("image", "audio", "file") and eff_modalities is not None and blk.type not in eff_modalities:
                 if unsupported_modality_policy == "raise":
                     raise LlmError(
@@ -113,7 +154,7 @@ def prepare_handoff_messages(
                         retryable=False,
                     )
                 if unsupported_modality_policy == "degrade_to_text":
-                    new_blocks.append(_degrade_modality_block(blk))
+                    new_blocks.append(_degrade_modality_block(blk, policy))
                 continue
 
             if normalize_tool_call_ids and blk.type in ("tool_call", "tool_result"):
@@ -124,6 +165,7 @@ def prepare_handoff_messages(
                         text=blk.text,
                         thinking=blk.thinking,
                         signature=blk.signature,
+                        data=blk.data,
                         call_id=norm_id,
                         name=blk.name,
                         arguments=blk.arguments,
@@ -134,6 +176,10 @@ def prepare_handoff_messages(
                         mime_type=blk.mime_type,
                         filename=blk.filename,
                         audio_format=blk.audio_format,
+                        task_uid=blk.task_uid,
+                        task_type=blk.task_type,
+                        title=blk.title,
+                        status=blk.status,
                     )
             new_blocks.append(blk)
 
@@ -157,8 +203,10 @@ def to_openai_completions_messages(
     non_null_assistant_content: bool = False,
     include_reasoning_content: bool = False,
     include_tool_result_name: bool = False,
+    handoff_policy: HandoffPolicy | None = None,
 ) -> list[dict[str, Any]]:
     """转换为 OpenAI Chat Completions 消息列表（支持 developer 角色、tool-loop 推理回传与多模态）。"""
+    policy = handoff_policy or DEFAULT_HANDOFF_POLICY
     out: list[dict[str, Any]] = []
     for raw in messages:
         msg = coerce_llm_message(raw)
@@ -215,7 +263,7 @@ def to_openai_completions_messages(
                         file_obj["file_url"] = b.url
                     content_parts.append({"type": "file", "file": file_obj})
             elif b.type == "artifact_ref":
-                ref_text = _format_artifact_ref_text(b)
+                ref_text = _format_artifact_ref_text(b, policy)
                 text_parts.append(ref_text)
                 content_parts.append({"type": "text", "text": ref_text})
             elif b.type == "tool_call":
@@ -250,8 +298,13 @@ def to_openai_completions_messages(
     return out
 
 
-def to_openai_responses_input(messages: Sequence[LlmMessage | Any]) -> tuple[str | None, list[dict[str, Any]]]:
+def to_openai_responses_input(
+    messages: Sequence[LlmMessage | Any],
+    *,
+    handoff_policy: HandoffPolicy | None = None,
+) -> tuple[str | None, list[dict[str, Any]]]:
     """转换为 OpenAI Responses API 的 `(instructions, input_items)`（支持多模态）。"""
+    policy = handoff_policy or DEFAULT_HANDOFF_POLICY
     instructions: list[str] = []
     items: list[dict[str, Any]] = []
     for raw in messages:
@@ -290,7 +343,7 @@ def to_openai_responses_input(messages: Sequence[LlmMessage | Any]) -> tuple[str
                 elif b.url:
                     content_items.append({"type": "input_file", "file_url": b.url})
             elif b.type == "artifact_ref":
-                content_items.append({"type": text_kind, "text": _format_artifact_ref_text(b)})
+                content_items.append({"type": text_kind, "text": _format_artifact_ref_text(b, policy)})
         if content_items:
             items.append({"role": msg.role, "content": content_items})
 
@@ -309,8 +362,10 @@ def to_anthropic_messages(
     messages: Sequence[LlmMessage | Any],
     *,
     enable_cache_control: bool = False,
+    handoff_policy: HandoffPolicy | None = None,
 ) -> tuple[list[dict[str, Any]] | str | None, list[dict[str, Any]]]:
-    """转换为 Anthropic Messages API 的 `(system, messages)`，支持 `cache_control` 断点与多模态。"""
+    """转换为 Anthropic Messages API 的 `(system, messages)`，支持缓存断点、多模态与 redacted_thinking。"""
+    policy = handoff_policy or DEFAULT_HANDOFF_POLICY
     system_texts: list[str] = []
     out: list[dict[str, Any]] = []
 
@@ -343,6 +398,9 @@ def to_anthropic_messages(
                 if b.signature:
                     blk["signature"] = b.signature
                 blocks.append(blk)
+            elif b.type == "redacted_thinking":
+                if b.data:
+                    blocks.append({"type": "redacted_thinking", "data": b.data})
             elif b.type == "text":
                 if b.text:
                     blocks.append({"type": "text", "text": b.text})
@@ -379,7 +437,9 @@ def to_anthropic_messages(
                         "source": {"type": "url", "url": b.url},
                     })
             elif b.type == "artifact_ref":
-                blocks.append({"type": "text", "text": _format_artifact_ref_text(b)})
+                blocks.append({"type": "text", "text": _format_artifact_ref_text(b, policy)})
+        if not blocks and msg.role == "assistant":
+            blocks.append({"type": "text", "text": policy.empty_message_placeholder})
         if blocks:
             if out and out[-1]["role"] == msg.role and isinstance(out[-1].get("content"), list):
                 out[-1]["content"].extend(blocks)
@@ -407,10 +467,13 @@ def to_google_genai_contents(
     messages: Sequence[LlmMessage | Any],
     *,
     include_thought_parts: bool = False,
+    handoff_policy: HandoffPolicy | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """转换为 Google Gemini `generateContent` 的 `(systemInstruction, contents)`（支持多模态与 thoughtSignature）。"""
+    """转换为 Google Gemini `generateContent` 格式（支持多模态、thoughtSignature 与 call_id 反查）。"""
+    policy = handoff_policy or DEFAULT_HANDOFF_POLICY
     system_texts: list[str] = []
     contents: list[dict[str, Any]] = []
+    call_id_to_name: dict[str, str] = {}
     for raw in messages:
         msg = coerce_llm_message(raw)
         if msg.role == "system":
@@ -431,25 +494,29 @@ def to_google_genai_contents(
                     t_part["thoughtSignature"] = b.signature
                 parts.append(t_part)
             elif b.type == "tool_call":
+                if b.call_id and b.name:
+                    call_id_to_name[b.call_id] = b.name
                 part: dict[str, Any] = {"functionCall": {"name": b.name, "args": b.arguments}}
                 sig = b.signature or sig_map.get(b.call_id)
                 if isinstance(sig, str) and sig:
                     part["thoughtSignature"] = sig
                 parts.append(part)
             elif b.type == "tool_result":
-                parts.append({
-                    "functionResponse": {
-                        "name": b.name or "tool",
-                        "response": {"content": b.content, "isError": b.is_error},
-                    }
-                })
+                fn_name = b.name or call_id_to_name.get(b.call_id) or "tool"
+                fn_resp: dict[str, Any] = {
+                    "name": fn_name,
+                    "response": {"content": b.content, "isError": b.is_error},
+                }
+                if b.call_id:
+                    fn_resp["id"] = b.call_id
+                parts.append({"functionResponse": fn_resp})
             elif b.type in ("image", "audio", "file"):
                 if b.base64:
                     parts.append({"inlineData": {"mimeType": b.mime_type, "data": b.base64}})
                 elif b.url:
                     parts.append({"fileData": {"mimeType": b.mime_type, "fileUri": b.url}})
             elif b.type == "artifact_ref":
-                parts.append({"text": _format_artifact_ref_text(b)})
+                parts.append({"text": _format_artifact_ref_text(b, policy)})
         if parts:
             if contents and contents[-1]["role"] == role:
                 contents[-1]["parts"].extend(parts)

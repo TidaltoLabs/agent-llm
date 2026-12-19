@@ -1,0 +1,315 @@
+{
+  "schema_version": 1,
+  "presets": [
+    {
+      "id": "openai",
+      "display_name": "OpenAI Official",
+      "default_api": "openai-completions",
+      "default_base_url": "https://api.openai.com/v1",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [
+        "://api\\.openai\\.com(?:/|$)"
+      ],
+      "default_compat": {
+        "supports_top_k": false
+      },
+      "models_endpoint_path": null,
+      "api_version_default": null
+    },
+    {
+      "id": "anthropic",
+      "display_name": "Anthropic Official",
+      "default_api": "anthropic-messages",
+      "default_base_url": "https://api.anthropic.com",
+      "default_auth_type": "header",
+      "default_auth_header": "x-api-key",
+      "default_query_param": "key",
+      "default_headers": {
+        "anthropic-version": "2023-06-01"
+      },
+      "url_patterns": [
+        "://api\\.anthropic\\.com(?:/|$)"
+      ],
+      "default_compat": {
+        "cache_strategy": "anthropic_cache_control",
+        "mutually_exclusive_temp_top_p": true,
+        "supports_temperature_with_thinking": false
+      },
+      "models_endpoint_path": "/v1/models",
+      "api_version_default": null
+    },
+    {
+      "id": "google",
+      "display_name": "Google Gemini API",
+      "default_api": "google-genai",
+      "default_base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "default_auth_type": "query",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [
+        "://generativelanguage\\.googleapis\\.com(?:/|$)"
+      ],
+      "default_compat": {},
+      "models_endpoint_path": "/models",
+      "api_version_default": null
+    },
+    {
+      "id": "openrouter",
+      "display_name": "OpenRouter",
+      "default_api": "openai-completions",
+      "default_base_url": "https://openrouter.ai/api/v1",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {
+        "X-Title": "TidaltoLabs Agent"
+      },
+      "url_patterns": [
+        "://openrouter\\.ai(?:/|$)"
+      ],
+      "default_compat": {
+        "thinking_control": "openrouter",
+        "reasoning_extract": "both",
+        "supports_usage_in_streaming": true
+      },
+      "models_endpoint_path": null,
+      "api_version_default": null
+    },
+    {
+      "id": "azure",
+      "display_name": "Azure OpenAI",
+      "default_api": "openai-completions",
+      "default_base_url": "",
+      "default_auth_type": "header",
+      "default_auth_header": "api-key",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [
+        "\\.openai\\.azure\\.com(?:/|$)",
+        "\\.cognitiveservices\\.azure\\.com(?:/|$)"
+      ],
+      "default_compat": {
+        "supports_top_k": false
+      },
+      "models_endpoint_path": null,
+      "api_version_default": "2024-10-21"
+    },
+    {
+      "id": "ollama",
+      "display_name": "Ollama Local",
+      "default_api": "openai-completions",
+      "default_base_url": "http://127.0.0.1:11434/v1",
+      "default_auth_type": "none",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [
+        "://(?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0):11434(?:/|$)"
+      ],
+      "default_compat": {
+        "thinking_control": "ollama",
+        "supports_usage_in_streaming": false
+      },
+      "models_endpoint_path": null,
+      "api_version_default": null
+    },
+    {
+      "id": "vllm",
+      "display_name": "vLLM OpenAI Server",
+      "default_api": "openai-completions",
+      "default_base_url": "http://127.0.0.1:8000/v1",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [],
+      "default_compat": {
+        "thinking_budget_field": "thinking_token_budget"
+      },
+      "models_endpoint_path": null,
+      "api_version_default": null
+    },
+    {
+      "id": "sglang",
+      "display_name": "SGLang OpenAI Server",
+      "default_api": "openai-completions",
+      "default_base_url": "http://127.0.0.1:30000/v1",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [],
+      "default_compat": {
+        "thinking_budget_field": "thinking_budget"
+      },
+      "models_endpoint_path": null,
+      "api_version_default": null
+    },
+    {
+      "id": "deepseek",
+      "display_name": "DeepSeek Official",
+      "default_api": "openai-completions",
+      "default_base_url": "https://api.deepseek.com/v1",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [
+        "://api\\.deepseek\\.com(?:/|$)"
+      ],
+      "default_compat": {
+        "thinking_control": "deepseek_thinking",
+        "reasoning_extract": "reasoning_content",
+        "flatten_text_content_list": true,
+        "requires_reasoning_content_in_tool_loop": true
+      },
+      "models_endpoint_path": null,
+      "api_version_default": null
+    },
+    {
+      "id": "dashscope",
+      "display_name": "Alibaba DashScope / Bailian",
+      "default_api": "openai-completions",
+      "default_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [
+        "://dashscope(?:-intl)?\\.aliyuncs\\.com(?:/|$)",
+        "://coding\\.dashscope\\.aliyuncs\\.com(?:/|$)",
+        "\\.maas\\.aliyuncs\\.com(?:/|$)"
+      ],
+      "default_compat": {
+        "thinking_control": "dashscope",
+        "thinking_budget_field": "thinking_budget",
+        "reasoning_extract": "reasoning_content",
+        "drop_cache_control": false
+      },
+      "models_endpoint_path": null,
+      "api_version_default": null
+    },
+    {
+      "id": "zhipu",
+      "display_name": "Zhipu BigModel / Z.ai",
+      "default_api": "openai-completions",
+      "default_base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [
+        "://open\\.bigmodel\\.cn(?:/|$)",
+        "://api\\.z\\.ai(?:/|$)"
+      ],
+      "default_compat": {
+        "thinking_control": "zai",
+        "max_tokens_field": "max_tokens",
+        "flatten_text_content_list": true,
+        "requires_reasoning_content_in_tool_loop": true,
+        "min_temperature": 0.01,
+        "zai_tool_stream": true
+      },
+      "models_endpoint_path": "/models",
+      "api_version_default": null
+    },
+    {
+      "id": "moonshot",
+      "display_name": "Moonshot AI / Kimi",
+      "default_api": "openai-completions",
+      "default_base_url": "https://api.moonshot.cn/v1",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [
+        "://api\\.moonshot\\.(?:cn|ai)(?:/|$)",
+        "://api\\.kimi\\.(?:com|ai)(?:/|$)"
+      ],
+      "default_compat": {
+        "thinking_control": "zai",
+        "reasoning_extract": "reasoning_content",
+        "requires_reasoning_content_in_tool_loop": true,
+        "min_temperature": 0.0
+      },
+      "models_endpoint_path": null,
+      "api_version_default": null
+    },
+    {
+      "id": "minimax",
+      "display_name": "MiniMax",
+      "default_api": "openai-completions",
+      "default_base_url": "https://api.minimaxi.com/v1",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [
+        "://api\\.minimax(?:i)?\\.(?:chat|com|cn)(?:/|$)"
+      ],
+      "default_compat": {
+        "thinking_control": "minimax",
+        "reasoning_extract": "reasoning_content",
+        "min_temperature": 0.01,
+        "drop_cache_control": false
+      },
+      "models_endpoint_path": null,
+      "api_version_default": null
+    },
+    {
+      "id": "volcengine",
+      "display_name": "Volcengine Ark / Doubao",
+      "default_api": "openai-completions",
+      "default_base_url": "https://ark.cn-beijing.volces.com/api/v3",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [
+        "://ark\\.[^/]*volces\\.com(?:/|$)"
+      ],
+      "default_compat": {
+        "thinking_control": "volcengine",
+        "reasoning_extract": "reasoning_content"
+      },
+      "models_endpoint_path": "/models",
+      "api_version_default": null
+    },
+    {
+      "id": "siliconflow",
+      "display_name": "SiliconFlow",
+      "default_api": "openai-completions",
+      "default_base_url": "https://api.siliconflow.cn/v1",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [
+        "://api\\.siliconflow\\.(?:cn|com)(?:/|$)"
+      ],
+      "default_compat": {
+        "reasoning_extract": "reasoning_content"
+      },
+      "models_endpoint_path": null,
+      "api_version_default": null
+    },
+    {
+      "id": "generic",
+      "display_name": "Generic Wire Protocol Fallback",
+      "default_api": "openai-completions",
+      "default_base_url": "",
+      "default_auth_type": "bearer",
+      "default_auth_header": "Authorization",
+      "default_query_param": "key",
+      "default_headers": {},
+      "url_patterns": [],
+      "default_compat": {},
+      "models_endpoint_path": null,
+      "api_version_default": null
+    }
+  ]
+}

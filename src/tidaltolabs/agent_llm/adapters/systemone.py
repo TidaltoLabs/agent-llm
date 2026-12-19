@@ -29,7 +29,13 @@ from tidaltolabs.agent_llm.types import (
 
 
 class SystemOneAdapter:
-    """通用 System One 结构化概率决策适配器。"""
+    """通用 System One 结构化概率决策适配器（显式注册使用，支持有界批次并发）。"""
+
+    def __init__(self, *, max_concurrency: int = 8) -> None:
+        """初始化 SystemOneAdapter；`max_concurrency` 必须为 >= 1 的整数。"""
+        if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1:
+            raise ValueError(f"SystemOneAdapter.max_concurrency 必须为 >= 1 的整数，实际：{max_concurrency!r}")
+        self._max_concurrency = max_concurrency
 
     def _endpoint(self, provider: ProviderConfig, model: ModelSpec) -> str:
         explicit = model.compat.get("endpoint_path")
@@ -246,24 +252,34 @@ class SystemOneAdapter:
 
         items = list(questions.items())
         batches = [items[i : i + max_q] for i in range(0, len(items), max_q)]
-        results = await asyncio.gather(
-            *[
-                self._run_batch(
+        raw_conc = model.compat.get("max_concurrency")
+        eff_conc = (
+            raw_conc
+            if isinstance(raw_conc, int) and not isinstance(raw_conc, bool) and raw_conc >= 1
+            else self._max_concurrency
+        )
+        # 每次调用现场创建信号量，确保跨事件循环安全复用同一适配器实例
+        sem = asyncio.Semaphore(eff_conc)
+
+        async def _run_bounded(
+            batch: list[tuple[str, DecisionQuestion]],
+        ) -> tuple[bool, dict[str, DecisionAnswer], int, str, str]:
+            async with sem:
+                return await self._run_batch(
                     client=client,
                     url=url,
                     headers=headers,
                     params=params,
                     timeout_sec=eff_timeout,
                     state=state,
-                    batch=b,
+                    batch=batch,
                     min_label_mass=eff_mass,
                     model_name=model.model_name,
                     include_model=include_model,
                     require_diagnostics=require_diag,
                 )
-                for b in batches
-            ]
-        )
+
+        results = await asyncio.gather(*[_run_bounded(b) for b in batches])
 
         merged: dict[str, DecisionAnswer] = {}
         total_in_tokens = 0
@@ -292,3 +308,22 @@ class SystemOneAdapter:
             model=resp_model,
             native_probability=True,
         )
+
+
+def register_systemone_adapter(
+    target: Any,
+    *,
+    api: str = "systemone",
+    adapter: SystemOneAdapter | None = None,
+    max_concurrency: int = 8,
+) -> SystemOneAdapter:
+    """将 SystemOneAdapter 显式注册到 `LlmRouter` 或 `WireApiRegistry` 并返回适配器实例。"""
+    inst = adapter if adapter is not None else SystemOneAdapter(max_concurrency=max_concurrency)
+    wire_reg = getattr(target, "wire_registry", None)
+    if wire_reg is not None and callable(getattr(wire_reg, "register_decision", None)):
+        wire_reg.register_decision(api, inst)
+        return inst
+    if callable(getattr(target, "register_decision", None)):
+        target.register_decision(api, inst)
+        return inst
+    raise TypeError(f"register_systemone_adapter 仅支持 LlmRouter 或 WireApiRegistry，收到：{type(target).__name__}")

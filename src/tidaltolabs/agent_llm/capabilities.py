@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from importlib.resources import files
+from pathlib import Path
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
@@ -108,12 +112,225 @@ class ResolvedCapability:
     transform_names: tuple[str, ...] = ()
 
 
+_ALLOWED_ROOT_KEYS: frozenset[str] = frozenset({"schema_version", "capabilities"})
+_ALLOWED_CAPABILITY_KEYS: frozenset[str] = frozenset(
+    {
+        "match",
+        "kind",
+        "context_window",
+        "window_source",
+        "max_output_tokens",
+        "thinking_toggle",
+        "reasoning_field",
+        "reasoning_fallback_into_content",
+        "input_modalities",
+        "supports_tools",
+        "supports_prefix_cache",
+        "known_defects",
+        "provider_preset",
+        "compat",
+        "transform_names",
+    }
+)
+_VALID_WINDOW_SOURCES: frozenset[str] = frozenset({"explicit", "measured", "probed", "typical"})
+_VALID_MATCH_KINDS: frozenset[str] = frozenset({"exact", "prefix", "wildcard"})
+_VALID_REASONING_FIELDS: frozenset[str] = frozenset({"reasoning_content", "reasoning", "both"})
+_VALID_MODALITIES: frozenset[str] = frozenset({"text", "image", "audio", "file"})
+
+#: 模型发布日期 / 快照后缀剥离规则（迭代应用，避免将 `deepseek-v3` 等主版本误剥为家族名）
+_VERSION_SUFFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"@\d{8}$"),
+    re.compile(r"-v\d+:\d+$"),
+    re.compile(r"(?<=-\d{8})-v\d+$"),
+    re.compile(r"(?<=-\d{4}-\d{2}-\d{2})-v\d+$"),
+    re.compile(r"-\d{4}-\d{2}-\d{2}$"),
+    re.compile(r"-\d{8}$"),
+    re.compile(r"-\d{2}-\d{2}$"),
+    re.compile(r"-(?:preview|exp|experimental|latest|stable|beta|alpha|rc\d*)(?:-[a-z0-9.]+)*$"),
+    re.compile(r"-(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$"),
+)
+
+
 def normalize_model_name(model_name: str | None) -> str:
     """归一化模型名称（剥离常见 `org/model` 厂商前缀、去首尾空白并转小写）。"""
     cleaned = (model_name or "").strip().lower()
     if "/" in cleaned:
         cleaned = cleaned.rsplit("/", 1)[-1].strip()
     return cleaned
+
+
+def strip_model_version_suffix(model_name: str | None) -> str:
+    """迭代剥离模型发布日期、预览与 Bedrock 版本后缀，用于窗口与能力精确行二次回退匹配。"""
+    current = normalize_model_name(model_name)
+    if not current:
+        return current
+    while True:
+        updated = current
+        for pattern in _VERSION_SUFFIX_PATTERNS:
+            candidate = pattern.sub("", updated)
+            if candidate and candidate != updated:
+                updated = candidate
+                break
+        if updated == current:
+            break
+        current = updated
+    return current
+
+
+def _is_positive_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _validate_capability_entry(entry: Any, idx: int) -> ModelCapability:
+    """严格校验单条模型能力 JSON 对象并转化为 ModelCapability。"""
+    if not isinstance(entry, Mapping):
+        raise ValueError(f"capabilities[{idx}] 必须为对象")
+    unknown = sorted(set(entry.keys()) - _ALLOWED_CAPABILITY_KEYS)
+    if unknown:
+        raise ValueError(f"capabilities[{idx}] 包含未知字段: {unknown}")
+
+    raw_match = entry.get("match")
+    if not isinstance(raw_match, str) or not raw_match.strip():
+        raise ValueError(f"capabilities[{idx}].match 必须为非空字符串")
+
+    raw_kind = entry.get("kind")
+    if not isinstance(raw_kind, str) or raw_kind not in _VALID_MATCH_KINDS:
+        raise ValueError(f"capabilities[{idx}].kind 非法: {raw_kind!r}")
+    kind: MatchKind = raw_kind  # type: ignore[assignment]
+
+    ctx_win = entry.get("context_window")
+    if ctx_win is not None and not _is_positive_int(ctx_win):
+        raise ValueError(f"capabilities[{idx}].context_window 必须为正整数（不含 bool）: {ctx_win!r}")
+
+    win_src = entry.get("window_source")
+    if win_src is not None and (not isinstance(win_src, str) or win_src not in _VALID_WINDOW_SOURCES):
+        raise ValueError(f"capabilities[{idx}].window_source 非法: {win_src!r}")
+
+    max_out = entry.get("max_output_tokens")
+    if max_out is not None and not _is_positive_int(max_out):
+        raise ValueError(f"capabilities[{idx}].max_output_tokens 必须为正整数（不含 bool）: {max_out!r}")
+
+    thinking_toggle = entry.get("thinking_toggle")
+    if thinking_toggle is not None and (
+        not isinstance(thinking_toggle, str) or thinking_toggle not in VALID_THINKING_TOGGLES
+    ):
+        raise ValueError(f"capabilities[{idx}].thinking_toggle 非法: {thinking_toggle!r}")
+
+    reasoning_field = entry.get("reasoning_field")
+    if reasoning_field is not None and (
+        not isinstance(reasoning_field, str) or reasoning_field not in _VALID_REASONING_FIELDS
+    ):
+        raise ValueError(f"capabilities[{idx}].reasoning_field 非法: {reasoning_field!r}")
+
+    for bool_key in ("reasoning_fallback_into_content", "supports_tools", "supports_prefix_cache"):
+        bval = entry.get(bool_key)
+        if bval is not None and not isinstance(bval, bool):
+            raise ValueError(f"capabilities[{idx}].{bool_key} 必须为布尔值或 null: {bval!r}")
+
+    raw_mods = entry.get("input_modalities")
+    input_modalities: frozenset[Modality] | None = None
+    if raw_mods is not None:
+        if not isinstance(raw_mods, (list, tuple, set, frozenset)):
+            raise ValueError(f"capabilities[{idx}].input_modalities 必须为数组或 null")
+        mod_set: set[Modality] = set()
+        for mod in raw_mods:
+            if not isinstance(mod, str) or mod not in _VALID_MODALITIES:
+                raise ValueError(f"capabilities[{idx}].input_modalities 包含非法模态: {mod!r}")
+            mod_set.add(mod)  # type: ignore[arg-type]
+        input_modalities = frozenset(mod_set)
+
+    raw_defects = entry.get("known_defects", ())
+    if not isinstance(raw_defects, (list, tuple)):
+        raise ValueError(f"capabilities[{idx}].known_defects 必须为字符串数组")
+    known_defects: list[str] = []
+    for d in raw_defects:
+        if not isinstance(d, str) or not d:
+            raise ValueError(f"capabilities[{idx}].known_defects 元素必须为非空字符串")
+        known_defects.append(d)
+
+    raw_preset = entry.get("provider_preset")
+    if raw_preset is not None and (not isinstance(raw_preset, str) or not raw_preset.strip()):
+        raise ValueError(f"capabilities[{idx}].provider_preset 必须为非空字符串或 null")
+
+    raw_compat = entry.get("compat")
+    if raw_compat is not None and not isinstance(raw_compat, Mapping):
+        raise ValueError(f"capabilities[{idx}].compat 必须为对象或 null")
+
+    raw_transforms = entry.get("transform_names", ())
+    if not isinstance(raw_transforms, (list, tuple)):
+        raise ValueError(f"capabilities[{idx}].transform_names 必须为字符串数组")
+    transform_names: list[str] = []
+    for t in raw_transforms:
+        if not isinstance(t, str) or not t:
+            raise ValueError(f"capabilities[{idx}].transform_names 元素必须为非空字符串")
+        transform_names.append(t)
+
+    return _normalize_row(
+        ModelCapability(
+            match=raw_match,
+            kind=kind,
+            context_window=ctx_win,
+            window_source=win_src,  # type: ignore[arg-type]
+            max_output_tokens=max_out,
+            thinking_toggle=thinking_toggle,  # type: ignore[arg-type]
+            reasoning_field=reasoning_field,  # type: ignore[arg-type]
+            reasoning_fallback_into_content=entry.get("reasoning_fallback_into_content"),
+            input_modalities=input_modalities,
+            supports_tools=entry.get("supports_tools"),
+            supports_prefix_cache=entry.get("supports_prefix_cache"),
+            known_defects=tuple(known_defects),
+            provider_preset=raw_preset,
+            compat=dict(raw_compat) if raw_compat is not None else None,
+            transform_names=tuple(transform_names),
+        )
+    )
+
+
+def load_capabilities_from_json(
+    raw: Mapping[str, Any] | str | bytes,
+    *,
+    reject_duplicates: bool = True,
+) -> tuple[ModelCapability, ...]:
+    """解析并严格校验模型能力 JSON（拒绝未知键、非法枚举/数值及重复唯一键）。"""
+    if isinstance(raw, (str, bytes)):
+        try:
+            parsed: Any = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"模型能力 JSON 解析失败: {exc}") from exc
+    else:
+        parsed = raw
+
+    if not isinstance(parsed, Mapping):
+        raise ValueError("模型能力 JSON 根节点必须为对象")
+    unknown_root = sorted(set(parsed.keys()) - _ALLOWED_ROOT_KEYS)
+    if unknown_root:
+        raise ValueError(f"模型能力 JSON 根节点包含未知字段: {unknown_root}")
+
+    version = parsed.get("schema_version")
+    if isinstance(version, bool) or version != 1:
+        raise ValueError(f"不支持的模型能力 schema_version: {version!r}，当前仅支持 1")
+
+    raw_items = parsed.get("capabilities")
+    if not isinstance(raw_items, list):
+        raise ValueError("模型能力 JSON 的 capabilities 字段必须为数组")
+
+    seen_keys: set[tuple[str | None, MatchKind, str]] = set()
+    rows: list[ModelCapability] = []
+    for idx, entry in enumerate(raw_items):
+        row = _validate_capability_entry(entry, idx)
+        key = (row.provider_preset, row.kind, row.match)
+        if reject_duplicates and key in seen_keys:
+            raise ValueError(f"模型能力 JSON 包含重复键: {key!r}")
+        seen_keys.add(key)
+        rows.append(row)
+    return tuple(rows)
+
+
+def load_capabilities_file(path: str | Path, *, reject_duplicates: bool = True) -> tuple[ModelCapability, ...]:
+    """从指定路径读取并严格校验模型能力 JSON 文件。"""
+    target = Path(path)
+    text = target.read_text(encoding="utf-8")
+    return load_capabilities_from_json(text, reject_duplicates=reject_duplicates)
 
 
 def _normalize_row(r: ModelCapability) -> ModelCapability:
@@ -138,547 +355,15 @@ def _normalize_row(r: ModelCapability) -> ModelCapability:
     )
 
 
-#: 内置公开模型家族、主流型号及网关组合特化能力表（严守 C21：qwen 通用坚守 reasoning_content）。
-DEFAULT_MODEL_CAPABILITIES: tuple[ModelCapability, ...] = (
-    # ---- 1. 国际主流模型家族前缀 ----
-    ModelCapability(
-        match="deepseek",
-        kind="prefix",
-        thinking_toggle="deepseek_thinking",
-        reasoning_field="reasoning_content",
-        reasoning_fallback_into_content=True,
-        input_modalities=frozenset({"text"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-        compat={
-            "flatten_text_content_list": True,
-            "requires_reasoning_content_in_tool_loop": True,
-        },
-    ),
-    ModelCapability(
-        match="qwen",
-        kind="prefix",
-        thinking_toggle="qwen_chat_template",
-        reasoning_field="reasoning_content",
-        reasoning_fallback_into_content=False,
-        input_modalities=frozenset({"text"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-    ),
-    ModelCapability(
-        match="qwq",
-        kind="prefix",
-        thinking_toggle="qwen_chat_template",
-        reasoning_field="reasoning_content",
-        reasoning_fallback_into_content=False,
-        input_modalities=frozenset({"text"}),
-        supports_tools=True,
-    ),
-    ModelCapability(
-        match="claude",
-        kind="prefix",
-        thinking_toggle="anthropic_budget",
-        reasoning_field="both",
-        reasoning_fallback_into_content=False,
-        input_modalities=frozenset({"text", "image", "file"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-        compat={
-            "cache_strategy": "anthropic_cache_control",
-            "mutually_exclusive_temp_top_p": True,
-            "supports_temperature_with_thinking": False,
-        },
-    ),
-    ModelCapability(
-        match="gemini",
-        kind="prefix",
-        thinking_toggle="gemini_budget",
-        reasoning_field="both",
-        reasoning_fallback_into_content=False,
-        input_modalities=frozenset({"text", "image", "audio", "file"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-    ),
-    ModelCapability(
-        match="gpt-4o",
-        kind="prefix",
-        thinking_toggle="none",
-        input_modalities=frozenset({"text", "image"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-    ),
-    ModelCapability(
-        match="gpt-4.1",
-        kind="prefix",
-        thinking_toggle="none",
-        input_modalities=frozenset({"text", "image", "file"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-    ),
-    ModelCapability(
-        match="gpt-5",
-        kind="prefix",
-        thinking_toggle="openai_effort",
-        input_modalities=frozenset({"text", "image", "file"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-        compat={
-            "max_tokens_field": "max_completion_tokens",
-            "supports_developer_role": True,
-            "supports_top_k": False,
-            "supports_temperature_with_thinking": False,
-        },
-    ),
-    ModelCapability(
-        match="o1",
-        kind="prefix",
-        thinking_toggle="openai_effort",
-        input_modalities=frozenset({"text", "image"}),
-        supports_tools=True,
-        compat={
-            "max_tokens_field": "max_completion_tokens",
-            "supports_developer_role": True,
-            "supports_top_k": False,
-            "supports_temperature_with_thinking": False,
-            "supports_presence_penalty": False,
-        },
-    ),
-    ModelCapability(
-        match="o3",
-        kind="prefix",
-        thinking_toggle="openai_effort",
-        input_modalities=frozenset({"text", "image", "file"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-        compat={
-            "max_tokens_field": "max_completion_tokens",
-            "supports_developer_role": True,
-            "supports_top_k": False,
-            "supports_temperature_with_thinking": False,
-            "supports_presence_penalty": False,
-        },
-    ),
-    ModelCapability(
-        match="o4",
-        kind="prefix",
-        thinking_toggle="openai_effort",
-        input_modalities=frozenset({"text", "image", "file"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-        compat={
-            "max_tokens_field": "max_completion_tokens",
-            "supports_developer_role": True,
-            "supports_top_k": False,
-            "supports_temperature_with_thinking": False,
-            "supports_presence_penalty": False,
-        },
-    ),
-    # ---- 2. 国内主流模型家族前缀 ----
-    ModelCapability(
-        match="glm",
-        kind="prefix",
-        thinking_toggle="zai",
-        reasoning_field="reasoning_content",
-        reasoning_fallback_into_content=False,
-        input_modalities=frozenset({"text"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-        compat={
-            "max_tokens_field": "max_tokens",
-            "flatten_text_content_list": True,
-            "requires_reasoning_content_in_tool_loop": True,
-            "min_temperature": 0.01,
-            "zai_tool_stream": True,
-        },
-        transform_names=("glm_disable_thinking_fallback",),
-    ),
-    ModelCapability(
-        match="kimi",
-        kind="prefix",
-        thinking_toggle="zai",
-        reasoning_field="reasoning_content",
-        reasoning_fallback_into_content=False,
-        input_modalities=frozenset({"text"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-        compat={
-            "flatten_text_content_list": True,
-            "requires_reasoning_content_in_tool_loop": True,
-        },
-        transform_names=("kimi_named_tool_choice",),
-    ),
-    ModelCapability(
-        match="moonshot",
-        kind="prefix",
-        thinking_toggle="none",
-        reasoning_field="reasoning_content",
-        input_modalities=frozenset({"text"}),
-        supports_tools=True,
-        compat={"flatten_text_content_list": True},
-    ),
-    ModelCapability(
-        match="minimax",
-        kind="prefix",
-        thinking_toggle="minimax",
-        reasoning_field="reasoning_content",
-        input_modalities=frozenset({"text"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-        compat={
-            "min_temperature": 0.01,
-            "drop_cache_control": False,
-        },
-    ),
-    ModelCapability(
-        match="doubao",
-        kind="prefix",
-        thinking_toggle="volcengine",
-        reasoning_field="reasoning_content",
-        input_modalities=frozenset({"text"}),
-        supports_tools=True,
-        supports_prefix_cache=True,
-    ),
-    # ---- 3. 多模态子家族前缀 ----
-    ModelCapability(
-        match="qwen-vl",
-        kind="prefix",
-        input_modalities=frozenset({"text", "image"}),
-    ),
-    ModelCapability(
-        match="qwen2.5-vl",
-        kind="prefix",
-        input_modalities=frozenset({"text", "image"}),
-    ),
-    ModelCapability(
-        match="qwen3-vl",
-        kind="prefix",
-        input_modalities=frozenset({"text", "image"}),
-    ),
-    ModelCapability(
-        match="glm-4.6v",
-        kind="prefix",
-        input_modalities=frozenset({"text", "image", "file"}),
-        compat={"flatten_text_content_list": False},
-    ),
-    ModelCapability(
-        match="glm-4v",
-        kind="prefix",
-        input_modalities=frozenset({"text", "image"}),
-        compat={"flatten_text_content_list": False},
-    ),
-    ModelCapability(
-        match="kimi-k2.5",
-        kind="prefix",
-        input_modalities=frozenset({"text", "image", "file"}),
-        compat={"flatten_text_content_list": False},
-    ),
-    # ---- 4. 公开典型型号精确行（精确窗口上限） ----
-    ModelCapability(
-        match="deepseek-chat",
-        kind="exact",
-        context_window=128_000,
-        max_output_tokens=8_192,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="deepseek-reasoner",
-        kind="exact",
-        context_window=128_000,
-        max_output_tokens=64_000,
-        window_source="typical",
-        known_defects=("answer_in_reasoning",),
-    ),
-    ModelCapability(
-        match="deepseek-v3",
-        kind="exact",
-        context_window=128_000,
-        max_output_tokens=8_192,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="deepseek-r1",
-        kind="exact",
-        context_window=128_000,
-        max_output_tokens=64_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="qwen2.5-32b",
-        kind="exact",
-        context_window=32_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="qwen2.5-72b",
-        kind="exact",
-        context_window=128_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="qwen3-32b",
-        kind="exact",
-        context_window=128_000,
-        max_output_tokens=16_384,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="qwen3-235b-a22b",
-        kind="exact",
-        context_window=128_000,
-        max_output_tokens=16_384,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="qwen-max",
-        kind="exact",
-        context_window=32_000,
-        max_output_tokens=8_192,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="qwen-plus",
-        kind="exact",
-        context_window=128_000,
-        max_output_tokens=16_384,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="qwen-turbo",
-        kind="exact",
-        context_window=1_000_000,
-        max_output_tokens=16_384,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="glm-4.5",
-        kind="exact",
-        context_window=128_000,
-        max_output_tokens=16_384,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="glm-4.7",
-        kind="exact",
-        context_window=200_000,
-        max_output_tokens=64_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="glm-5",
-        kind="exact",
-        context_window=200_000,
-        max_output_tokens=64_000,
-        window_source="typical",
-        known_defects=("thinking_cannot_disable",),
-    ),
-    ModelCapability(
-        match="kimi-k2",
-        kind="exact",
-        context_window=128_000,
-        max_output_tokens=16_384,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="kimi-k2-thinking",
-        kind="exact",
-        context_window=256_000,
-        max_output_tokens=64_000,
-        window_source="typical",
-        known_defects=("thinking_always_on",),
-    ),
-    ModelCapability(
-        match="kimi-k2.5",
-        kind="exact",
-        context_window=256_000,
-        max_output_tokens=64_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="minimax-m2",
-        kind="exact",
-        context_window=200_000,
-        max_output_tokens=32_768,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="minimax-m2.5",
-        kind="exact",
-        context_window=200_000,
-        max_output_tokens=32_768,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="doubao-seed-1-6",
-        kind="exact",
-        context_window=256_000,
-        max_output_tokens=32_768,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="gpt-4o",
-        kind="exact",
-        context_window=128_000,
-        max_output_tokens=16_384,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="gpt-4o-mini",
-        kind="exact",
-        context_window=128_000,
-        max_output_tokens=16_384,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="gpt-4.1",
-        kind="exact",
-        context_window=1_000_000,
-        max_output_tokens=32_768,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="gpt-5",
-        kind="exact",
-        context_window=400_000,
-        max_output_tokens=128_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="o3",
-        kind="exact",
-        context_window=200_000,
-        max_output_tokens=100_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="o4-mini",
-        kind="exact",
-        context_window=200_000,
-        max_output_tokens=100_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="claude-3-7-sonnet",
-        kind="exact",
-        context_window=200_000,
-        max_output_tokens=64_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="claude-sonnet-4-5",
-        kind="exact",
-        context_window=200_000,
-        max_output_tokens=64_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="claude-opus-4-5",
-        kind="exact",
-        context_window=200_000,
-        max_output_tokens=64_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="claude-opus-4-6",
-        kind="exact",
-        context_window=200_000,
-        max_output_tokens=128_000,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="gemini-2.5-pro",
-        kind="exact",
-        context_window=1_000_000,
-        max_output_tokens=65_536,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="gemini-2.5-flash",
-        kind="exact",
-        context_window=1_000_000,
-        max_output_tokens=65_536,
-        window_source="typical",
-    ),
-    ModelCapability(
-        match="gemini-3-pro",
-        kind="exact",
-        context_window=1_000_000,
-        max_output_tokens=65_536,
-        window_source="typical",
-        compat={"uses_thinking_level": True},
-    ),
-    ModelCapability(
-        match="gemini-3-flash",
-        kind="exact",
-        context_window=1_000_000,
-        max_output_tokens=65_536,
-        window_source="typical",
-        compat={"uses_thinking_level": True},
-    ),
-    # ---- 5. 网关 × 模型组合特化与网关通配行（第 3 层叠加） ----
-    ModelCapability(
-        match="qwen",
-        kind="prefix",
-        provider_preset="dashscope",
-        thinking_toggle="dashscope",
-        reasoning_field="reasoning_content",
-        compat={
-            "thinking_control": "dashscope",
-            "thinking_budget_field": "thinking_budget",
-            "drop_cache_control": False,
-        },
-    ),
-    ModelCapability(
-        match="qwen",
-        kind="prefix",
-        provider_preset="vllm",
-        thinking_toggle="qwen_chat_template",
-        reasoning_field="reasoning_content",
-        compat={
-            "thinking_control": "qwen_chat_template",
-            "thinking_budget_field": "thinking_token_budget",
-        },
-    ),
-    ModelCapability(
-        match="qwen",
-        kind="prefix",
-        provider_preset="sglang",
-        thinking_toggle="qwen_chat_template",
-        reasoning_field="reasoning_content",
-        compat={
-            "thinking_control": "qwen_chat_template",
-            "thinking_budget_field": "thinking_budget",
-        },
-    ),
-    ModelCapability(
-        match="*",
-        kind="wildcard",
-        provider_preset="openrouter",
-        thinking_toggle="openrouter",
-        reasoning_field="both",
-        compat={"thinking_control": "openrouter"},
-    ),
-    ModelCapability(
-        match="*",
-        kind="wildcard",
-        provider_preset="azure",
-        transform_names=("azure_deployment_url",),
-        compat={"supports_top_k": False},
-    ),
-    ModelCapability(
-        match="*",
-        kind="wildcard",
-        provider_preset="openai",
-        compat={"supports_top_k": False},
-    ),
-    ModelCapability(
-        match="*",
-        kind="wildcard",
-        provider_preset="ollama",
-        thinking_toggle="ollama",
-        compat={"thinking_control": "ollama", "supports_usage_in_streaming": False},
-    ),
-)
+def _load_builtin_capabilities() -> tuple[ModelCapability, ...]:
+    raw_text = (
+        files("tidaltolabs.agent_llm").joinpath("data").joinpath("capabilities.json").read_text(encoding="utf-8")
+    )
+    return load_capabilities_from_json(raw_text, reject_duplicates=True)
 
+
+#: 内置公开模型家族、主流型号及网关组合特化能力表（自 `data/capabilities.json` 加载；严守 C21）。
+DEFAULT_MODEL_CAPABILITIES: tuple[ModelCapability, ...] = _load_builtin_capabilities()
 
 class ModelCapabilityRegistry:
     """可扩展的唯一模型画像真相源（4 层叠加：协议基线 < 通用模型 < 网关×模型特化 < ModelSpec）。"""
@@ -707,6 +392,15 @@ class ModelCapabilityRegistry:
             clone.register(row)
         return clone
 
+    def with_override_file(self, path: str | Path) -> ModelCapabilityRegistry:
+        """基于当前注册表加载外部 JSON 覆写文件并派生新实例（不修改原实例）。"""
+        return self.with_overrides(load_capabilities_file(path, reject_duplicates=True))
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> ModelCapabilityRegistry:
+        """从外部 JSON 文件构建独立的模型能力注册表。"""
+        return cls(load_capabilities_file(path, reject_duplicates=True))
+
     def resolve(
         self,
         model_name: str | None,
@@ -720,10 +414,16 @@ class ModelCapabilityRegistry:
     ) -> ResolvedCapability:
         """按四层确定性顺序解析模型能力与兼容开关。"""
         name = normalize_model_name(model_name)
+        base_name = strip_model_version_suffix(name)
         eff_preset = provider_preset.strip().lower() if provider_preset else "generic"
 
-        # 通用模型匹配链（provider_preset is None）：exact > longer prefix
-        gen_exact = [r for r in self._rows if r.provider_preset is None and r.kind == "exact" and r.match == name]
+        # 通用模型匹配链（provider_preset is None）：exact_raw > exact_base > longer prefix
+        gen_exact_raw = [r for r in self._rows if r.provider_preset is None and r.kind == "exact" and r.match == name]
+        gen_exact_base = (
+            [r for r in self._rows if r.provider_preset is None and r.kind == "exact" and r.match == base_name]
+            if base_name != name
+            else []
+        )
         gen_prefixes = sorted(
             (
                 r
@@ -733,14 +433,23 @@ class ModelCapabilityRegistry:
             key=lambda r: len(r.match),
             reverse=True,
         )
-        gen_chain = [*gen_exact, *gen_prefixes]
+        gen_chain = [*gen_exact_raw, *gen_exact_base, *gen_prefixes]
 
-        # 网关×模型特化匹配链（provider_preset == eff_preset）：exact > longer prefix > wildcard
+        # 网关×模型特化匹配链（provider_preset == eff_preset）：exact_raw > exact_base > longer prefix > wildcard
         preset_chain: list[ModelCapability] = []
         if eff_preset:
-            p_exact = [
+            p_exact_raw = [
                 r for r in self._rows if r.provider_preset == eff_preset and r.kind == "exact" and r.match == name
             ]
+            p_exact_base = (
+                [
+                    r
+                    for r in self._rows
+                    if r.provider_preset == eff_preset and r.kind == "exact" and r.match == base_name
+                ]
+                if base_name != name
+                else []
+            )
             p_prefixes = sorted(
                 (
                     r
@@ -754,7 +463,7 @@ class ModelCapabilityRegistry:
                 reverse=True,
             )
             p_wild = [r for r in self._rows if r.provider_preset == eff_preset and r.kind == "wildcard"]
-            preset_chain = [*p_exact, *p_prefixes, *p_wild]
+            preset_chain = [*p_exact_raw, *p_exact_base, *p_prefixes, *p_wild]
 
         # 从高到低挑选属性（网关特化优先于通用模型）
         attr_chain = [*preset_chain, *gen_chain]
@@ -902,16 +611,29 @@ class ModelCapabilityRegistry:
         return self.resolve(model_name).context_window
 
     def has_window_row(self, model_name: str | None) -> bool:
-        """判断指定模型是否已登记精确上下文窗口。"""
+        """判断指定模型（含剥离日期/预览后缀后的基名）是否已登记精确上下文窗口。"""
         name = normalize_model_name(model_name)
+        base_name = strip_model_version_suffix(name)
+        candidates = {name, base_name}
         return any(
-            r.kind == "exact" and r.context_window is not None and r.match == name
+            r.kind == "exact" and r.context_window is not None and r.match in candidates
             for r in self._rows
         )
 
-    def thinking_extra_body(self, model_name: str | None, enabled: bool) -> dict[str, Any]:
+    def thinking_extra_body(
+        self,
+        model_name: str | None,
+        enabled: bool,
+        *,
+        provider_preset: str | None = None,
+        preset_compat: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """将思考开关语义翻译为 OpenAI 兼容网关的私有请求体字段；未知家族返回空字典不瞎猜。"""
-        toggle = self.resolve(model_name).thinking_toggle
+        toggle = self.resolve(
+            model_name,
+            provider_preset=provider_preset,
+            preset_compat=preset_compat,
+        ).thinking_toggle
         if toggle in ("deepseek_thinking", "zai"):
             return {"thinking": {"type": "enabled" if enabled else "disabled"}}
         if toggle == "qwen_chat_template":
@@ -973,6 +695,17 @@ def has_window_row(model_name: str | None) -> bool:
     return DEFAULT_CAPABILITY_REGISTRY.has_window_row(model_name)
 
 
-def thinking_extra_body(model_name: str | None, enabled: bool) -> dict[str, Any]:
+def thinking_extra_body(
+    model_name: str | None,
+    enabled: bool,
+    *,
+    provider_preset: str | None = None,
+    preset_compat: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """使用全局默认注册表生成思考开关私有参数。"""
-    return DEFAULT_CAPABILITY_REGISTRY.thinking_extra_body(model_name, enabled)
+    return DEFAULT_CAPABILITY_REGISTRY.thinking_extra_body(
+        model_name,
+        enabled,
+        provider_preset=provider_preset,
+        preset_compat=preset_compat,
+    )

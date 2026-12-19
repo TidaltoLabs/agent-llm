@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import math
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
 import httpx
@@ -35,14 +37,24 @@ def build_request_headers(provider: ProviderConfig, *, extra: Mapping[str, str] 
 
 
 def _parse_retry_after(response: httpx.Response) -> float | None:
-    """解析上游 Retry-After 响应头（仅支持非负数值秒数）。"""
+    """解析上游 Retry-After 响应头（同时支持非负秒数与 RFC 7231 HTTP-date）。"""
     raw = response.headers.get("Retry-After") or response.headers.get("retry-after")
     if not raw:
         return None
-    try:
-        val = float(raw.strip())
-    except ValueError:
+    text = raw.strip()
+    if not text:
         return None
+    try:
+        val = float(text)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta) if math.isfinite(delta) else None
     if math.isfinite(val) and val >= 0:
         return val
     return None
@@ -95,19 +107,72 @@ _RETRYABLE_INLINE_CODES: frozenset[str] = frozenset({
     "INTERNAL",
     "DEADLINE_EXCEEDED",
     "RATE_LIMIT_EXCEEDED",
+    "RATE_LIMIT_ERROR",
     "SERVER_ERROR",
+    "API_ERROR",
     "OVERLOADED",
     "OVERLOADED_ERROR",
 })
 _NON_RETRYABLE_INLINE_CODES: frozenset[str] = frozenset({
     "INVALID_ARGUMENT",
     "INVALID_REQUEST_ERROR",
+    "BAD_REQUEST",
+    "FAILED_PRECONDITION",
     "PERMISSION_DENIED",
+    "PERMISSION_ERROR",
     "UNAUTHENTICATED",
+    "AUTHENTICATION_ERROR",
+    "INVALID_API_KEY",
+    "INSUFFICIENT_QUOTA",
+    "BILLING_HARD_LIMIT_REACHED",
     "NOT_FOUND",
+    "NOT_FOUND_ERROR",
+    "MODEL_NOT_FOUND",
+    "REQUEST_TOO_LARGE",
     "CONTEXT_LENGTH_EXCEEDED",
     "CONTENT_FILTER",
 })
+
+_INLINE_CODE_TO_STATUS: dict[str, int] = {
+    "RESOURCE_EXHAUSTED": 429,
+    "RATE_LIMIT_EXCEEDED": 429,
+    "RATE_LIMIT_ERROR": 429,
+    "INSUFFICIENT_QUOTA": 402,
+    "BILLING_HARD_LIMIT_REACHED": 402,
+    "AUTHENTICATION_ERROR": 401,
+    "INVALID_API_KEY": 401,
+    "UNAUTHENTICATED": 401,
+    "PERMISSION_ERROR": 403,
+    "PERMISSION_DENIED": 403,
+    "MODEL_NOT_FOUND": 404,
+    "NOT_FOUND": 404,
+    "NOT_FOUND_ERROR": 404,
+    "REQUEST_TOO_LARGE": 413,
+    "INVALID_REQUEST_ERROR": 400,
+    "INVALID_ARGUMENT": 400,
+    "BAD_REQUEST": 400,
+    "FAILED_PRECONDITION": 400,
+    "CONTEXT_LENGTH_EXCEEDED": 400,
+    "CONTENT_FILTER": 400,
+    "OVERLOADED": 503,
+    "OVERLOADED_ERROR": 503,
+    "UNAVAILABLE": 503,
+    "DEADLINE_EXCEEDED": 504,
+    "INTERNAL": 500,
+    "SERVER_ERROR": 500,
+    "API_ERROR": 502,
+}
+
+
+def _parse_explicit_http_status(val: Any) -> int | None:
+    """从错误码/状态字段提取合法 400..599 ASCII 整数状态码，避免 Unicode 数字如 `²` 触发 ValueError。"""
+    if isinstance(val, int) and not isinstance(val, bool) and 400 <= val < 600:
+        return val
+    if isinstance(val, str) and val.isascii() and val.isdigit():
+        num = int(val)
+        if 400 <= num < 600:
+            return num
+    return None
 
 
 def raise_for_inline_error(payload: Mapping[str, Any], provider_id: str, api_name: str) -> None:
@@ -123,26 +188,39 @@ def raise_for_inline_error(payload: Mapping[str, Any], provider_id: str, api_nam
             raw_err.get("message")
             or f"供应商 {provider_id}（{api_name}）返回内联错误: {raw_code or raw_status or 'unknown'}"
         )
-        status_code: int = 502
-        if isinstance(raw_code, int) and not isinstance(raw_code, bool) and 400 <= raw_code < 600:
-            status_code = raw_code
-        elif isinstance(raw_code, str) and raw_code.isdigit() and 400 <= int(raw_code) < 600:
-            status_code = int(raw_code)
-        elif isinstance(raw_type, str) and raw_type.lower() in {"invalid_request_error", "authentication_error"}:
-            status_code = 400 if raw_type.lower() == "invalid_request_error" else 401
+        explicit_status = _parse_explicit_http_status(raw_code)
+        if explicit_status is None:
+            explicit_status = _parse_explicit_http_status(raw_status)
+
         code_upper = str(raw_code or raw_status or raw_type or "").strip().upper()
-        if code_upper in _NON_RETRYABLE_INLINE_CODES or (400 <= status_code < 500 and status_code not in (408, 429)):
+        type_upper = str(raw_type or "").strip().upper()
+        status_upper = str(raw_status or "").strip().upper()
+        # 若网关未给出数字 HTTP 码，依据标准错误码/类型映射合理状态码
+        if explicit_status is None:
+            for candidate in (code_upper, type_upper, status_upper):
+                if candidate in _INLINE_CODE_TO_STATUS:
+                    explicit_status = _INLINE_CODE_TO_STATUS[candidate]
+                    break
+        status_code = explicit_status if explicit_status is not None else 502
+
+        known_codes = {code_upper, type_upper, status_upper} - {""}
+        if known_codes & _NON_RETRYABLE_INLINE_CODES or (
+            explicit_status is not None and 400 <= explicit_status < 500 and explicit_status not in (408, 429)
+        ):
             retryable = False
+        elif (
+            (explicit_status is not None and explicit_status in _RETRYABLE_INLINE_STATUSES)
+            or bool(known_codes & _RETRYABLE_INLINE_CODES)
+        ):
+            retryable = True
         else:
-            retryable = status_code in _RETRYABLE_INLINE_STATUSES or code_upper in _RETRYABLE_INLINE_CODES or True
-        if code_upper == "RESOURCE_EXHAUSTED" and status_code == 502:
-            status_code = 429
+            retryable = False
         err_code = str(raw_code or raw_status or raw_type or "UPSTREAM_INLINE_ERROR")
     else:
         err_code = "UPSTREAM_INLINE_ERROR"
         err_msg = str(raw_err)
         status_code = 502
-        retryable = True
+        retryable = False
     raise LlmError(err_code, err_msg, status_code=status_code, retryable=retryable)
 
 

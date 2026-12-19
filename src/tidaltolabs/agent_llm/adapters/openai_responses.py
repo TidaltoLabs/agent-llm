@@ -14,6 +14,7 @@ from tidaltolabs.agent_llm.adapters.base import (
     parse_json_object,
     raise_for_http_error,
     raise_for_http_error_async,
+    raise_for_inline_error,
 )
 from tidaltolabs.agent_llm.assembly import (
     DEFAULT_TRANSFORM_REGISTRY,
@@ -112,7 +113,26 @@ class OpenAiResponsesAdapter:
         )
         usage = TokenUsage()
         tool_calls: list[ToolCall] = []
+        pending_calls: dict[str, dict[str, str]] = {}
+        call_id_to_item_id: dict[str, str] = {}
+        completed_item_ids: set[str] = set()
+        completed_call_ids: set[str] = set()
         finish_reason_override: str | None = None
+
+        def _resolve_pending_key(raw_item_id: str, raw_call_id: str) -> str:
+            if raw_item_id and raw_item_id in pending_calls:
+                return raw_item_id
+            if raw_call_id and raw_call_id in call_id_to_item_id:
+                mapped = call_id_to_item_id[raw_call_id]
+                if mapped in pending_calls:
+                    return mapped
+            if raw_call_id and raw_call_id in pending_calls:
+                return raw_call_id
+            if raw_item_id:
+                return raw_item_id
+            if raw_call_id:
+                return raw_call_id
+            return f"pending_{len(pending_calls)}"
 
         with map_httpx_errors(provider.id, model.id, stream=True):
             async with client.stream(
@@ -124,7 +144,7 @@ class OpenAiResponsesAdapter:
                 timeout=provider.timeout_ms / 1000.0,
             ) as resp:
                 await raise_for_http_error_async(resp, provider.id, model.api)
-                async for ev_name, payload in iter_sse_events(resp):
+                async for ev_name, payload in iter_sse_events(resp, strict_json=True):
                     if payload.get("_done"):
                         break
                     etype = str(payload.get("type") or ev_name)
@@ -136,19 +156,113 @@ class OpenAiResponsesAdapter:
                         delta = str(payload.get("delta") or "")
                         if delta:
                             yield ChatStreamChunk(kind="thinking_delta", delta=delta)
+                    elif etype == "response.output_item.added":
+                        item = payload.get("item") or {}
+                        if isinstance(item, dict) and item.get("type") == "function_call":
+                            raw_item_id = str(item.get("id") or payload.get("item_id") or "")
+                            raw_call_id = str(item.get("call_id") or "")
+                            item_id = raw_item_id or raw_call_id
+                            call_id = raw_call_id or item_id
+                            if item_id:
+                                # 若先收到仅带 call_id 的 delta，则将其参数合并迁移至 item_id 槽位
+                                orphan = (
+                                    pending_calls.pop(call_id, None)
+                                    if call_id and call_id != item_id
+                                    else None
+                                )
+                                existing = pending_calls.get(item_id)
+                                init_args = str(item.get("arguments") or "")
+                                if orphan and orphan.get("arguments"):
+                                    init_args = init_args or orphan["arguments"]
+                                elif existing and existing.get("arguments"):
+                                    init_args = init_args or existing["arguments"]
+                                pending_calls[item_id] = {
+                                    "call_id": call_id,
+                                    "name": str(
+                                        item.get("name")
+                                        or (orphan["name"] if orphan else "")
+                                        or (existing["name"] if existing else "")
+                                    ),
+                                    "arguments": init_args,
+                                }
+                                if call_id:
+                                    call_id_to_item_id[call_id] = item_id
+                    elif etype == "response.function_call_arguments.delta":
+                        raw_item_id = str(payload.get("item_id") or "")
+                        raw_call_id = str(payload.get("call_id") or "")
+                        slot_key = _resolve_pending_key(raw_item_id, raw_call_id)
+                        delta_str = str(payload.get("delta") or "")
+                        slot = pending_calls.setdefault(
+                            slot_key,
+                            {"call_id": raw_call_id or raw_item_id, "name": "", "arguments": ""},
+                        )
+                        if raw_call_id:
+                            call_id_to_item_id[raw_call_id] = slot_key
+                            if not slot["call_id"]:
+                                slot["call_id"] = raw_call_id
+                        slot["arguments"] += delta_str
+                        if delta_str:
+                            yield ChatStreamChunk(
+                                kind="tool_call_delta",
+                                delta=delta_str,
+                                tool_calls=(
+                                    ToolCall(
+                                        id=slot["call_id"] or slot_key,
+                                        name=slot["name"],
+                                        arguments={},
+                                        raw_arguments=delta_str,
+                                    ),
+                                ),
+                            )
+                    elif etype == "response.function_call_arguments.done":
+                        raw_item_id = str(payload.get("item_id") or "")
+                        raw_call_id = str(payload.get("call_id") or "")
+                        slot_key = _resolve_pending_key(raw_item_id, raw_call_id)
+                        arg_slot = pending_calls.setdefault(
+                            slot_key,
+                            {"call_id": raw_call_id or raw_item_id, "name": "", "arguments": ""},
+                        )
+                        if raw_call_id:
+                            call_id_to_item_id[raw_call_id] = slot_key
+                            if not arg_slot["call_id"]:
+                                arg_slot["call_id"] = raw_call_id
+                        if payload.get("arguments") is not None:
+                            arg_slot["arguments"] = str(payload["arguments"])
+                        if payload.get("name"):
+                            arg_slot["name"] = str(payload["name"])
                     elif etype == "response.output_item.done":
                         item = payload.get("item") or {}
-                        if item.get("type") == "function_call":
-                            raw_args = str(item.get("arguments") or "")
-                            parsed_args = _safe_json_dict(raw_args)
+                        if isinstance(item, dict) and item.get("type") == "function_call":
+                            raw_item_id = str(item.get("id") or payload.get("item_id") or "")
+                            raw_call_id = str(item.get("call_id") or "")
+                            slot_key = _resolve_pending_key(raw_item_id, raw_call_id)
+                            done_slot = pending_calls.pop(slot_key, None)
+                            if raw_call_id and raw_call_id != slot_key:
+                                extra_slot = pending_calls.pop(raw_call_id, None)
+                                if done_slot is None:
+                                    done_slot = extra_slot
+                            call_id = str(
+                                raw_call_id or (done_slot["call_id"] if done_slot else "") or raw_item_id or slot_key
+                            )
+                            fn_name = str(item.get("name") or (done_slot["name"] if done_slot else ""))
+                            raw_args = str(
+                                item.get("arguments")
+                                if item.get("arguments") not in (None, "")
+                                else (done_slot["arguments"] if done_slot else "")
+                            )
                             tool_calls.append(
                                 ToolCall(
-                                    id=str(item.get("call_id") or item.get("id") or ""),
-                                    name=str(item.get("name") or ""),
-                                    arguments=parsed_args,
+                                    id=call_id,
+                                    name=fn_name,
+                                    arguments=_safe_json_dict(raw_args),
                                     raw_arguments=raw_args,
                                 )
                             )
+                            if raw_item_id:
+                                completed_item_ids.add(raw_item_id)
+                            if call_id:
+                                completed_call_ids.add(call_id)
+                                call_id_to_item_id.pop(call_id, None)
                     elif etype in ("response.completed", "response.incomplete"):
                         resp_obj = payload.get("response") or {}
                         usage = self._extract_usage(resp_obj.get("usage"))
@@ -160,21 +274,45 @@ class OpenAiResponsesAdapter:
                             )
                     elif etype in ("response.failed", "error"):
                         resp_obj = payload.get("response") or {}
-                        err_obj = payload.get("error") or resp_obj.get("error") or {}
-                        if not isinstance(err_obj, dict):
-                            err_obj = {}
-                        err_code = str(err_obj.get("code") or payload.get("code") or "UPSTREAM_STREAM_ERROR")
-                        err_msg = str(
-                            err_obj.get("message")
-                            or payload.get("message")
-                            or f"{provider.id} OpenAI Responses 流式返回失败事件 ({etype})"
+                        err_obj = payload.get("error") or (
+                            resp_obj.get("error") if isinstance(resp_obj, dict) else None
                         )
-                        retryable = err_code not in {
-                            "invalid_request_error",
-                            "context_length_exceeded",
-                            "content_filter",
-                        }
-                        raise LlmError(err_code, err_msg, status_code=502 if retryable else 400, retryable=retryable)
+                        if err_obj:
+                            raise_for_inline_error({"error": err_obj}, provider.id, model.api)
+                        if payload.get("code") or payload.get("message"):
+                            raise_for_inline_error(
+                                {
+                                    "error": {
+                                        "code": payload.get("code") or "UPSTREAM_STREAM_ERROR",
+                                        "message": payload.get("message")
+                                        or f"{provider.id} OpenAI Responses 流式返回失败事件 ({etype})",
+                                    }
+                                },
+                                provider.id,
+                                model.api,
+                            )
+                        raise LlmError(
+                            "UPSTREAM_STREAM_ERROR",
+                            f"{provider.id} OpenAI Responses 流式返回失败事件 ({etype})",
+                            status_code=502,
+                            retryable=False,
+                        )
+
+        # 流在截断或早断时可能未发 output_item.done， flush 未闭合函数调用
+        for item_id, slot in pending_calls.items():
+            call_id = slot["call_id"] or item_id
+            if item_id in completed_item_ids or (call_id and call_id in completed_call_ids):
+                continue
+            raw_args = slot["arguments"]
+            tool_calls.append(
+                ToolCall(
+                    id=call_id,
+                    name=slot["name"],
+                    arguments=_safe_json_dict(raw_args),
+                    raw_arguments=raw_args,
+                )
+            )
+        pending_calls.clear()
 
         yield ChatStreamChunk(
             kind="done",
@@ -217,6 +355,14 @@ class OpenAiResponsesAdapter:
             )
             raise_for_http_error(resp, provider.id, model.api)
             data = parse_json_object(resp, provider.id)
+            raise_for_inline_error(data, provider.id, model.api)
+        if str(data.get("status") or "").lower() == "failed":
+            raise LlmError(
+                "UPSTREAM_RESPONSE_FAILED",
+                f"{provider.id} OpenAI Responses 返回 status=failed",
+                status_code=502,
+                retryable=False,
+            )
 
         texts: list[str] = []
         thinkings: list[str] = []

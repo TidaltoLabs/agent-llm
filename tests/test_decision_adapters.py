@@ -22,6 +22,7 @@ from tidaltolabs.agent_llm import (
     TokenUsage,
     decide_via_chat_client,
 )
+from tidaltolabs.agent_llm.adapters.systemone import register_systemone_adapter
 
 
 async def test_systemone_batching_optional_diagnostics_and_fail_open() -> None:
@@ -85,6 +86,7 @@ async def test_systemone_batching_optional_diagnostics_and_fail_open() -> None:
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     router = LlmRouter(cfg, http_client=client)
+    register_systemone_adapter(router)
 
     dec_client = router.decision("decision.default")
     assert dec_client.is_ready is True
@@ -171,6 +173,7 @@ async def test_systemone_fallback_to_chat_and_noop() -> None:
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     router = LlmRouter(cfg, http_client=client)
+    register_systemone_adapter(router)
 
     res = await router.decision("decision.guard").decide(
         "给我出一份本月运行专项报告",
@@ -254,6 +257,7 @@ async def test_systemone_top_level_diagnostics_model_field_and_http_errors() -> 
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     router = LlmRouter(cfg, http_client=client)
+    register_systemone_adapter(router)
     dec = router.decision("decision.strict")
 
     res = await dec.decide(

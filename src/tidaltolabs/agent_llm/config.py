@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import os
 import re
 from collections.abc import Awaitable, Callable, Mapping
@@ -27,6 +29,8 @@ from tidaltolabs.agent_llm.types import (
     ProviderConfig,
     SlotBinding,
 )
+
+logger = logging.getLogger(__name__)
 
 _ENV_PATTERN = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 
@@ -75,6 +79,34 @@ def _normalize_named_entries(raw_section: Any, *, section_name: str) -> list[dic
     raise ProviderConfigError(f"{section_name} 必须为列表或键值映射")
 
 
+def _parse_positive_int(raw: Any, label: str) -> int:
+    """严格解析正整数（拒绝 bool、浮点截断及非 ASCII 数字串）。"""
+    if isinstance(raw, bool):
+        raise ProviderConfigError(f"{label} 必须为正整数: {raw!r}")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip().isascii() and raw.strip().isdigit():
+        val = int(raw.strip())
+    else:
+        raise ProviderConfigError(f"{label} 必须为正整数: {raw!r}")
+    if val <= 0:
+        raise ProviderConfigError(f"{label} 必须大于 0: {raw!r}")
+    return val
+
+
+def _parse_non_negative_float(raw: Any, label: str) -> float:
+    """严格解析非负有限浮点数（拒绝 bool、NaN、inf 与负数）。"""
+    if isinstance(raw, bool):
+        raise ProviderConfigError(f"{label} 必须为非负有限数字: {raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ProviderConfigError(f"{label} 必须为非负有限数字: {raw!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ProviderConfigError(f"{label} 必须为非负有限数字: {raw!r}")
+    return val
+
+
 def parse_config_dict(
     raw: Mapping[str, Any],
     *,
@@ -107,9 +139,10 @@ def parse_config_dict(
             raise ProviderConfigError(f"provider {p_item['id']} 使用了不支持的 auth.type: {raw_auth_type!r}")
         default_header_name = preset_obj.default_auth_header if preset_obj else "Authorization"
         default_query_param = preset_obj.default_query_param if preset_obj else "key"
+        auth_token = "" if raw_auth_type == "none" else str(auth_raw.get("token") or p_item.get("api_key") or "")
         auth = AuthConfig(
             type=raw_auth_type,
-            token=str(auth_raw.get("token") or p_item.get("api_key") or ""),
+            token=auth_token,
             header_name=str(auth_raw.get("header_name") or default_header_name),
             query_param=str(auth_raw.get("query_param") or default_query_param),
         )
@@ -122,12 +155,7 @@ def parse_config_dict(
             extra_opts.setdefault("api_version", preset_obj.api_version_default)
         pid = str(p_item["id"])
         raw_timeout = p_item.get("timeout_ms", 60_000)
-        try:
-            timeout_ms = int(raw_timeout)
-        except (TypeError, ValueError) as exc:
-            raise ProviderConfigError(f"provider {pid} 的 timeout_ms 必须为正整数: {raw_timeout!r}") from exc
-        if isinstance(raw_timeout, bool) or timeout_ms <= 0:
-            raise ProviderConfigError(f"provider {pid} 的 timeout_ms 必须大于 0: {raw_timeout!r}")
+        timeout_ms = _parse_positive_int(raw_timeout, f"provider {pid} 的 timeout_ms")
         providers[pid] = ProviderConfig(
             id=pid,
             base_url=str(raw_base_url).rstrip("/"),
@@ -154,22 +182,20 @@ def parse_config_dict(
         raw_compat = dict(m_item.get("compat") or {})
         raw_ctx = m_item.get("context_window")
         raw_max_out = m_item.get("max_output_tokens")
-        parsed_ctx: int | None = None
-        if raw_ctx is not None:
-            try:
-                parsed_ctx = int(raw_ctx)
-            except (TypeError, ValueError) as exc:
-                raise ProviderConfigError(f"模型 {mid} 的 context_window 必须为正整数: {raw_ctx!r}") from exc
-            if isinstance(raw_ctx, bool) or parsed_ctx <= 0:
-                raise ProviderConfigError(f"模型 {mid} 的 context_window 必须大于 0: {raw_ctx!r}")
-        parsed_max_out: int | None = None
-        if raw_max_out is not None:
-            try:
-                parsed_max_out = int(raw_max_out)
-            except (TypeError, ValueError) as exc:
-                raise ProviderConfigError(f"模型 {mid} 的 max_output_tokens 必须为正整数: {raw_max_out!r}") from exc
-            if isinstance(raw_max_out, bool) or parsed_max_out <= 0:
-                raise ProviderConfigError(f"模型 {mid} 的 max_output_tokens 必须大于 0: {raw_max_out!r}")
+        parsed_ctx: int | None = (
+            _parse_positive_int(raw_ctx, f"模型 {mid} 的 context_window") if raw_ctx is not None else None
+        )
+        parsed_max_out: int | None = (
+            _parse_positive_int(raw_max_out, f"模型 {mid} 的 max_output_tokens") if raw_max_out is not None else None
+        )
+        cost_in = _parse_non_negative_float(
+            m_item.get("cost_per_million_input", 0.0),
+            f"模型 {mid} 的 cost_per_million_input",
+        )
+        cost_out = _parse_non_negative_float(
+            m_item.get("cost_per_million_output", 0.0),
+            f"模型 {mid} 的 cost_per_million_output",
+        )
         provider_obj = providers[provider_id]
         preset_for_model = DEFAULT_PRESET_REGISTRY.get(provider_obj.preset) if provider_obj.preset else None
         raw_api = m_item.get("api") or (preset_for_model.default_api if preset_for_model and kind == "chat" else "")
@@ -184,8 +210,8 @@ def parse_config_dict(
             context_window=parsed_ctx,
             max_output_tokens=parsed_max_out,
             compat=raw_compat,
-            cost_per_million_input=float(m_item.get("cost_per_million_input", 0.0)),
-            cost_per_million_output=float(m_item.get("cost_per_million_output", 0.0)),
+            cost_per_million_input=cost_in,
+            cost_per_million_output=cost_out,
         )
 
     slots: dict[str, SlotBinding] = {}
@@ -275,11 +301,23 @@ class FileConfigSource:
         self._environ = environ
 
     async def load(self) -> LlmKitConfig:
-        return load_config_file(self._path, environ=self._environ)
+        return await asyncio.to_thread(load_config_file, self._path, environ=self._environ)
 
     def watch(self, on_change: Callable[[LlmKitConfig], Awaitable[None]]) -> Callable[[], None]:
         stop_event = asyncio.Event()
-        last_mtime = self._path.stat().st_mtime_ns if self._path.exists() else 0
+        try:
+            last_mtime = self._path.stat().st_mtime_ns
+        except OSError:
+            last_mtime = 0
+
+        async def _read_mtime() -> int | None:
+            def _stat() -> int | None:
+                try:
+                    return self._path.stat().st_mtime_ns
+                except OSError:
+                    return None
+
+            return await asyncio.to_thread(_stat)
 
         async def _loop() -> None:
             nonlocal last_mtime
@@ -289,23 +327,38 @@ class FileConfigSource:
                     break
                 except asyncio.TimeoutError:
                     pass
-                if not self._path.exists():
+                cur_mtime = await _read_mtime()
+                if cur_mtime is None:
                     continue
-                cur_mtime = self._path.stat().st_mtime_ns
                 if cur_mtime != last_mtime:
-                    last_mtime = cur_mtime
                     try:
-                        cfg = load_config_file(self._path, environ=self._environ)
+                        cfg = await asyncio.to_thread(load_config_file, self._path, environ=self._environ)
                         await on_change(cfg)
-                    except Exception:
-                        # 热重载失败不崩溃监听循环，维持上一版可用配置
-                        pass
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        # 仅在加载与回调均成功后更新 last_mtime，失败时保留上一版并允许后续周期重试
+                        logger.warning("[agent-llm] 热重载配置文件 %s 失败，保留上一版配置: %s", self._path, exc)
+                    else:
+                        last_mtime = cur_mtime
 
         task = asyncio.create_task(_loop())
+        active_tasks: set[asyncio.Task[None]] = {task}
+
+        def _on_done(done_task: asyncio.Task[None]) -> None:
+            active_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning("[agent-llm] 配置文件监听任务异常退出 (%s): %s", self._path, exc)
+
+        task.add_done_callback(_on_done)
 
         def _cancel() -> None:
             stop_event.set()
-            task.cancel()
+            if not task.done():
+                task.cancel()
 
         return _cancel
 

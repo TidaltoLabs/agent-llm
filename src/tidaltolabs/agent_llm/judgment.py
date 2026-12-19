@@ -124,7 +124,7 @@ def build_judgment_messages(
             sections.append(f"## {name}\n{text}")
     return [
         LlmMessage.text("system", "\n\n".join(sections)),
-        LlmMessage.text("user", directive.strip() or "请直接输出符合要求的判断结果。"),
+        LlmMessage.text("user", directive.strip() or "Please output the required judgment result directly."),
     ]
 
 
@@ -176,6 +176,8 @@ async def run_judgment(
             "stop",
             "response_format",
             "thinking_budget_tokens",
+            "clear_thinking",
+            "unsupported_param_policy",
             "extra_params",
         }
         unknown_keys = sorted(set(spec.chat_options_overrides.keys()) - allowed_override_keys)
@@ -227,11 +229,14 @@ async def run_judgment(
         try:
             j_input = make_input(attempt, rejected)
             messages = build_judgment_messages(j_input.instruction, j_input.materials, j_input.directive)
+            eff_tool_choice = spec.tool_choice
+            if spec.output == "tool" and eff_tool_choice is None and len(tools_schema) == 1:
+                eff_tool_choice = {"type": "function", "function": {"name": expected_name}}
             options = ChatOptions(
                 enable_thinking=spec.enable_thinking,
                 temperature=spec.temperature,
                 max_tokens=cur_max_tokens,
-                tool_choice=spec.tool_choice if spec.output == "tool" else None,
+                tool_choice=eff_tool_choice if spec.output == "tool" else None,
             )
             if spec.chat_options_overrides:
                 allowed = dict(spec.chat_options_overrides)
@@ -350,7 +355,7 @@ async def run_judgment(
             if is_malformed_tool_args(call.arguments):
                 result.error = "rejected"
                 result.tool_call = None
-                rejected = "工具参数 JSON 解析失败，请重新调用工具并输出合法 JSON 对象"
+                rejected = "Tool arguments failed JSON parsing; please call the tool again with a valid JSON object."
                 result.rejected = rejected
                 logger.warning(
                     "[agent_llm.judgment] %s 第 %d/%d 次工具参数解析失败（保留 _raw），已拒绝采信",
@@ -367,6 +372,21 @@ async def run_judgment(
                 verdict = spec.validate(value)
             except asyncio.CancelledError:
                 raise
+            except (TypeError, KeyError, AttributeError) as exc:
+                result.error = "exception"
+                result.exception = exc
+                result.tool_call = None
+                result.rejected = None
+                rejected = None
+                logger.error(
+                    "[agent_llm.judgment] %s 第 %d/%d 次校验器触发确定性代码异常（不再重试）：%s",
+                    spec.name,
+                    attempt,
+                    spec.max_attempts,
+                    exc,
+                    exc_info=True,
+                )
+                break
             except Exception as exc:
                 result.error = "exception"
                 result.exception = exc

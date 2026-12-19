@@ -34,6 +34,7 @@ class RetryPolicy:
     retry_status_codes: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
     jitter_ratio: float = 0.25
     respect_retry_after: bool = True
+    max_retry_after_seconds: float = 60.0
 
     def __post_init__(self) -> None:
         if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int) or self.max_attempts < 1:
@@ -41,8 +42,10 @@ class RetryPolicy:
         if (
             not math.isfinite(self.base_delay_seconds)
             or not math.isfinite(self.max_delay_seconds)
+            or not math.isfinite(self.max_retry_after_seconds)
             or self.base_delay_seconds < 0
             or self.max_delay_seconds < 0
+            or self.max_retry_after_seconds < 0
         ):
             raise ValueError("RetryPolicy 退避延迟必须为有限非负数")
         if not math.isfinite(self.jitter_ratio) or not (0.0 <= self.jitter_ratio <= 1.0):
@@ -54,6 +57,7 @@ _TRANSPORT_ERROR_CODES = frozenset(
         "LLM_TIMEOUT",
         "LLM_NETWORK_ERROR",
         "LLM_STREAM_ERROR",
+        "LLM_STREAM_INVALID_JSON",
         "EMBEDDING_TIMEOUT",
         "EMBEDDING_NETWORK_ERROR",
         "TIMEOUT",
@@ -85,6 +89,7 @@ def compute_backoff_delay(
 ) -> float:
     """计算指数退避等待秒数（支持 Retry-After 头优先并叠加可控抖动，防重试惊群）。"""
     exp_delay = min(policy.base_delay_seconds * (2 ** max(0, attempt - 1)), policy.max_delay_seconds)
+    cap = policy.max_delay_seconds
     if (
         policy.respect_retry_after
         and isinstance(exc, LlmError)
@@ -92,14 +97,15 @@ def compute_backoff_delay(
         and math.isfinite(exc.retry_after)
         and exc.retry_after >= 0
     ):
-        base = min(max(exp_delay, exc.retry_after), policy.max_delay_seconds)
+        cap = max(policy.max_delay_seconds, policy.max_retry_after_seconds)
+        base = min(max(exp_delay, exc.retry_after), cap)
     else:
         base = exp_delay
 
     if policy.jitter_ratio > 0 and base > 0:
         span = base * policy.jitter_ratio
         low = max(0.0, base - span)
-        high = min(policy.max_delay_seconds, base + span)
+        high = min(cap, base + span)
         return random.uniform(low, high)
     return base
 

@@ -197,8 +197,11 @@ async def test_dict_config_from_file_v1_dedup_and_rerank_fallback(tmp_path: Path
             )
         return httpx.Response(404)
 
+    from tidaltolabs.agent_llm.adapters.systemone import register_systemone_adapter
+
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     router = LlmRouter.from_file(cfg_file, http_client=http)
+    register_systemone_adapter(router)
 
     dec_res = await router.decision().decide(
         {"q": "ok"},
@@ -398,10 +401,11 @@ def test_loop_isolated_clients_across_event_loops(monkeypatch: pytest.MonkeyPatc
         c = router._get_http_client(provider)
         seen_clients.append(c)
         assert router._get_http_client(provider) is c
-        await router.aclose()
+        await router.aclose_current_loop()
 
     asyncio.run(_run_once())
     asyncio.run(_run_once())
+    asyncio.run(router.aclose())
     assert len(seen_clients) == 2
     assert seen_clients[0] is not seen_clients[1]
     assert seen_clients[0].is_closed is True

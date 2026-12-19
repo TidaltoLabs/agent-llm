@@ -112,7 +112,7 @@ def test_multimodal_handoff_and_cross_provider_transform() -> None:
         target_api="openai-completions",
     )
     user_texts = [b.text for b in transformed[0].blocks if b.type == "text"]
-    assert any("不支持该模态输入" in t for t in user_texts)
+    assert any("unsupported by current model" in t for t in user_texts)
     assert all(b.type != "thinking" for b in transformed[1].blocks)
     tc_id = next(b.call_id for b in transformed[1].blocks if b.type == "tool_call")
     tr_id = next(b.call_id for b in transformed[2].blocks if b.type == "tool_result")

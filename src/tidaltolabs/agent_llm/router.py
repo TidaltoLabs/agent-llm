@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
+import logging
 import threading
 import time
 import weakref
@@ -38,6 +40,7 @@ from tidaltolabs.agent_llm.capabilities import (
 )
 from tidaltolabs.agent_llm.config import ConfigSource, load_config_file, parse_config_dict
 from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError
+from tidaltolabs.agent_llm.handoff import HandoffPolicy
 from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
 from tidaltolabs.agent_llm.retry import (
     RetryPolicy,
@@ -64,10 +67,35 @@ from tidaltolabs.agent_llm.types import (
     SlotBinding,
 )
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_CHAT_SLOT = "chat.main"
 DEFAULT_DECISION_SLOT = "decision.default"
 DEFAULT_EMBEDDING_SLOT = "embedding.default"
 DEFAULT_RERANK_SLOT = "rerank.default"
+
+
+def _extract_http_status_suffix(error_code: str, prefix: str) -> int | None:
+    if not error_code.startswith(prefix):
+        return None
+    suffix = error_code[len(prefix) :]
+    return int(suffix) if suffix.isdigit() else None
+
+
+def _is_retryable_decision_error_code(error_code: str, retry_status_codes: frozenset[int]) -> bool:
+    """判断 DecisionResult 返回的 error_code 是否属于可重试的瞬时上游故障。"""
+    if error_code in {"DECISION_TIMEOUT", "DECISION_NETWORK_ERROR", "DECISION_UPSTREAM_ERROR"}:
+        return True
+    status = _extract_http_status_suffix(error_code, "DECISION_HTTP_")
+    return status is not None and status in retry_status_codes
+
+
+def _is_retryable_rerank_error_code(error_code: str, retry_status_codes: frozenset[int]) -> bool:
+    """判断 RerankResult 返回的 error_code 是否属于可重试的瞬时上游故障。"""
+    if error_code in {"RERANK_TIMEOUT", "RERANK_NETWORK_ERROR"}:
+        return True
+    status = _extract_http_status_suffix(error_code, "RERANK_HTTP_")
+    return status is not None and status in retry_status_codes
 
 HttpClientFactory = Callable[
     [ProviderConfig],
@@ -213,33 +241,54 @@ class RoutedDecisionClient:
         *,
         min_label_mass: float | None = None,
         timeout_sec: float | None = None,
+        disable_retry: bool = False,
     ) -> DecisionResult:
         try:
             chain, fail_open = self._router._resolve_chain(self._slot, expected_kind="decision", is_slot=True)
         except SlotNotFoundError:
             return DecisionResult(ok=False, error_code="DECISION_SLOT_UNCONFIGURED")
 
+        policy = RetryPolicy(max_attempts=1) if disable_retry else self._router.retry_policy
+        sleep = self._router._sleep_fn or asyncio.sleep
         last_res = DecisionResult(ok=False, error_code="DECISION_FAILED")
         for provider, model in chain:
             adapter = self._router.wire_registry.get_decision(model.api)
-            try:
-                async with self._router._borrow_http_client(provider) as client:
-                    res = await adapter.decide(
-                        client=client,
-                        provider=provider,
-                        model=model,
-                        state=state,
-                        questions=questions,
-                        min_label_mass=min_label_mass,
-                        router_resolver=self._router.chat_by_model,
-                        timeout_sec=timeout_sec,
+            for attempt in range(1, policy.max_attempts + 1):
+                try:
+                    async with self._router._borrow_http_client(provider) as client:
+                        res = await adapter.decide(
+                            client=client,
+                            provider=provider,
+                            model=model,
+                            state=state,
+                            questions=questions,
+                            min_label_mass=min_label_mass,
+                            router_resolver=self._router.chat_by_model,
+                            timeout_sec=timeout_sec,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    last_res = DecisionResult(
+                        ok=False,
+                        error_code="DECISION_ADAPTER_EXCEPTION",
+                        model=model.model_name,
                     )
-            except Exception:
-                last_res = DecisionResult(ok=False, error_code="DECISION_ADAPTER_EXCEPTION", model=model.model_name)
-                continue
-            if res.ok:
-                return res
-            last_res = res
+                    if attempt < policy.max_attempts and is_retryable_error(exc, policy=policy):
+                        await sleep(compute_backoff_delay(attempt, policy, exc=exc))
+                        continue
+                    break
+                if res.ok:
+                    return res
+                last_res = res
+                if (
+                    model.api != "noop"
+                    and attempt < policy.max_attempts
+                    and _is_retryable_decision_error_code(res.error_code, policy.retry_status_codes)
+                ):
+                    await sleep(compute_backoff_delay(attempt, policy))
+                    continue
+                break
 
         if not fail_open:
             raise LlmError(last_res.error_code or "DECISION_FAILED", "所有决策模型链路均执行失败")
@@ -324,6 +373,7 @@ class RoutedRerankClient:
         documents: Sequence[str],
         *,
         top_n: int | None = None,
+        disable_retry: bool = False,
     ) -> RerankResult:
         try:
             chain, fail_open = self._router._resolve_chain(self._slot, expected_kind="rerank", is_slot=True)
@@ -336,25 +386,45 @@ class RoutedRerankClient:
                 fallback_used=True,
             )
 
+        policy = RetryPolicy(max_attempts=1) if disable_retry else self._router.retry_policy
+        sleep = self._router._sleep_fn or asyncio.sleep
         last_res = RerankResult(ok=False, error_code="RERANK_FAILED")
         for provider, model in chain:
             adapter = self._router.wire_registry.get_rerank(model.api)
-            try:
-                async with self._router._borrow_http_client(provider) as client:
-                    res = await adapter.rerank(
-                        client=client,
-                        provider=provider,
-                        model=model,
-                        query=query,
-                        documents=documents,
-                        top_n=top_n,
+            for attempt in range(1, policy.max_attempts + 1):
+                try:
+                    async with self._router._borrow_http_client(provider) as client:
+                        res = await adapter.rerank(
+                            client=client,
+                            provider=provider,
+                            model=model,
+                            query=query,
+                            documents=documents,
+                            top_n=top_n,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    last_res = RerankResult(
+                        ok=False,
+                        error_code="RERANK_ADAPTER_EXCEPTION",
+                        model=model.model_name,
                     )
-            except Exception:
-                last_res = RerankResult(ok=False, error_code="RERANK_ADAPTER_EXCEPTION", model=model.model_name)
-                continue
-            if res.ok and (not res.fallback_used or (model.api == "noop" and len(chain) == 1)):
-                return res
-            last_res = res
+                    if attempt < policy.max_attempts and is_retryable_error(exc, policy=policy):
+                        await sleep(compute_backoff_delay(attempt, policy, exc=exc))
+                        continue
+                    break
+                if res.ok and (not res.fallback_used or (model.api == "noop" and len(chain) == 1)):
+                    return res
+                last_res = res
+                if (
+                    model.api != "noop"
+                    and attempt < policy.max_attempts
+                    and _is_retryable_rerank_error_code(res.error_code, policy.retry_status_codes)
+                ):
+                    await sleep(compute_backoff_delay(attempt, policy))
+                    continue
+                break
 
         if not fail_open:
             raise LlmError(last_res.error_code or "RERANK_FAILED", "所有精排模型链路均执行失败")
@@ -450,6 +520,8 @@ class LlmRouter:
         self._inflight_counts: dict[int, int] = {}
         self._retired_clients: dict[int, httpx.AsyncClient] = {}
         self._bg_close_tasks: set[asyncio.Task[None]] = set()
+        self._bg_close_futures: set[concurrent.futures.Future[None]] = set()
+        self._closed = False
         self._pool_lock = threading.RLock()
         self._unwatch: Any = None
         self._slot_overrides: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
@@ -618,26 +690,47 @@ class LlmRouter:
         return stale
 
     def _schedule_loop_close(self, lp: asyncio.AbstractEventLoop, client: httpx.AsyncClient) -> bool:
-        """尝试将非当前活跃事件循环的客户端关闭操作投递回所属 loop 线程执行。"""
+        """尝试将非当前活跃事件循环的客户端关闭操作投递回所属 loop 线程执行（锁保护任务与 Future 集合）。"""
         if (client.is_closed and id(client) not in self._client_exit_cbs) or lp.is_closed():
             return False
 
-        def _enqueue() -> None:
-            # 即使 client.is_closed 已为 True，只要仍挂有 ACM 退出回调就必须调度退出以免悬空
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if lp is running_loop:
             coro = self._safe_aclose_client(client)
             try:
                 task = lp.create_task(coro)
             except RuntimeError:
                 coro.close()
-                return
-            self._bg_close_tasks.add(task)
-            task.add_done_callback(self._bg_close_tasks.discard)
+                return False
+            with self._pool_lock:
+                self._bg_close_tasks.add(task)
 
-        try:
-            lp.call_soon_threadsafe(_enqueue)
+            def _on_task_done(done_task: asyncio.Task[None]) -> None:
+                with self._pool_lock:
+                    self._bg_close_tasks.discard(done_task)
+
+            task.add_done_callback(_on_task_done)
             return True
+
+        coro = self._safe_aclose_client(client)
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, lp)
         except RuntimeError:
+            coro.close()
             return False
+        with self._pool_lock:
+            self._bg_close_futures.add(fut)
+
+        def _on_fut_done(done_fut: concurrent.futures.Future[None]) -> None:
+            with self._pool_lock:
+                self._bg_close_futures.discard(done_fut)
+
+        fut.add_done_callback(_on_fut_done)
+        return True
 
     def _get_http_client(self, provider: ProviderConfig) -> httpx.AsyncClient:
         if self._external_http_client is not None:
@@ -672,6 +765,14 @@ class LlmRouter:
     @contextlib.asynccontextmanager
     async def _borrow_http_client(self, provider: ProviderConfig) -> AsyncIterator[httpx.AsyncClient]:
         """借用连接池并记录在途引用计数；支持 `http_client_factory` 与 `loop_isolated_clients=True` 协同池化。"""
+        with self._pool_lock:
+            if self._closed:
+                raise LlmError(
+                    "ROUTER_CLOSED",
+                    "路由器已关闭，禁止继续借用或新建 HTTP 客户端",
+                    status_code=503,
+                    retryable=False,
+                )
         if self._http_client_factory is not None and not self._loop_isolated_clients:
             produced = self._http_client_factory(provider)
             if isinstance(produced, httpx.AsyncClient):
@@ -696,7 +797,15 @@ class LlmRouter:
         need_factory_create = False
         is_stale_provider = False
         client: httpx.AsyncClient | None = None
+        cid: int = 0
         with self._pool_lock:
+            if self._closed:
+                raise LlmError(
+                    "ROUTER_CLOSED",
+                    "路由器已关闭，禁止继续借用或新建 HTTP 客户端",
+                    status_code=503,
+                    retryable=False,
+                )
             if self._http_client_factory is not None and self._loop_isolated_clients:
                 current = self._config.providers.get(provider.id)
                 loop = asyncio.get_running_loop()
@@ -705,20 +814,28 @@ class LlmRouter:
                     existing = pool.get(provider.id)
                     if existing is not None and not existing.is_closed:
                         client = existing
+                        cid = id(client)
+                        self._inflight_counts[cid] = self._inflight_counts.get(cid, 0) + 1
                     else:
                         need_factory_create = True
                 else:
                     need_factory_create = True
                     is_stale_provider = True
             else:
+                # 在同一临界区内选定/装入 client 并立即递增在途计数，消除 TOCTOU 锁空窗
                 client = self._get_http_client(provider)
+                cid = id(client)
+                self._inflight_counts[cid] = self._inflight_counts.get(cid, 0) + 1
         if need_factory_create:
             created = await self._create_provider_http_client(provider)
             discard_created: httpx.AsyncClient | None = None
             stale_replaced: httpx.AsyncClient | None = None
+            closed_during_create = False
             with self._pool_lock:
-                # 工厂异步创建期间可能发生 reload()，重获锁后必须二次校验当前配置未变更
-                if is_stale_provider or self._config.providers.get(provider.id) != provider:
+                if self._closed:
+                    closed_during_create = True
+                elif is_stale_provider or self._config.providers.get(provider.id) != provider:
+                    # 工厂异步创建期间可能发生 reload()，重获锁后必须二次校验当前配置未变更
                     client = created
                     self._retired_clients[id(created)] = created
                 else:
@@ -736,14 +853,23 @@ class LlmRouter:
                                 stale_replaced = existing
                         pool[provider.id] = created
                         client = created
+                if not closed_during_create:
+                    # 在同一临界区内立刻递增最终选定 client 的在途计数
+                    cid = id(client)
+                    self._inflight_counts[cid] = self._inflight_counts.get(cid, 0) + 1
+            if closed_during_create:
+                await self._safe_aclose_client(created)
+                raise LlmError(
+                    "ROUTER_CLOSED",
+                    "路由器已在客户端创建期间关闭，已立即回收新建客户端",
+                    status_code=503,
+                    retryable=False,
+                )
             if discard_created is not None:
                 await self._safe_aclose_client(discard_created)
             if stale_replaced is not None:
                 await self._safe_aclose_client(stale_replaced)
         assert client is not None
-        with self._pool_lock:
-            cid = id(client)
-            self._inflight_counts[cid] = self._inflight_counts.get(cid, 0) + 1
         try:
             yield client
         finally:
@@ -756,13 +882,27 @@ class LlmRouter:
                 else:
                     self._inflight_counts[cid] = remaining
             if retired is not None:
-                await self._safe_aclose_client(retired)
+                close_task = asyncio.create_task(self._safe_aclose_client(retired))
+                with self._pool_lock:
+                    self._bg_close_tasks.add(close_task)
+
+                def _discard_retired_task(done_task: asyncio.Task[None]) -> None:
+                    with self._pool_lock:
+                        self._bg_close_tasks.discard(done_task)
+
+                close_task.add_done_callback(_discard_retired_task)
+                try:
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError:
+                    # 不吞取消异常；后台 close_task 已登记到 _bg_close_tasks，确保退役客户端最终回收
+                    raise
 
     def _resolve_model_pair(self, model_id: str, expected_kind: ModelKind) -> tuple[ProviderConfig, ModelSpec]:
-        model = self._config.models.get(model_id)
+        cfg = self._config
+        model = cfg.models.get(model_id)
         if model is None or model.kind != expected_kind:
             raise ModelNotFoundError(model_id)
-        provider = self._config.providers.get(model.provider)
+        provider = cfg.providers.get(model.provider)
         if provider is None:
             raise ModelNotFoundError(model_id)
         return provider, model
@@ -774,36 +914,56 @@ class LlmRouter:
         expected_kind: ModelKind,
         is_slot: bool,
     ) -> tuple[list[tuple[ProviderConfig, ModelSpec]], bool]:
+        cfg = self._config
         if not is_slot:
-            return [self._resolve_model_pair(target, expected_kind)], False
+            model = cfg.models.get(target)
+            if model is None or model.kind != expected_kind:
+                raise ModelNotFoundError(target)
+            provider = cfg.providers.get(model.provider)
+            if provider is None:
+                raise ModelNotFoundError(target)
+            return [(provider, model)], False
 
-        binding: SlotBinding | None = self._config.slots.get(target)
+        binding: SlotBinding | None = cfg.slots.get(target)
         overrides = self._slot_overrides.get()
         if overrides and target in overrides:
             override_id = overrides[target]
-            pair = self._resolve_model_pair(override_id, expected_kind)
-            return [pair], (binding.fail_open if binding is not None else False)
+            model = cfg.models.get(override_id)
+            if model is None or model.kind != expected_kind:
+                raise ModelNotFoundError(override_id)
+            provider = cfg.providers.get(model.provider)
+            if provider is None:
+                raise ModelNotFoundError(override_id)
+            return [(provider, model)], (binding.fail_open if binding is not None else False)
 
         if binding is None or binding.kind != expected_kind:
             raise SlotNotFoundError(target, expected_kind)
 
-        chain = [self._resolve_model_pair(binding.primary, expected_kind)]
-        for fb in binding.fallbacks:
-            chain.append(self._resolve_model_pair(fb, expected_kind))
+        chain: list[tuple[ProviderConfig, ModelSpec]] = []
+        for mid in (binding.primary, *binding.fallbacks):
+            model = cfg.models.get(mid)
+            if model is None or model.kind != expected_kind:
+                raise ModelNotFoundError(mid)
+            provider = cfg.providers.get(model.provider)
+            if provider is None:
+                raise ModelNotFoundError(mid)
+            chain.append((provider, model))
         return chain, binding.fail_open
 
     def list_models(self, *, kind: ModelKind | None = None) -> list[ModelSpec]:
         """列出当前已注册的模型目录（可选按 ModelKind 过滤，供控制台或桌面端选择器使用）。"""
-        models = list(self._config.models.values())
+        cfg = self._config
+        models = list(cfg.models.values())
         if kind is not None:
             models = [m for m in models if m.kind == kind]
         return models
 
     def list_slots(self, *, kind: ModelKind | None = None) -> dict[str, SlotBinding]:
         """列出当前逻辑槽位映射（可选按 ModelKind 过滤）。"""
+        cfg = self._config
         if kind is None:
-            return dict(self._config.slots)
-        return {k: v for k, v in self._config.slots.items() if v.kind == kind}
+            return dict(cfg.slots)
+        return {k: v for k, v in cfg.slots.items() if v.kind == kind}
 
     def switch_slot(
         self,
@@ -814,43 +974,48 @@ class LlmRouter:
         fail_open: bool | None = None,
     ) -> SlotBinding:
         """原子切换逻辑槽位的首选模型及降级链（服务端统控与桌面端本地切换共用）。"""
-        target_model = self._config.models.get(primary)
-        if target_model is None or target_model.provider not in self._config.providers:
-            raise ModelNotFoundError(primary)
+        with self._pool_lock:
+            cfg = self._config
+            target_model = cfg.models.get(primary)
+            if target_model is None or target_model.provider not in cfg.providers:
+                raise ModelNotFoundError(primary)
 
-        existing = self._config.slots.get(slot)
-        expected_kind = existing.kind if existing is not None else target_model.kind
-        if target_model.kind != expected_kind:
-            raise ModelNotFoundError(primary)
+            existing = cfg.slots.get(slot)
+            expected_kind = existing.kind if existing is not None else target_model.kind
+            if target_model.kind != expected_kind:
+                raise ModelNotFoundError(primary)
 
-        eff_fallbacks = tuple(fallbacks) if fallbacks is not None else (existing.fallbacks if existing else ())
-        for fb_id in eff_fallbacks:
-            self._resolve_model_pair(fb_id, expected_kind)
+            eff_fallbacks = tuple(fallbacks) if fallbacks is not None else (existing.fallbacks if existing else ())
+            for fb_id in eff_fallbacks:
+                fb_model = cfg.models.get(fb_id)
+                if fb_model is None or fb_model.kind != expected_kind or fb_model.provider not in cfg.providers:
+                    raise ModelNotFoundError(fb_id)
 
-        eff_fail_open = fail_open if fail_open is not None else (existing.fail_open if existing else False)
-        new_binding = SlotBinding(
-            slot=slot,
-            kind=expected_kind,
-            primary=primary,
-            fallbacks=eff_fallbacks,
-            fail_open=eff_fail_open,
-        )
-        new_slots = dict(self._config.slots)
-        new_slots[slot] = new_binding
-        self._config = LlmKitConfig(
-            providers=self._config.providers,
-            models=self._config.models,
-            slots=new_slots,
-        )
-        return new_binding
+            eff_fail_open = fail_open if fail_open is not None else (existing.fail_open if existing else False)
+            new_binding = SlotBinding(
+                slot=slot,
+                kind=expected_kind,
+                primary=primary,
+                fallbacks=eff_fallbacks,
+                fail_open=eff_fail_open,
+            )
+            new_slots = dict(cfg.slots)
+            new_slots[slot] = new_binding
+            self._config = LlmKitConfig(
+                providers=cfg.providers,
+                models=cfg.models,
+                slots=new_slots,
+            )
+            return new_binding
 
     @contextlib.contextmanager
     def override_slot(self, slot: str, model_id: str) -> Iterator[None]:
         """在当前协程上下文内临时覆盖指定槽位的目标模型，并发请求互不干扰。"""
-        model = self._config.models.get(model_id)
-        if model is None or model.provider not in self._config.providers:
+        cfg = self._config
+        model = cfg.models.get(model_id)
+        if model is None or model.provider not in cfg.providers:
             raise ModelNotFoundError(model_id)
-        existing = self._config.slots.get(slot)
+        existing = cfg.slots.get(slot)
         if existing is not None and model.kind != existing.kind:
             raise ModelNotFoundError(model_id)
         current = dict(self._slot_overrides.get() or {})
@@ -865,35 +1030,48 @@ class LlmRouter:
         """统一目标解析优先级：override_slot > slot > model（均未命中默认按槽位查失）。"""
         if is_slot is not None:
             return is_slot
+        cfg = self._config
         overrides = self._slot_overrides.get()
-        if (overrides and target in overrides) or (target in self._config.slots):
+        if (overrides and target in overrides) or (target in cfg.slots):
             return True
-        if target in self._config.models:
+        if target in cfg.models:
             return False
         return True
 
     def _resolve_target_pair(self, target: str, *, is_slot: bool | None) -> tuple[ProviderConfig, ModelSpec, bool]:
         """解析目标模型或槽位对应的 ProviderConfig、ModelSpec 及最终 is_slot 判定。"""
+        cfg = self._config
         overrides = self._slot_overrides.get()
-        use_slot = self._should_use_slot(target, is_slot=is_slot)
+        if is_slot is not None:
+            use_slot = is_slot
+        elif (overrides and target in overrides) or (target in cfg.slots):
+            use_slot = True
+        elif target in cfg.models:
+            use_slot = False
+        else:
+            use_slot = True
         if use_slot:
             if overrides and target in overrides:
                 model_id = overrides[target]
-                found = self._config.models.get(model_id)
-                if found is None or found.provider not in self._config.providers:
+                found = cfg.models.get(model_id)
+                if found is None or found.provider not in cfg.providers:
                     raise ModelNotFoundError(model_id)
-                model = found
-                provider = self._config.providers[model.provider]
-                return provider, model, True
-            binding = self._config.slots.get(target)
+                return cfg.providers[found.provider], found, True
+            binding = cfg.slots.get(target)
             if binding is None:
                 raise SlotNotFoundError(target)
-            provider, model = self._resolve_model_pair(binding.primary, binding.kind)
-            return provider, model, True
-        found_model = self._config.models.get(target)
-        if found_model is None or found_model.provider not in self._config.providers:
+            found_primary = cfg.models.get(binding.primary)
+            if (
+                found_primary is None
+                or found_primary.kind != binding.kind
+                or found_primary.provider not in cfg.providers
+            ):
+                raise ModelNotFoundError(binding.primary)
+            return cfg.providers[found_primary.provider], found_primary, True
+        found_model = cfg.models.get(target)
+        if found_model is None or found_model.provider not in cfg.providers:
             raise ModelNotFoundError(target)
-        return self._config.providers[found_model.provider], found_model, False
+        return cfg.providers[found_model.provider], found_model, False
 
     def resolve_capability(self, target: str, *, is_slot: bool | None = None) -> ResolvedCapability:
         """解析指定槽位或模型 ID 的运行能力画像（融合四层预设覆盖、override_slot 与 ModelSpec 显式声明）。"""
@@ -933,6 +1111,7 @@ class LlmRouter:
         options: ChatOptions | None = None,
         stream: bool = True,
         is_slot: bool | None = None,
+        handoff_policy: HandoffPolicy | None = None,
     ) -> AssembledRequest:
         """在不发送网络请求的前提下执行五步统一请求组装，供干跑调试与单测自证。"""
         provider, model, _ = self._resolve_target_pair(target, is_slot=is_slot)
@@ -946,6 +1125,7 @@ class LlmRouter:
             capability_registry=self.capability_registry,
             preset_registry=self.preset_registry,
             transform_registry=self.transform_registry,
+            handoff_policy=handoff_policy,
         )
 
     def explain_model(
@@ -1118,30 +1298,37 @@ class LlmRouter:
         timeout_sec: float | None = None,
     ) -> PingResult:
         """探测指定槽位主模型或 model_id 的 `/models` 可用性（遵循 override_slot，Fail-Open，绝不泄露凭据）。"""
+        cfg = self._config
         overrides = self._slot_overrides.get()
-        use_slot = self._should_use_slot(target, is_slot=is_slot)
+        if is_slot is not None:
+            use_slot = is_slot
+        elif (overrides and target in overrides) or (target in cfg.slots):
+            use_slot = True
+        elif target in cfg.models:
+            use_slot = False
+        else:
+            use_slot = True
         if not use_slot:
-            model_obj = self._config.models.get(target)
-            if model_obj is None or model_obj.provider not in self._config.providers:
+            model_obj = cfg.models.get(target)
+            if model_obj is None or model_obj.provider not in cfg.providers:
                 return PingResult(ok=False, error_code="MODEL_NOT_FOUND")
-            provider = self._config.providers[model_obj.provider]
+            provider = cfg.providers[model_obj.provider]
             return await self._ping_pair(provider, model_obj, timeout_sec=timeout_sec)
 
         if overrides and target in overrides:
             model_id = overrides[target]
-            model_obj = self._config.models.get(model_id)
-            if model_obj is None or model_obj.provider not in self._config.providers:
+            model_obj = cfg.models.get(model_id)
+            if model_obj is None or model_obj.provider not in cfg.providers:
                 return PingResult(ok=False, error_code="MODEL_NOT_FOUND")
-            provider = self._config.providers[model_obj.provider]
+            provider = cfg.providers[model_obj.provider]
             return await self._ping_pair(provider, model_obj, timeout_sec=timeout_sec)
-        binding = self._config.slots.get(target)
+        binding = cfg.slots.get(target)
         if binding is None:
             return PingResult(ok=False, error_code="SLOT_NOT_FOUND")
-        try:
-            provider, model = self._resolve_model_pair(binding.primary, binding.kind)
-        except ModelNotFoundError:
+        primary_model = cfg.models.get(binding.primary)
+        if primary_model is None or primary_model.kind != binding.kind or primary_model.provider not in cfg.providers:
             return PingResult(ok=False, error_code="MODEL_NOT_FOUND")
-        return await self._ping_pair(provider, model, timeout_sec=timeout_sec)
+        return await self._ping_pair(cfg.providers[primary_model.provider], primary_model, timeout_sec=timeout_sec)
 
     async def reload(self, config: LlmKitConfig) -> None:
         """原子替换生效配置快照并回收或延迟退役失效连接池。"""
@@ -1237,28 +1424,66 @@ class LlmRouter:
         to_schedule: list[tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = []
 
         with self._pool_lock:
-            to_close_now.extend(self._owned_clients.values())
+            self._closed = True
+            for client in self._owned_clients.values():
+                cid = id(client)
+                if self._inflight_counts.get(cid, 0) > 0:
+                    # 仍在途的客户端转入退役池，等待最后一次借用归还后安全关闭
+                    self._retired_clients[cid] = client
+                else:
+                    to_close_now.append(client)
             self._owned_clients.clear()
             if self._loop_clients:
                 if running_loop is not None:
                     cur_pool = self._loop_clients.pop(running_loop, {})
-                    to_close_now.extend(cur_pool.values())
+                    for client in cur_pool.values():
+                        cid = id(client)
+                        if self._inflight_counts.get(cid, 0) > 0:
+                            self._retired_clients[cid] = client
+                        else:
+                            to_close_now.append(client)
                 to_close_now.extend(self._collect_closed_loop_clients_locked())
                 for lp in list(self._loop_clients.keys()):
                     other_pool = self._loop_clients.pop(lp, {})
                     for client in other_pool.values():
-                        if client.is_closed and id(client) not in self._client_exit_cbs:
+                        cid = id(client)
+                        if client.is_closed and cid not in self._client_exit_cbs:
                             continue
-                        to_schedule.append((lp, client))
-            to_close_now.extend(self._retired_clients.values())
-            self._retired_clients.clear()
-            self._inflight_counts.clear()
+                        if self._inflight_counts.get(cid, 0) > 0:
+                            self._retired_clients[cid] = client
+                        else:
+                            to_schedule.append((lp, client))
+            # 对退役池同样仅关闭已空闲客户端，不强关仍在途借用
+            for cid, client in list(self._retired_clients.items()):
+                if self._inflight_counts.get(cid, 0) <= 0:
+                    self._retired_clients.pop(cid, None)
+                    to_close_now.append(client)
 
         for lp, client in to_schedule:
             if not self._schedule_loop_close(lp, client):
                 to_close_now.append(client)
         for client in to_close_now:
             await self._safe_aclose_client(client)
+
+        # 安全排空当前循环与跨循环后台关闭任务（带 timeout 防死锁）
+        with self._pool_lock:
+            pending_tasks = [t for t in self._bg_close_tasks if not t.done()]
+            pending_futures = [f for f in self._bg_close_futures if not f.done()]
+        cur_loop_tasks: list[asyncio.Task[None]] = []
+        if running_loop is not None:
+            for t in pending_tasks:
+                if t.get_loop() is running_loop:
+                    cur_loop_tasks.append(t)
+        if cur_loop_tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*cur_loop_tasks, return_exceptions=True), timeout=2.0)
+            except (asyncio.TimeoutError, Exception) as exc:
+                logger.warning("[agent-llm.router] 等待当前循环后台关闭任务超时或异常: %s", exc)
+        if pending_futures:
+            try:
+                await asyncio.to_thread(concurrent.futures.wait, pending_futures, timeout=2.0)
+            except Exception as exc:
+                logger.warning("[agent-llm.router] 等待跨循环后台关闭任务超时或异常: %s", exc)
 
     async def __aenter__(self) -> LlmRouter:
         """支持 `async with LlmRouter(...) as router:` 自动资源回收。"""

@@ -54,12 +54,13 @@ def build_window_probe_messages(
     n_words = max(20, int(target_tokens / 1.3))
     words = [generator.choice(_FILLER_WORDS) for _ in range(n_words)]
     mid_idx = len(words) // 2
-    filler = " ".join(words[:mid_idx]) + f"\n【中间口令：{secret_mid}】\n" + " ".join(words[mid_idx:])
+    filler = " ".join(words[:mid_idx]) + f"\n[MIDDLE_TOKEN: {secret_mid}]\n" + " ".join(words[mid_idx:])
     prompt = (
-        f"请记住两个口令。第一个口令（开头口令）：{secret_head}。"
-        f"第二个口令藏在下面文字的正中间，以「中间口令」标注。\n\n"
+        f"Memorize two tokens. The first token (HEAD_TOKEN) is: {secret_head}. "
+        "The second token is hidden in the middle of the text below, labeled [MIDDLE_TOKEN: ...].\n\n"
         f"{filler}\n\n"
-        "填充文字结束。现在请只回复这两个口令：先写开头口令，再写中间口令，用逗号隔开，不要说别的。"
+        "End of filler text. Reply ONLY with the two tokens: HEAD_TOKEN first, then MIDDLE_TOKEN, "
+        "separated by a comma, with no other text."
     )
     return [LlmMessage.text("user", prompt)]
 

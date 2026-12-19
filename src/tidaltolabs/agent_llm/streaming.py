@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 
+from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.types import ToolCall
+
+logger = logging.getLogger(__name__)
 
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
@@ -55,9 +59,9 @@ class ThinkTagStreamParser:
                 if _THINK_OPEN.startswith(stripped):
                     # 可能是被截断的开头 `<thi`
                     break
+                # 转入 _OUTSIDE 状态继续扫描，确保正文后与多块 <think> 同样被识别
                 self._state = self._OUTSIDE
-                out.append(("content", self._buf))
-                self._buf = ""
+                continue
             elif self._state == self._IN_THINK:
                 close_idx = self._buf.find(_THINK_CLOSE)
                 if close_idx != -1:
@@ -74,8 +78,20 @@ class ThinkTagStreamParser:
                     self._buf = self._buf[emit_len:]
                 break
             else:
-                out.append(("content", self._buf))
-                self._buf = ""
+                open_idx = self._buf.find(_THINK_OPEN)
+                if open_idx != -1:
+                    if open_idx > 0:
+                        out.append(("content", self._buf[:open_idx]))
+                    self._buf = self._buf[open_idx + len(_THINK_OPEN) :]
+                    self._state = self._IN_THINK
+                    continue
+                # 保留末尾可能构成部分 `<think>` 的前缀
+                hold = _partial_suffix_len(self._buf, _THINK_OPEN)
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    out.append(("content", self._buf[:emit_len]))
+                    self._buf = self._buf[emit_len:]
+                break
         return out
 
     def flush(self) -> list[tuple[str, str]]:
@@ -116,7 +132,14 @@ class ToolCallAccumulator:
         self._last_slot: int | None = None
 
     def feed_delta(self, raw_tool_calls: list[dict[str, Any]]) -> None:
-        """吸收单个 chunk 的 `delta.tool_calls` 列表（兼容缺失或非法 index 的并行多工具流）。"""
+        """吸收单个 chunk 的 `delta.tool_calls` 列表。
+
+        兼容说明：
+        - 当网关复用相同 `index` 却携带不同非空 `id` 时，自动分配新槽位防止串线覆写；
+        - 函数名同时兼容真分片拼接（如 `get_` + `time`）、重复完整名去重（如 `search` + `search`）
+          与累积式全名覆写（如 `get_` + `get_weather`）；权衡取舍在于同一工具名若由单字符连续重复组成，
+          会被当作网关重发去重处理。
+        """
         for tc in raw_tool_calls:
             raw_idx = tc.get("index")
             parsed_idx: int | None = None
@@ -128,7 +151,11 @@ class ToolCallAccumulator:
 
             tc_id = str(tc["id"]) if tc.get("id") else ""
             if parsed_idx is not None:
-                idx = parsed_idx
+                existing_slot = self._slots.get(parsed_idx)
+                if existing_slot is not None and tc_id and existing_slot["id"] and existing_slot["id"] != tc_id:
+                    idx = self._id_to_slot[tc_id] if tc_id in self._id_to_slot else max(self._slots.keys()) + 1
+                else:
+                    idx = parsed_idx
             elif tc_id and tc_id in self._id_to_slot:
                 idx = self._id_to_slot[tc_id]
             elif tc_id:
@@ -146,7 +173,15 @@ class ToolCallAccumulator:
             fn = tc.get("function")
             if isinstance(fn, dict):
                 if fn.get("name"):
-                    slot["name"] += str(fn["name"])
+                    fn_name = str(fn["name"])
+                    if not slot["name"]:
+                        slot["name"] = fn_name
+                    elif fn_name == slot["name"]:
+                        pass
+                    elif fn_name.startswith(slot["name"]) and len(fn_name) > len(slot["name"]):
+                        slot["name"] = fn_name
+                    else:
+                        slot["name"] += fn_name
                 if fn.get("arguments"):
                     slot["arguments"] += str(fn["arguments"])
 
@@ -177,7 +212,11 @@ class ToolCallAccumulator:
         return tuple(out)
 
 
-async def iter_sse_events(response: httpx.Response) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+async def iter_sse_events(
+    response: httpx.Response,
+    *,
+    strict_json: bool = False,
+) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """按标准 SSE 协议逐帧异步解析 HTTP 响应流为 `(event_name, json_dict)`。"""
     event_name = ""
     data_lines: list[str] = []
@@ -195,7 +234,15 @@ async def iter_sse_events(response: httpx.Response) -> AsyncIterator[tuple[str, 
         try:
             loaded = json.loads(raw)
             payload = loaded if isinstance(loaded, dict) else {"value": loaded}
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            logger.warning("[agent-llm.sse] SSE 帧 JSON 解析失败（strict=%s）: %.200s", strict_json, raw)
+            if strict_json:
+                raise LlmError(
+                    "LLM_STREAM_INVALID_JSON",
+                    f"SSE 帧 JSON 解析失败: {exc}",
+                    status_code=502,
+                    retryable=True,
+                ) from exc
             payload = {"raw": raw}
         return (ev, payload)
 
@@ -207,7 +254,11 @@ async def iter_sse_events(response: httpx.Response) -> AsyncIterator[tuple[str, 
         elif line.startswith("event:"):
             event_name = line[6:].strip()
         elif line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
+            # 遵循 WHATWG SSE §9.2.6：仅剥离冒号后紧跟的单个前导空格
+            val = line[5:]
+            if val.startswith(" "):
+                val = val[1:]
+            data_lines.append(val)
 
     tail = _flush()
     if tail is not None:

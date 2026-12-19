@@ -1,5 +1,24 @@
 # CHANGELOG
 
+## [Unreleased]
+
+### 破坏性变更
+- **`SystemOneAdapter` 降格为显式可插拔适配器**：从顶层 `__init__.py`、`adapters/__init__.py` 及 `WireApiRegistry` 默认决策协议注册表中移除 `SystemOneAdapter` / `"systemone"`，避免核心路由层隐式强绑定私有决策端点。需继续使用的宿主请改用 `from tidaltolabs.agent_llm.adapters.systemone import SystemOneAdapter, register_systemone_adapter` 并显式注册（`register_systemone_adapter(router, max_concurrency=8)`）。
+- **内置提示词与 Handoff 降级文案改为语言中性英文默认**：`handoff.py` 新增 `HandoffPolicy` / `DEFAULT_HANDOFF_POLICY`（英文默认占位与降级模板），`judgment.py`、`probe.py` 与 `adapters/chat_decision.py`（新增可选 `prompt_template`）移除硬编码中文默认提示词；需要中文文案的宿主可通过注入 `HandoffPolicy`、`prompt_template` 或显式传参自定义。
+- **OpenAI Responses 装配默认行为变更**：`reasoning_effort` 非 `"none"` 或 `enable_thinking=True` 时自动附带 `"summary": "auto"`；移除 `extra_params.generationConfig` 误合并逻辑，改为浅合并 `extra_params.text`。
+- **内联错误默认重试语义收紧**：`raise_for_inline_error` 不再对未知/非结构化错误默认置 `retryable=True`，新增 `insufficient_quota`、`billing_hard_limit_reached`、`authentication_error`、`permission_error`、`invalid_api_key`、`model_not_found`、`not_found_error`、`request_too_large`、`failed_precondition`、`bad_request` 为不可重试。
+- **`LlmRouter.aclose()` 后禁止继续复用**：`aclose()` 会置 `_closed=True`，后续调用 `_borrow_http_client` 抛出 `LlmError("ROUTER_CLOSED")`（客户端异步创建期间关闭会立即回收并抛出）；多事件循环轮次复用请改用 `aclose_current_loop()`。
+
+### 新增与修复
+- **外置 JSON 数据目录与后缀窗口匹配**：将 16 条网关预设与 63 条模型能力迁出至 `src/tidaltolabs/agent_llm/data/{presets,capabilities}.json`（经 `importlib.resources` 加载并在 `pyproject.toml` 声明 Hatch `artifacts`），新增严格校验加载器（`load_presets_from_json`/`load_presets_file`/`load_capabilities_from_json`/`load_capabilities_file`）及外部覆写方法（`with_overrides`/`with_override_file`/`from_file`）；新增 `strip_model_version_suffix()` 与 `exact_raw > exact_base > prefix` 回退匹配；`thinking_extra_body` 支持透传 `provider_preset` 与 `preset_compat`。
+- **有界并发与重试体系加固**：`SystemOneAdapter` 新增 `max_concurrency` 并按调用现场创建 `asyncio.Semaphore`；`_parse_retry_after` 支持 RFC 7231 HTTP-date；`RetryPolicy` 新增 `max_retry_after_seconds` 与 `LLM_STREAM_INVALID_JSON` 传输码；`RoutedDecisionClient` / `RoutedRerankClient` 接入 `retry_policy` 与 `disable_retry`。
+- **多协议流式与消息保真修复**：
+  - `OpenAiCompletionsAdapter` 与 `streaming.py`：保留无结构化推理增量时的 `<think>` 兜底、补齐流式 `reasoning_fallback_into_content`、支持 `list` 形态 `msg.content`、`ToolCallAccumulator` 兼容重复完整函数名、`ThinkTagStreamParser` 支持正文后与多块 `<think>`、`iter_sse_events` 新增 `strict_json=True`（四大 Chat 适配器流式统一启用）；
+  - `OpenAiResponsesAdapter`：监听并 flush `output_item.added`/`function_call_arguments.{delta,done}`/`output_item.done`，`complete()` 接入 `raise_for_inline_error` 与 `status=="failed"` 检查；
+  - `AnthropicMessagesAdapter` & `types.py`：新增 `redacted_thinking` 块与 `thinking_blocks` 字段，流式/非流式逐块保留多 `thinking` 独立 `signature`，空过滤后 assistant 回填 `empty_message_placeholder`，修复 `thinking_budget_tokens=0` 与超 `max_output_tokens` 钳制诊断；
+  - `GoogleGenAiAdapter` & `handoff.py`：处理 `promptFeedback.blockReason` 映射至 `content_filter`，`normalize_finish_reason` 补充 `"image_safety"`/`"jailbreak"`/`"prompt_blocked"`，反查 `tool_result.name` 并透传 `id`，保留响应 `functionCall.id`。
+- **并发与工程健壮性**：`LlmRouter._borrow_http_client` 同一锁临界区内递增 `_inflight_counts` 消除 TOCTOU，`switch_slot` 加锁与快照解析，`_schedule_loop_close` 锁保护并跟踪跨 loop `Future`，`aclose()` 不强关在途 `_retired_clients` 且安全排空后台任务；`FileConfigSource` 改为 `asyncio.to_thread` 并记录热重载告警日志；`judgment.py` 扩展 `chat_options_overrides` 白名单、校验代码 Bug 零重试并单工具自动绑定 `tool_choice`。
+
 ## [1.0.0] - 2026-12-19
 
 - **正式版 GA 发布**：基于 `v1.0.0-rc.3` 稳定基线正式升版至 `1.0.0`（PyPI `1.0.0`），保留 `LlmRouter` 协同池化、`aclose_current_loop()`、跨线程 ACM 退栈与 `httpx>=0.27,<1.0` 约束。

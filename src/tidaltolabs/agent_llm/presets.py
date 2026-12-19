@@ -1,14 +1,36 @@
-"""主流国际与国内模型网关预设注册表（零重依赖、支持按 base_url 自动识别与通用兜底）。"""
+"""主流国际与国内模型网关预设注册表（零重依赖、支持 JSON 数据目录、外部覆写与按 base_url 自动识别）。"""
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from importlib.resources import files
+from pathlib import Path
 from typing import Any
 
 from tidaltolabs.agent_llm.errors import ProviderConfigError
 from tidaltolabs.agent_llm.types import AuthConfig, AuthType, ProviderConfig
+
+_VALID_AUTH_TYPES: frozenset[str] = frozenset({"none", "bearer", "header", "query"})
+_ALLOWED_ROOT_KEYS: frozenset[str] = frozenset({"schema_version", "presets"})
+_ALLOWED_PRESET_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "display_name",
+        "default_api",
+        "default_base_url",
+        "default_auth_type",
+        "default_auth_header",
+        "default_query_param",
+        "default_headers",
+        "url_patterns",
+        "default_compat",
+        "models_endpoint_path",
+        "api_version_default",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -78,222 +100,180 @@ class ProviderPreset:
         )
 
 
-#: 内置国内外主流网关预设表（吸收 zcode / pi-ai / LiteLLM 公开标准端点特征）。
-DEFAULT_PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
-    # ---- 国际主流网关 ----
-    ProviderPreset(
-        id="openai",
-        display_name="OpenAI Official",
-        default_api="openai-completions",
-        default_base_url="https://api.openai.com/v1",
-        url_patterns=(r"://api\.openai\.com(?:/|$)",),
-        default_compat={"supports_top_k": False},
-    ),
-    ProviderPreset(
-        id="anthropic",
-        display_name="Anthropic Official",
-        default_api="anthropic-messages",
-        default_base_url="https://api.anthropic.com",
-        default_auth_type="header",
-        default_auth_header="x-api-key",
-        default_headers={"anthropic-version": "2023-06-01"},
-        url_patterns=(r"://api\.anthropic\.com(?:/|$)",),
-        models_endpoint_path="/v1/models",
-        default_compat={
-            "cache_strategy": "anthropic_cache_control",
-            "mutually_exclusive_temp_top_p": True,
-            "supports_temperature_with_thinking": False,
-        },
-    ),
-    ProviderPreset(
-        id="google",
-        display_name="Google Gemini API",
-        default_api="google-genai",
-        default_base_url="https://generativelanguage.googleapis.com/v1beta",
-        default_auth_type="query",
-        default_query_param="key",
-        url_patterns=(r"://generativelanguage\.googleapis\.com(?:/|$)",),
-        models_endpoint_path="/models",
-    ),
-    ProviderPreset(
-        id="openrouter",
-        display_name="OpenRouter",
-        default_api="openai-completions",
-        default_base_url="https://openrouter.ai/api/v1",
-        default_headers={"X-Title": "TidaltoLabs Agent"},
-        url_patterns=(r"://openrouter\.ai(?:/|$)",),
-        default_compat={
-            "thinking_control": "openrouter",
-            "reasoning_extract": "both",
-            "supports_usage_in_streaming": True,
-        },
-    ),
-    ProviderPreset(
-        id="azure",
-        display_name="Azure OpenAI",
-        default_api="openai-completions",
-        default_base_url="",
-        default_auth_type="header",
-        default_auth_header="api-key",
-        url_patterns=(
-            r"\.openai\.azure\.com(?:/|$)",
-            r"\.cognitiveservices\.azure\.com(?:/|$)",
-        ),
-        api_version_default="2024-10-21",
-        default_compat={"supports_top_k": False},
-    ),
-    ProviderPreset(
-        id="ollama",
-        display_name="Ollama Local",
-        default_api="openai-completions",
-        default_base_url="http://127.0.0.1:11434/v1",
-        default_auth_type="none",
-        url_patterns=(r"://(?:localhost|127\.0\.0\.1|0\.0\.0\.0):11434(?:/|$)",),
-        default_compat={
-            "thinking_control": "ollama",
-            "supports_usage_in_streaming": False,
-        },
-    ),
-    ProviderPreset(
-        id="vllm",
-        display_name="vLLM OpenAI Server",
-        default_api="openai-completions",
-        default_base_url="http://127.0.0.1:8000/v1",
-        default_auth_type="bearer",
-        default_compat={
-            "thinking_budget_field": "thinking_token_budget",
-        },
-    ),
-    ProviderPreset(
-        id="sglang",
-        display_name="SGLang OpenAI Server",
-        default_api="openai-completions",
-        default_base_url="http://127.0.0.1:30000/v1",
-        default_auth_type="bearer",
-        default_compat={
-            "thinking_budget_field": "thinking_budget",
-        },
-    ),
-    # ---- 国内主流模型与云网关 ----
-    ProviderPreset(
-        id="deepseek",
-        display_name="DeepSeek Official",
-        default_api="openai-completions",
-        default_base_url="https://api.deepseek.com/v1",
-        url_patterns=(r"://api\.deepseek\.com(?:/|$)",),
-        default_compat={
-            "thinking_control": "deepseek_thinking",
-            "reasoning_extract": "reasoning_content",
-            "flatten_text_content_list": True,
-            "requires_reasoning_content_in_tool_loop": True,
-        },
-    ),
-    ProviderPreset(
-        id="dashscope",
-        display_name="Alibaba DashScope / Bailian",
-        default_api="openai-completions",
-        default_base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-        url_patterns=(
-            r"://dashscope(?:-intl)?\.aliyuncs\.com(?:/|$)",
-            r"://coding\.dashscope\.aliyuncs\.com(?:/|$)",
-            r"\.maas\.aliyuncs\.com(?:/|$)",
-        ),
-        default_compat={
-            "thinking_control": "dashscope",
-            "thinking_budget_field": "thinking_budget",
-            "reasoning_extract": "reasoning_content",
-            "drop_cache_control": False,
-        },
-    ),
-    ProviderPreset(
-        id="zhipu",
-        display_name="Zhipu BigModel / Z.ai",
-        default_api="openai-completions",
-        default_base_url="https://open.bigmodel.cn/api/paas/v4",
-        url_patterns=(
-            r"://open\.bigmodel\.cn(?:/|$)",
-            r"://api\.z\.ai(?:/|$)",
-        ),
-        models_endpoint_path="/models",
-        default_compat={
-            "thinking_control": "zai",
-            "max_tokens_field": "max_tokens",
-            "flatten_text_content_list": True,
-            "requires_reasoning_content_in_tool_loop": True,
-            "min_temperature": 0.01,
-            "zai_tool_stream": True,
-        },
-    ),
-    ProviderPreset(
-        id="moonshot",
-        display_name="Moonshot AI / Kimi",
-        default_api="openai-completions",
-        default_base_url="https://api.moonshot.cn/v1",
-        url_patterns=(
-            r"://api\.moonshot\.(?:cn|ai)(?:/|$)",
-            r"://api\.kimi\.(?:com|ai)(?:/|$)",
-        ),
-        default_compat={
-            "thinking_control": "zai",
-            "reasoning_extract": "reasoning_content",
-            "requires_reasoning_content_in_tool_loop": True,
-            "min_temperature": 0.0,
-        },
-    ),
-    ProviderPreset(
-        id="minimax",
-        display_name="MiniMax",
-        default_api="openai-completions",
-        default_base_url="https://api.minimaxi.com/v1",
-        url_patterns=(
-            r"://api\.minimax(?:i)?\.(?:chat|com|cn)(?:/|$)",
-        ),
-        default_compat={
-            "thinking_control": "minimax",
-            "reasoning_extract": "reasoning_content",
-            "min_temperature": 0.01,
-            "drop_cache_control": False,
-        },
-    ),
-    ProviderPreset(
-        id="volcengine",
-        display_name="Volcengine Ark / Doubao",
-        default_api="openai-completions",
-        default_base_url="https://ark.cn-beijing.volces.com/api/v3",
-        url_patterns=(r"://ark\.[^/]*volces\.com(?:/|$)",),
-        models_endpoint_path="/models",
-        default_compat={
-            "thinking_control": "volcengine",
-            "reasoning_extract": "reasoning_content",
-        },
-    ),
-    ProviderPreset(
-        id="siliconflow",
-        display_name="SiliconFlow",
-        default_api="openai-completions",
-        default_base_url="https://api.siliconflow.cn/v1",
-        url_patterns=(r"://api\.siliconflow\.(?:cn|com)(?:/|$)",),
-        default_compat={
-            "reasoning_extract": "reasoning_content",
-        },
-    ),
-    ProviderPreset(
-        id="generic",
-        display_name="Generic Wire Protocol Fallback",
-        default_api="openai-completions",
-    ),
-)
+def _validate_preset_entry(entry: Any, idx: int) -> ProviderPreset:
+    """严格校验单条预设 JSON 对象并转化为 ProviderPreset。"""
+    if not isinstance(entry, Mapping):
+        raise ValueError(f"presets[{idx}] 必须为对象")
+    unknown = sorted(set(entry.keys()) - _ALLOWED_PRESET_KEYS)
+    if unknown:
+        raise ValueError(f"presets[{idx}] 包含未知字段: {unknown}")
+
+    raw_id = entry.get("id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        raise ValueError(f"presets[{idx}].id 必须为非空字符串")
+    preset_id = raw_id.strip().lower()
+
+    raw_name = entry.get("display_name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise ValueError(f"presets[{idx}].display_name 必须为非空字符串")
+    display_name = raw_name.strip()
+
+    default_api = entry.get("default_api", "openai-completions")
+    if not isinstance(default_api, str) or not default_api.strip():
+        raise ValueError(f"presets[{idx}].default_api 必须为非空字符串")
+
+    default_base_url = entry.get("default_base_url", "")
+    if not isinstance(default_base_url, str):
+        raise ValueError(f"presets[{idx}].default_base_url 必须为字符串")
+
+    raw_auth_type = entry.get("default_auth_type", "bearer")
+    if not isinstance(raw_auth_type, str) or raw_auth_type not in _VALID_AUTH_TYPES:
+        raise ValueError(f"presets[{idx}].default_auth_type 非法: {raw_auth_type!r}")
+    default_auth_type: AuthType = raw_auth_type  # type: ignore[assignment]
+
+    default_auth_header = entry.get("default_auth_header", "Authorization")
+    if not isinstance(default_auth_header, str):
+        raise ValueError(f"presets[{idx}].default_auth_header 必须为字符串")
+
+    default_query_param = entry.get("default_query_param", "key")
+    if not isinstance(default_query_param, str):
+        raise ValueError(f"presets[{idx}].default_query_param 必须为字符串")
+
+    raw_headers = entry.get("default_headers", {})
+    if not isinstance(raw_headers, Mapping):
+        raise ValueError(f"presets[{idx}].default_headers 必须为对象")
+    headers: dict[str, str] = {}
+    for hk, hv in raw_headers.items():
+        if not isinstance(hk, str) or not isinstance(hv, str):
+            raise ValueError(f"presets[{idx}].default_headers 键值必须均为字符串")
+        headers[hk] = hv
+
+    raw_patterns = entry.get("url_patterns", ())
+    if not isinstance(raw_patterns, (list, tuple)):
+        raise ValueError(f"presets[{idx}].url_patterns 必须为字符串数组")
+    patterns: list[str] = []
+    for p_idx, pat in enumerate(raw_patterns):
+        if not isinstance(pat, str) or not pat:
+            raise ValueError(f"presets[{idx}].url_patterns[{p_idx}] 必须为非空字符串")
+        try:
+            re.compile(pat)
+        except re.error as exc:
+            raise ValueError(f"presets[{idx}].url_patterns[{p_idx}] 正则无效 ({pat!r}): {exc}") from exc
+        patterns.append(pat)
+
+    raw_compat = entry.get("default_compat", {})
+    if not isinstance(raw_compat, Mapping):
+        raise ValueError(f"presets[{idx}].default_compat 必须为对象")
+
+    models_endpoint_path = entry.get("models_endpoint_path")
+    if models_endpoint_path is not None and not isinstance(models_endpoint_path, str):
+        raise ValueError(f"presets[{idx}].models_endpoint_path 必须为字符串或 null")
+
+    api_version_default = entry.get("api_version_default")
+    if api_version_default is not None and not isinstance(api_version_default, str):
+        raise ValueError(f"presets[{idx}].api_version_default 必须为字符串或 null")
+
+    return ProviderPreset(
+        id=preset_id,
+        display_name=display_name,
+        default_api=default_api,
+        default_base_url=default_base_url,
+        default_auth_type=default_auth_type,
+        default_auth_header=default_auth_header,
+        default_query_param=default_query_param,
+        default_headers=headers,
+        url_patterns=tuple(patterns),
+        default_compat=dict(raw_compat),
+        models_endpoint_path=models_endpoint_path,
+        api_version_default=api_version_default,
+    )
+
+
+def load_presets_from_json(
+    raw: Mapping[str, Any] | str | bytes,
+    *,
+    require_generic: bool = False,
+) -> tuple[ProviderPreset, ...]:
+    """解析并严格校验网关预设 JSON（拒绝未知键、无效正则与重复 id）。"""
+    if isinstance(raw, (str, bytes)):
+        try:
+            parsed: Any = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"预设 JSON 解析失败: {exc}") from exc
+    else:
+        parsed = raw
+
+    if not isinstance(parsed, Mapping):
+        raise ValueError("预设 JSON 根节点必须为对象")
+    unknown_root = sorted(set(parsed.keys()) - _ALLOWED_ROOT_KEYS)
+    if unknown_root:
+        raise ValueError(f"预设 JSON 根节点包含未知字段: {unknown_root}")
+
+    version = parsed.get("schema_version")
+    if isinstance(version, bool) or version != 1:
+        raise ValueError(f"不支持的预设 schema_version: {version!r}，当前仅支持 1")
+
+    raw_items = parsed.get("presets")
+    if not isinstance(raw_items, list):
+        raise ValueError("预设 JSON 的 presets 字段必须为数组")
+
+    seen_ids: set[str] = set()
+    presets: list[ProviderPreset] = []
+    for idx, entry in enumerate(raw_items):
+        preset = _validate_preset_entry(entry, idx)
+        if preset.id in seen_ids:
+            raise ValueError(f"预设 JSON 包含重复 id: {preset.id!r}")
+        seen_ids.add(preset.id)
+        presets.append(preset)
+
+    if require_generic and "generic" not in seen_ids:
+        raise ValueError("内置预设 JSON 必须包含 'generic' 兜底预设")
+    return tuple(presets)
+
+
+def load_presets_file(path: str | Path, *, require_generic: bool = False) -> tuple[ProviderPreset, ...]:
+    """从指定路径读取并严格校验网关预设 JSON 文件。"""
+    target = Path(path)
+    text = target.read_text(encoding="utf-8")
+    return load_presets_from_json(text, require_generic=require_generic)
+
+
+def _load_builtin_presets() -> tuple[ProviderPreset, ...]:
+    raw_text = (
+        files("tidaltolabs.agent_llm").joinpath("data").joinpath("presets.json").read_text(encoding="utf-8")
+    )
+    return load_presets_from_json(raw_text, require_generic=True)
+
+
+#: 内置国内外主流网关预设表（自 `data/presets.json` 加载，吸收 zcode / pi-ai / LiteLLM 公开标准端点特征）。
+DEFAULT_PROVIDER_PRESETS: tuple[ProviderPreset, ...] = _load_builtin_presets()
 
 
 class ProviderPresetRegistry:
     """可扩展的网关预设注册表：显式 preset > base_url 特征 > generic 纯协议兜底。"""
 
-    def __init__(self, presets: tuple[ProviderPreset, ...] = DEFAULT_PROVIDER_PRESETS) -> None:
-        self._presets: dict[str, ProviderPreset] = {p.id: p for p in presets}
+    def __init__(self, presets: Sequence[ProviderPreset] = DEFAULT_PROVIDER_PRESETS) -> None:
+        self._presets: dict[str, ProviderPreset] = {p.id.strip().lower(): p for p in presets}
 
     def register(self, preset: ProviderPreset) -> None:
         """注册或覆盖网关预设。"""
-        self._presets[preset.id] = preset
+        self._presets[preset.id.strip().lower()] = preset
+
+    def with_overrides(self, presets: Sequence[ProviderPreset]) -> ProviderPresetRegistry:
+        """基于当前注册表派生带覆盖项的新实例（不修改原实例）。"""
+        clone = ProviderPresetRegistry(tuple(self._presets.values()))
+        for preset in presets:
+            clone.register(preset)
+        return clone
+
+    def with_override_file(self, path: str | Path) -> ProviderPresetRegistry:
+        """基于当前注册表加载外部 JSON 覆写文件并派生新实例（不修改原实例）。"""
+        return self.with_overrides(load_presets_file(path, require_generic=False))
+
+    @classmethod
+    def from_file(cls, path: str | Path, *, require_generic: bool = False) -> ProviderPresetRegistry:
+        """从外部 JSON 文件构建独立的网关预设注册表。"""
+        return cls(load_presets_file(path, require_generic=require_generic))
 
     def get(self, preset_id: str) -> ProviderPreset | None:
         """按预设 ID 查询；不存在返回 None。"""
@@ -305,11 +285,14 @@ class ProviderPresetRegistry:
 
     def detect(self, provider: ProviderConfig) -> ProviderPreset:
         """按显式 preset > base_url 正则 > generic 兜底解析供应商预设。"""
+        fallback = self._presets.get("generic")
         if provider.preset:
             explicit = self.get(provider.preset)
             if explicit is not None:
                 return explicit
-            return self._presets["generic"]
+            if fallback is not None:
+                return fallback
+            raise ProviderConfigError("预设注册表缺少 'generic' 兜底预设")
 
         for preset in self._presets.values():
             if preset.id == "generic":
@@ -317,7 +300,9 @@ class ProviderPresetRegistry:
             if preset.matches_url(provider.base_url):
                 return preset
 
-        return self._presets["generic"]
+        if fallback is not None:
+            return fallback
+        raise ProviderConfigError("预设注册表缺少 'generic' 兜底预设")
 
 
 #: 全局默认网关预设注册表

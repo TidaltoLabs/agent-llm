@@ -21,7 +21,6 @@ from tidaltolabs.agent_llm.adapters.noop import NoopDecisionAdapter, NoopRerankA
 from tidaltolabs.agent_llm.adapters.openai_completions import OpenAiCompletionsAdapter
 from tidaltolabs.agent_llm.adapters.openai_embeddings import OpenAiEmbeddingsAdapter
 from tidaltolabs.agent_llm.adapters.openai_responses import OpenAiResponsesAdapter
-from tidaltolabs.agent_llm.adapters.systemone import SystemOneAdapter
 from tidaltolabs.agent_llm.errors import UnsupportedWireApiError
 
 
@@ -36,7 +35,6 @@ class WireApiRegistry:
             "google-genai": GoogleGenAiAdapter(),
         }
         self._decision: dict[str, DecisionWireAdapter] = {
-            "systemone": SystemOneAdapter(),
             "chat-structured-decision": ChatStructuredDecisionAdapter(),
             "noop": NoopDecisionAdapter(),
         }
@@ -121,7 +119,6 @@ __all__ = [
     "OpenAiEmbeddingsAdapter",
     "OpenAiResponsesAdapter",
     "RerankWireAdapter",
-    "SystemOneAdapter",
     "WireApiRegistry",
     "decide_via_chat_client",
 ]

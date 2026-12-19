@@ -90,6 +90,7 @@ class GoogleGenAiAdapter:
         thought_sigs: dict[str, str] = {}
         thinking_sig: str | None = None
         finish_reason = "stop"
+        saw_candidate_finish = False
 
         with map_httpx_errors(provider.id, model.id, stream=True):
             async with client.stream(
@@ -101,16 +102,20 @@ class GoogleGenAiAdapter:
                 timeout=provider.timeout_ms / 1000.0,
             ) as resp:
                 await raise_for_http_error_async(resp, provider.id, model.api)
-                async for _, payload in iter_sse_events(resp):
+                async for _, payload in iter_sse_events(resp, strict_json=True):
                     raise_for_inline_error(payload, provider.id, model.api)
                     if isinstance(payload.get("usageMetadata"), dict):
                         usage = self._extract_usage(payload["usageMetadata"])
+                    prompt_fb = payload.get("promptFeedback")
+                    if not saw_candidate_finish and isinstance(prompt_fb, dict) and prompt_fb.get("blockReason"):
+                        finish_reason = "content_filter"
                     candidates = payload.get("candidates") or []
                     if not candidates:
                         continue
                     cand = candidates[0]
                     if cand.get("finishReason"):
                         finish_reason = str(cand["finishReason"]).lower()
+                        saw_candidate_finish = True
                     content = cand.get("content") or {}
                     for part in content.get("parts") or ():
                         if "text" in part:
@@ -125,7 +130,8 @@ class GoogleGenAiAdapter:
                         elif "functionCall" in part:
                             fc = part["functionCall"]
                             args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                            call_id = f"call_{uuid.uuid4().hex[:12]}"
+                            raw_fc_id = fc.get("id")
+                            call_id = str(raw_fc_id) if raw_fc_id else f"call_{uuid.uuid4().hex[:12]}"
                             sig = part.get("thoughtSignature")
                             if isinstance(sig, str) and sig:
                                 thought_sigs[call_id] = sig
@@ -202,7 +208,8 @@ class GoogleGenAiAdapter:
             elif "functionCall" in part:
                 fc = part["functionCall"]
                 args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                call_id = f"call_{uuid.uuid4().hex[:12]}"
+                raw_fc_id = fc.get("id")
+                call_id = str(raw_fc_id) if raw_fc_id else f"call_{uuid.uuid4().hex[:12]}"
                 sig = part.get("thoughtSignature")
                 if isinstance(sig, str) and sig:
                     thought_sigs[call_id] = sig
@@ -215,11 +222,20 @@ class GoogleGenAiAdapter:
                     )
                 )
 
+        prompt_fb = data.get("promptFeedback")
+        raw_finish = cand.get("finishReason")
+        if raw_finish:
+            finish_reason = str(raw_finish).lower()
+        elif isinstance(prompt_fb, dict) and prompt_fb.get("blockReason"):
+            finish_reason = "content_filter"
+        else:
+            finish_reason = "stop"
+
         return ChatResponse(
             content="".join(texts),
             thinking="\n".join(thinkings),
             tool_calls=tuple(tcs),
-            finish_reason=str(cand.get("finishReason") or "stop").lower(),
+            finish_reason=finish_reason,
             model=model.model_name,
             usage=self._extract_usage(data.get("usageMetadata")),
             latency_ms=int((time.monotonic() - started) * 1000),

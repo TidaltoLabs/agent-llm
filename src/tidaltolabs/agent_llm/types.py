@@ -24,7 +24,18 @@ def normalize_finish_reason(
         return "tool_calls"
     if text in {"length", "max_tokens", "max_output_tokens"}:
         return "length"
-    if text in {"content_filter", "safety", "recitation", "refusal", "blocklist", "prohibited_content", "spii"}:
+    if text in {
+        "content_filter",
+        "safety",
+        "recitation",
+        "refusal",
+        "blocklist",
+        "prohibited_content",
+        "spii",
+        "image_safety",
+        "jailbreak",
+        "prompt_blocked",
+    }:
         return "content_filter"
     if has_tool_calls and text in {"", "stop", "end_turn"}:
         return "tool_calls"
@@ -149,6 +160,7 @@ class LlmKitConfig:
 LlmBlockType = Literal[
     "text",
     "thinking",
+    "redacted_thinking",
     "tool_call",
     "tool_result",
     "image",
@@ -159,7 +171,7 @@ LlmBlockType = Literal[
 
 _VALID_MESSAGE_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"})
 _VALID_BLOCK_TYPES: frozenset[str] = frozenset(
-    {"text", "thinking", "tool_call", "tool_result", "image", "audio", "file", "artifact_ref"}
+    {"text", "thinking", "redacted_thinking", "tool_call", "tool_result", "image", "audio", "file", "artifact_ref"}
 )
 
 
@@ -183,6 +195,7 @@ class LlmContentBlock:
     text: str = ""
     thinking: str = ""
     signature: str | None = None
+    data: str = ""
     call_id: str = ""
     name: str = ""
     arguments: dict[str, Any] = field(default_factory=dict)
@@ -282,6 +295,7 @@ class ChatStreamChunk:
     latency_ms: int = 0
     thinking_signature: str | None = None
     thought_signatures: dict[str, str] = field(default_factory=dict)
+    thinking_blocks: tuple[LlmContentBlock, ...] = ()
 
     @property
     def normalized_finish_reason(self) -> NormalizedFinishReason:
@@ -302,6 +316,7 @@ class ChatResponse:
     latency_ms: int = 0
     thinking_signature: str | None = None
     thought_signatures: dict[str, str] = field(default_factory=dict)
+    thinking_blocks: tuple[LlmContentBlock, ...] = ()
     api: str = ""
     diagnostics: tuple[str, ...] = ()
 
@@ -318,7 +333,9 @@ class ChatResponse:
     ) -> LlmMessage:
         """将响应转化为带来源元数据的标准 LlmMessage，用于多轮对话与跨模型安全重放。"""
         blocks: list[LlmContentBlock] = []
-        if self.thinking or self.thinking_signature:
+        if self.thinking_blocks:
+            blocks.extend(self.thinking_blocks)
+        elif self.thinking or self.thinking_signature:
             blocks.append(
                 LlmContentBlock(
                     type="thinking",
@@ -573,6 +590,7 @@ def _coerce_block(b: Any) -> LlmContentBlock:
             text=str(b.get("text") or ""),
             thinking=str(b.get("thinking") or ""),
             signature=b.get("signature"),
+            data=str(b.get("data") or ""),
             call_id=str(b.get("call_id") or b.get("callId") or ""),
             name=str(b.get("name") or ""),
             arguments=dict(b.get("arguments") or {}),
@@ -594,6 +612,7 @@ def _coerce_block(b: Any) -> LlmContentBlock:
         text=str(getattr(b, "text", "")),
         thinking=str(getattr(b, "thinking", "")),
         signature=getattr(b, "signature", None),
+        data=str(getattr(b, "data", "") or ""),
         call_id=str(getattr(b, "call_id", "")),
         name=str(getattr(b, "name", "")),
         arguments=dict(getattr(b, "arguments", {}) or {}),

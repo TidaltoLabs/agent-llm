@@ -494,7 +494,7 @@ async def test_openai_responses_anthropic_and_google_genai_wire_roundtrip() -> N
         ),
     )
     assert req_resp.body["instructions"] == "精简回答"
-    assert req_resp.body["reasoning"] == {"effort": "medium"}
+    assert req_resp.body["reasoning"] == {"effort": "medium", "summary": "auto"}
     assert req_resp.body["text"]["format"]["type"] == "json_schema"
     assert req_resp.body["tool_choice"] == {"type": "function", "name": "query_sales"}
     assert "dropped_top_k" in req_resp.diagnostics and "dropped_stop" in req_resp.diagnostics

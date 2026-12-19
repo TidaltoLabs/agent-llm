@@ -59,6 +59,24 @@ class OpenAiCompletionsAdapter:
         self._transform_registry = transform_registry or DEFAULT_TRANSFORM_REGISTRY
 
     @staticmethod
+    def _extract_content_parts(raw: Any) -> str:
+        """提取字符串或 OpenAI 多段 list 形态的文本内容。"""
+        if isinstance(raw, str):
+            return raw
+        if isinstance(raw, list):
+            parts: list[str] = []
+            for item in raw:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    itype = item.get("type")
+                    text_val = item.get("text")
+                    if (itype == "text" or itype is None) and isinstance(text_val, str):
+                        parts.append(text_val)
+            return "".join(parts)
+        return ""
+
+    @staticmethod
     def _extract_reasoning_text(obj: dict[str, Any], field_mode: str) -> str:
         if field_mode == "reasoning_content":
             val = obj.get("reasoning_content")
@@ -146,6 +164,11 @@ class OpenAiCompletionsAdapter:
         finish_reason = "stop"
         extract_mode = assembled.reasoning_extract_mode
         eff_reasoning_field = assembled.effective_reasoning_field
+        resolved_cap = assembled.resolved_capability
+        allow_fallback = resolved_cap.reasoning_fallback_into_content if resolved_cap else False
+        saw_structured_reasoning = False
+        saw_content = False
+        thinking_buf: list[str] = []
 
         with map_httpx_errors(provider.id, model.id, stream=True):
             async with client.stream(
@@ -157,7 +180,7 @@ class OpenAiCompletionsAdapter:
                 timeout=provider.timeout_ms / 1000.0,
             ) as resp:
                 await raise_for_http_error_async(resp, provider.id, model.api)
-                async for _, payload in iter_sse_events(resp):
+                async for _, payload in iter_sse_events(resp, strict_json=True):
                     if payload.get("_done"):
                         break
                     raise_for_inline_error(payload, provider.id, model.api)
@@ -174,17 +197,37 @@ class OpenAiCompletionsAdapter:
                     if extract_mode != "none":
                         r_delta = self._extract_reasoning_text(delta, eff_reasoning_field)
                         if r_delta:
+                            if not saw_structured_reasoning:
+                                # 首次收到结构化推理增量时先冲刷此前 <think> 缓冲避免内容乱序丢失
+                                for kind, piece in think_parser.flush():
+                                    ev_kind: Literal["thinking_delta", "content_delta"] = (
+                                        "thinking_delta" if kind == "thinking" else "content_delta"
+                                    )
+                                    if ev_kind == "thinking_delta":
+                                        thinking_buf.append(piece)
+                                    elif piece:
+                                        saw_content = True
+                                    yield ChatStreamChunk(kind=ev_kind, delta=piece)
+                                saw_structured_reasoning = True
+                            thinking_buf.append(r_delta)
                             yield ChatStreamChunk(kind="thinking_delta", delta=r_delta)
 
-                    c_delta = delta.get("content")
-                    if isinstance(c_delta, str) and c_delta:
-                        if extract_mode in ("auto", "think_tag"):
+                    c_delta = self._extract_content_parts(delta.get("content"))
+                    if c_delta:
+                        use_think_tag = extract_mode in ("auto", "think_tag") or (
+                            extract_mode in ("reasoning_content", "reasoning", "both")
+                            and not saw_structured_reasoning
+                        )
+                        if use_think_tag:
                             for kind, piece in think_parser.feed(c_delta):
-                                ev_kind: Literal["thinking_delta", "content_delta"] = (
-                                    "thinking_delta" if kind == "thinking" else "content_delta"
-                                )
+                                ev_kind = "thinking_delta" if kind == "thinking" else "content_delta"
+                                if ev_kind == "thinking_delta":
+                                    thinking_buf.append(piece)
+                                elif piece:
+                                    saw_content = True
                                 yield ChatStreamChunk(kind=ev_kind, delta=piece)
                         else:
+                            saw_content = True
                             yield ChatStreamChunk(kind="content_delta", delta=c_delta)
 
                     if isinstance(delta.get("tool_calls"), list):
@@ -194,11 +237,19 @@ class OpenAiCompletionsAdapter:
             flush_kind: Literal["thinking_delta", "content_delta"] = (
                 "thinking_delta" if kind == "thinking" else "content_delta"
             )
+            if flush_kind == "thinking_delta":
+                thinking_buf.append(piece)
+            elif piece:
+                saw_content = True
             yield ChatStreamChunk(kind=flush_kind, delta=piece)
+
+        built_calls = tc_acc.build()
+        if not saw_content and not built_calls and thinking_buf and allow_fallback:
+            yield ChatStreamChunk(kind="content_delta", delta="".join(thinking_buf))
 
         yield ChatStreamChunk(
             kind="done",
-            tool_calls=tc_acc.build(),
+            tool_calls=built_calls,
             finish_reason=finish_reason,
             usage=usage,
             latency_ms=int((time.monotonic() - started) * 1000),
@@ -242,13 +293,16 @@ class OpenAiCompletionsAdapter:
         choices = data.get("choices") or []
         first = choices[0] if choices else {}
         msg = first.get("message") or {}
-        raw_content = str(msg.get("content") or "")
+        raw_content = self._extract_content_parts(msg.get("content"))
         extract_mode = assembled.reasoning_extract_mode
         eff_reasoning_field = assembled.effective_reasoning_field
         raw_reasoning = (
             "" if extract_mode == "none" else self._extract_reasoning_text(msg, eff_reasoning_field)
         )
-        if extract_mode in ("auto", "think_tag"):
+        use_think_tag = extract_mode in ("auto", "think_tag") or (
+            extract_mode in ("reasoning_content", "reasoning", "both") and not raw_reasoning
+        )
+        if use_think_tag:
             tag_thinking, clean_content = split_think_content(raw_content)
         else:
             tag_thinking, clean_content = "", raw_content

@@ -531,10 +531,10 @@ async def test_probe_context_window_double_secret() -> None:
         calls += 1
         body = json.loads(request.content.decode("utf-8"))
         prompt = body["messages"][0]["content"]
-        head_line = [ln for ln in prompt.splitlines() if "开头口令" in ln][0]
-        head_secret = head_line.split("开头口令）：")[1].split("。")[0]
-        mid_line = [ln for ln in prompt.splitlines() if "中间口令：" in ln][0]
-        mid_secret = mid_line.split("中间口令：")[1].rstrip("】")
+        head_line = [ln for ln in prompt.splitlines() if "HEAD_TOKEN) is:" in ln][0]
+        head_secret = head_line.split("HEAD_TOKEN) is:")[1].split(".")[0].strip()
+        mid_line = [ln for ln in prompt.splitlines() if ln.startswith("[MIDDLE_TOKEN:")][0]
+        mid_secret = mid_line.split("[MIDDLE_TOKEN:")[1].rstrip("]").strip()
 
         if calls == 1:
             # 32K 档首次瞬时 502，二次重试双口令完整召回

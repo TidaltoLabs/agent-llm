@@ -14,6 +14,7 @@ from tidaltolabs.agent_llm.adapters.base import (
     parse_json_object,
     raise_for_http_error,
     raise_for_http_error_async,
+    raise_for_inline_error,
 )
 from tidaltolabs.agent_llm.assembly import (
     DEFAULT_TRANSFORM_REGISTRY,
@@ -28,6 +29,7 @@ from tidaltolabs.agent_llm.types import (
     ChatOptions,
     ChatResponse,
     ChatStreamChunk,
+    LlmContentBlock,
     LlmMessage,
     ModelSpec,
     ProviderConfig,
@@ -113,6 +115,7 @@ class AnthropicMessagesAdapter:
         active_blocks: dict[int, dict[str, Any]] = {}
         tool_calls: list[ToolCall] = []
         thinking_sigs: dict[int, list[str]] = {}
+        thinking_blocks_by_idx: dict[int, dict[str, Any]] = {}
 
         with map_httpx_errors(provider.id, model.id, stream=True):
             async with client.stream(
@@ -124,22 +127,39 @@ class AnthropicMessagesAdapter:
                 timeout=provider.timeout_ms / 1000.0,
             ) as resp:
                 await raise_for_http_error_async(resp, provider.id, model.api)
-                async for ev_name, payload in iter_sse_events(resp):
+                async for ev_name, payload in iter_sse_events(resp, strict_json=True):
                     if ev_name == "message_start":
                         msg_obj = payload.get("message") or {}
                         usage = self._extract_usage(msg_obj.get("usage"))
                     elif ev_name == "content_block_start":
                         idx = int(payload.get("index", 0))
                         blk = payload.get("content_block") or {}
-                        if blk.get("type") == "tool_use":
+                        btype = blk.get("type")
+                        if btype == "tool_use":
                             active_blocks[idx] = {
                                 "id": str(blk.get("id") or ""),
                                 "name": str(blk.get("name") or ""),
                                 "raw": "",
                             }
-                        elif blk.get("type") == "thinking" and isinstance(blk.get("signature"), str):
-                            if blk["signature"]:
-                                thinking_sigs.setdefault(idx, []).append(blk["signature"])
+                        elif btype == "thinking":
+                            init_thinking = [str(blk["thinking"])] if blk.get("thinking") else []
+                            init_sig = (
+                                [str(blk["signature"])]
+                                if isinstance(blk.get("signature"), str) and blk["signature"]
+                                else []
+                            )
+                            thinking_blocks_by_idx[idx] = {
+                                "type": "thinking",
+                                "thinking": init_thinking,
+                                "signature": init_sig,
+                            }
+                            if init_sig:
+                                thinking_sigs.setdefault(idx, []).extend(init_sig)
+                        elif btype == "redacted_thinking":
+                            thinking_blocks_by_idx[idx] = {
+                                "type": "redacted_thinking",
+                                "data": str(blk.get("data") or ""),
+                            }
                     elif ev_name == "content_block_delta":
                         idx = int(payload.get("index", 0))
                         delta = payload.get("delta") or {}
@@ -151,10 +171,20 @@ class AnthropicMessagesAdapter:
                         elif dtype == "thinking_delta":
                             think_piece = str(delta.get("thinking") or "")
                             if think_piece:
+                                tb = thinking_blocks_by_idx.setdefault(
+                                    idx,
+                                    {"type": "thinking", "thinking": [], "signature": []},
+                                )
+                                tb["thinking"].append(think_piece)
                                 yield ChatStreamChunk(kind="thinking_delta", delta=think_piece)
                         elif dtype == "signature_delta":
                             sig_piece = str(delta.get("signature") or "")
                             if sig_piece:
+                                tb = thinking_blocks_by_idx.setdefault(
+                                    idx,
+                                    {"type": "thinking", "thinking": [], "signature": []},
+                                )
+                                tb["signature"].append(sig_piece)
                                 thinking_sigs.setdefault(idx, []).append(sig_piece)
                         elif dtype == "input_json_delta" and idx in active_blocks:
                             active_blocks[idx]["raw"] += str(delta.get("partial_json") or "")
@@ -186,18 +216,26 @@ class AnthropicMessagesAdapter:
                             )
                     elif ev_name == "error":
                         raw_err = payload.get("error")
-                        err_obj: dict[str, Any] = raw_err if isinstance(raw_err, dict) else payload
-                        err_type = str(err_obj.get("type") or "anthropic_stream_error")
-                        err_msg = str(err_obj.get("message") or f"{provider.id} Anthropic 流式返回 error 事件")
-                        if err_type == "rate_limit_error":
-                            status_code, retryable = 429, True
-                        elif err_type == "overloaded_error":
-                            status_code, retryable = 503, True
-                        elif err_type == "api_error":
-                            status_code, retryable = 502, True
-                        else:
-                            status_code, retryable = 400, False
-                        raise LlmError(err_type, err_msg, status_code=status_code, retryable=retryable)
+                        if isinstance(raw_err, dict):
+                            raise_for_inline_error({"error": raw_err}, provider.id, model.api)
+                        elif payload.get("type") or payload.get("message"):
+                            raise_for_inline_error(
+                                {
+                                    "error": {
+                                        "type": payload.get("type") or "anthropic_stream_error",
+                                        "message": payload.get("message")
+                                        or f"{provider.id} Anthropic 流式返回 error 事件",
+                                    }
+                                },
+                                provider.id,
+                                model.api,
+                            )
+                        raise LlmError(
+                            "anthropic_stream_error",
+                            f"{provider.id} Anthropic 流式返回 error 事件",
+                            status_code=502,
+                            retryable=False,
+                        )
 
         # 流在 max_tokens 截断或早断时可能未发 content_block_stop，需统一 flush 未闭合 tool_use 块
         for idx in sorted(active_blocks):
@@ -217,6 +255,19 @@ class AnthropicMessagesAdapter:
         if thinking_sigs:
             last_idx = max(thinking_sigs)
             full_sig = "".join(thinking_sigs[last_idx]) or None
+        ordered_thinking_blocks: list[LlmContentBlock] = []
+        for idx in sorted(thinking_blocks_by_idx):
+            entry = thinking_blocks_by_idx[idx]
+            if entry["type"] == "redacted_thinking":
+                if entry["data"]:
+                    ordered_thinking_blocks.append(LlmContentBlock(type="redacted_thinking", data=entry["data"]))
+            else:
+                t_text = "".join(entry["thinking"])
+                t_sig = "".join(entry["signature"]) or None
+                if t_text or t_sig:
+                    ordered_thinking_blocks.append(
+                        LlmContentBlock(type="thinking", thinking=t_text, signature=t_sig)
+                    )
         yield ChatStreamChunk(
             kind="done",
             tool_calls=tuple(tool_calls),
@@ -224,6 +275,7 @@ class AnthropicMessagesAdapter:
             usage=usage,
             latency_ms=int((time.monotonic() - started) * 1000),
             thinking_signature=full_sig,
+            thinking_blocks=tuple(ordered_thinking_blocks),
         )
 
     async def complete(
@@ -259,9 +311,11 @@ class AnthropicMessagesAdapter:
             )
             raise_for_http_error(resp, provider.id, model.api)
             data = parse_json_object(resp, provider.id)
+            raise_for_inline_error(data, provider.id, model.api)
 
         texts: list[str] = []
         thinkings: list[str] = []
+        thinking_blocks: list[LlmContentBlock] = []
         last_signature: str | None = None
         tcs: list[ToolCall] = []
         for blk in data.get("content") or ():
@@ -269,9 +323,17 @@ class AnthropicMessagesAdapter:
             if btype == "text":
                 texts.append(str(blk.get("text") or ""))
             elif btype == "thinking":
-                thinkings.append(str(blk.get("thinking") or ""))
-                if isinstance(blk.get("signature"), str) and blk["signature"]:
-                    last_signature = blk["signature"]
+                t_text = str(blk.get("thinking") or "")
+                sig_val = str(blk["signature"]) if isinstance(blk.get("signature"), str) and blk["signature"] else None
+                thinkings.append(t_text)
+                if sig_val:
+                    last_signature = sig_val
+                if t_text or sig_val:
+                    thinking_blocks.append(LlmContentBlock(type="thinking", thinking=t_text, signature=sig_val))
+            elif btype == "redacted_thinking":
+                redacted_data = str(blk.get("data") or "")
+                if redacted_data:
+                    thinking_blocks.append(LlmContentBlock(type="redacted_thinking", data=redacted_data))
             elif btype == "tool_use":
                 args, raw_args = _parse_anthropic_tool_input(blk.get("input"))
                 tcs.append(
@@ -294,4 +356,5 @@ class AnthropicMessagesAdapter:
             thinking_signature=last_signature,
             api=model.api,
             diagnostics=assembled.diagnostics,
+            thinking_blocks=tuple(thinking_blocks),
         )
