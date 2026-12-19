@@ -449,6 +449,7 @@ class LlmRouter:
         self._client_exit_cbs: dict[int, Callable[[], Awaitable[None]]] = {}
         self._inflight_counts: dict[int, int] = {}
         self._retired_clients: dict[int, httpx.AsyncClient] = {}
+        self._bg_close_tasks: set[asyncio.Task[None]] = set()
         self._pool_lock = threading.RLock()
         self._unwatch: Any = None
         self._slot_overrides: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
@@ -618,12 +619,19 @@ class LlmRouter:
 
     def _schedule_loop_close(self, lp: asyncio.AbstractEventLoop, client: httpx.AsyncClient) -> bool:
         """尝试将非当前活跃事件循环的客户端关闭操作投递回所属 loop 线程执行。"""
-        if client.is_closed or lp.is_closed():
+        if (client.is_closed and id(client) not in self._client_exit_cbs) or lp.is_closed():
             return False
 
         def _enqueue() -> None:
-            if not client.is_closed:
-                lp.create_task(self._safe_aclose_client(client))
+            # 即使 client.is_closed 已为 True，只要仍挂有 ACM 退出回调就必须调度退出以免悬空
+            coro = self._safe_aclose_client(client)
+            try:
+                task = lp.create_task(coro)
+            except RuntimeError:
+                coro.close()
+                return
+            self._bg_close_tasks.add(task)
+            task.add_done_callback(self._bg_close_tasks.discard)
 
         try:
             lp.call_soon_threadsafe(_enqueue)
@@ -707,6 +715,7 @@ class LlmRouter:
         if need_factory_create:
             created = await self._create_provider_http_client(provider)
             discard_created: httpx.AsyncClient | None = None
+            stale_replaced: httpx.AsyncClient | None = None
             with self._pool_lock:
                 # 工厂异步创建期间可能发生 reload()，重获锁后必须二次校验当前配置未变更
                 if is_stale_provider or self._config.providers.get(provider.id) != provider:
@@ -720,10 +729,17 @@ class LlmRouter:
                         client = existing
                         discard_created = created
                     else:
+                        if existing is not None and id(existing) in self._client_exit_cbs:
+                            if self._inflight_counts.get(id(existing), 0) > 0:
+                                self._retired_clients[id(existing)] = existing
+                            else:
+                                stale_replaced = existing
                         pool[provider.id] = created
                         client = created
             if discard_created is not None:
                 await self._safe_aclose_client(discard_created)
+            if stale_replaced is not None:
+                await self._safe_aclose_client(stale_replaced)
         assert client is not None
         with self._pool_lock:
             cid = id(client)

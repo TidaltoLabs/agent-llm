@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## [1.0.0-rc.3] - 2026-12-19
+
+- 修复 `LlmRouter._borrow_http_client` 覆盖已关闭 `existing` 客户端时未退出 `_client_exit_cbs` ACM 的泄漏问题（有在途借用移入 `_retired_clients`，无在途锁外安全退出）。
+- 修复 `_schedule_loop_close` 判定与 `_enqueue()` 门控：即使 `client.is_closed` 为真，只要仍挂有 ACM 退出回调就必须调度原 loop 退出。
+- 收紧 `httpx>=0.27,<1.0` 主版本上界；全 8 仓锁步对齐 `v1.0.0-rc.3`（PyPI `1.0.0rc3`）。
+
 ## [1.0.0-rc.2] - 2026-12-19
 
 - 支持 `LlmRouter(http_client_factory=..., loop_isolated_clients=True)` 协同池化与普通 `httpx.AsyncClient` / ACM 双形态工厂兼容。

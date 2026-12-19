@@ -157,7 +157,7 @@ async def test_dict_config_from_file_v1_dedup_and_rerank_fallback(tmp_path: Path
     import tidaltolabs.agent_llm as pkg
     from tidaltolabs.agent_llm import DecisionQuestion
 
-    assert pkg.__version__ == "1.0.0rc2"
+    assert pkg.__version__ == "1.0.0rc3"
 
     dict_cfg = {
         "providers": {
@@ -850,3 +850,92 @@ def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> No
         httpd.shutdown()
         httpd.server_close()
         server_thread.join(timeout=2)
+
+
+def test_llm_router_replaced_closed_client_and_cross_thread_acm_exit() -> None:
+    """验证覆盖已关闭 existing 客户端及跨线程关闭时，均能正确退出 _client_exit_cbs ACM。"""
+    import threading
+
+    cfg = LlmKitConfig(
+        providers={
+            "p1": ProviderConfig(id="p1", base_url="https://api.example.com", auth=AuthConfig(type="none"))
+        },
+        models={
+            "p1/m1": ModelSpec(
+                id="p1/m1",
+                provider="p1",
+                model_name="m1",
+                kind="chat",
+                api="openai-completions",
+            )
+        },
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p1/m1")},
+    )
+    provider = cfg.providers["p1"]
+    exits = 0
+
+    @contextlib.asynccontextmanager
+    async def _factory(p: ProviderConfig) -> AsyncIterator[httpx.AsyncClient]:
+        nonlocal exits
+        async with httpx.AsyncClient(timeout=p.timeout_ms / 1000.0) as c:
+            yield c
+        exits += 1
+
+    # 1. 同一 loop 内提前关闭 existing 后再次借用，重建时必须退出旧 ACM
+    router_replace = LlmRouter(cfg, http_client_factory=_factory, loop_isolated_clients=True)
+
+    async def _run_replace() -> None:
+        async with router_replace._borrow_http_client(provider) as c1:
+            await c1.aclose()
+            assert c1.is_closed is True
+        async with router_replace._borrow_http_client(provider) as c2:
+            assert c2 is not c1 and not c2.is_closed
+        await router_replace.aclose_current_loop()
+
+    asyncio.run(_run_replace())
+    assert exits == 2
+    assert len(router_replace._client_exit_cbs) == 0
+
+    # 2. 跨线程调度关闭已关闭但仍挂有 ACM 回调的客户端
+    exits_xt = 0
+
+    @contextlib.asynccontextmanager
+    async def _factory_xt(p: ProviderConfig) -> AsyncIterator[httpx.AsyncClient]:
+        nonlocal exits_xt
+        async with httpx.AsyncClient(timeout=p.timeout_ms / 1000.0) as c:
+            yield c
+        exits_xt += 1
+
+    router_xt = LlmRouter(cfg, http_client_factory=_factory_xt, loop_isolated_clients=True)
+    ready = threading.Event()
+    done = threading.Event()
+    bg_loop: asyncio.AbstractEventLoop | None = None
+    bg_client: httpx.AsyncClient | None = None
+
+    def _bg_loop() -> None:
+        async def _inner() -> None:
+            nonlocal bg_loop, bg_client
+            loop = asyncio.get_running_loop()
+            async with router_xt._borrow_http_client(provider) as c:
+                await c.aclose()
+                bg_client = c
+                bg_loop = loop
+            ready.set()
+            while not done.is_set():
+                await asyncio.sleep(0.01)
+
+        asyncio.run(_inner())
+
+    th = threading.Thread(target=_bg_loop, daemon=True)
+    th.start()
+    assert ready.wait(timeout=3)
+    assert bg_loop is not None and bg_client is not None
+    scheduled = router_xt._schedule_loop_close(bg_loop, bg_client)
+    assert scheduled is True
+    for _ in range(50):
+        if exits_xt == 1:
+            break
+        threading.Event().wait(0.02)
+    done.set()
+    th.join(timeout=3)
+    assert exits_xt == 1
