@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-`TidaltoLabs/agent-kit` 的 **L0 统一多模型路由、四层能力解析与结构化决策底座**（PEP 420 原生命名空间包 `tidaltolabs.agent_llm`，当前基准版本 `1.0.0b8`）。
+`TidaltoLabs/agent-kit` 的 **L0 统一多模型路由、四层能力解析与结构化决策底座**（PEP 420 原生命名空间包 `tidaltolabs.agent_llm`，当前基准版本 `1.0.0`）。
 
 将业界 OpenAI（Chat Completions 与 Responses API 双 Wire）、Anthropic Messages、Google Gemini GenerateContent 四大主流对话协议、国内模型思考态与兼容怪癖（DeepSeek / Qwen / GLM / Kimi / MiniMax / 豆包 / vLLM / SGLang / Ollama）、以及结构化概率决策网关（System One `/v1/systemone`）、Embedding、Rerank 统一收口为一套标准化输入/输出与透明故障切换架构。
 
@@ -24,14 +24,14 @@ flowchart TB
 
 ## 安装
 
-当前总仓统一预发布基准为 **`1.0.0b8`**（要求 Python `>=3.11`）：
+当前总仓统一预发布基准为 **`1.0.0`**（要求 Python `>=3.11`）：
 
 ```bash
 # uv（推荐）
-uv add --prerelease=allow "tidaltolabs-agent-llm==1.0.0b8"
+uv add "tidaltolabs-agent-llm==1.0.0"
 
 # pip
-pip install "tidaltolabs-agent-llm==1.0.0b8"
+pip install "tidaltolabs-agent-llm==1.0.0"
 ```
 
 运行时依赖：`httpx>=0.27`、`pyyaml>=6.0`。

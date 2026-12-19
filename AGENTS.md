@@ -8,5 +8,5 @@
 - 遵循通用 Wire API 命名规范（如决策协议统一命名为 `systemone`，严禁将具体模型名或厂商前缀写入协议标识）。
 - **`JudgmentSpec` 安全红线**：`failure_policy` 与 `max_tokens` 必须显式指定（无默认值）；声明为 `fail_closed` 时禁止配置 `fallback`；`build_judgment_messages` 恒产 2 条消息避免历史对话诱发接话。
 - **重试与流式取消红线**：`RetryPolicy` / `stream()` 绝不可吞掉 `asyncio.CancelledError`；流式一旦开始向调用方吐字（`emitted_any=True`），严禁静默切换备选模型重头拼接，必须立即上抛异常。
-- **预发布版本号映射**：Git Tag `vX.Y.Z-beta.N` 对应 `pyproject.toml` 与 `__init__.__version__` 中的 PEP 440 格式 `X.Y.ZbN`（如 `1.0.0b1`）。
+- **版本号映射**：正式版 Git Tag `vX.Y.Z` 对应 `X.Y.Z`；预发布 Git Tag `vX.Y.Z-beta.N` / `vX.Y.Z-rc.N` 对应 PEP 440 `X.Y.ZbN` / `X.Y.ZrcN`。
 - 全量单元测试须使用 `httpx.MockTransport` 在离线条件下通过，且覆盖率 `>= 85%`。
