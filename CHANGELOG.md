@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## [1.0.0] - 2026-12-19
+
+- **正式版 GA 发布**：基于 `v1.0.0-rc.3` 稳定基线正式升版至 `1.0.0`（PyPI `1.0.0`），保留 `LlmRouter` 协同池化、`aclose_current_loop()`、跨线程 ACM 退栈与 `httpx>=0.27,<1.0` 约束。
+
 ## [1.0.0-rc.3] - 2026-12-19
 
 - 修复 `LlmRouter._borrow_http_client` 覆盖已关闭 `existing` 客户端时未退出 `_client_exit_cbs` ACM 的泄漏问题（有在途借用移入 `_retired_clients`，无在途锁外安全退出）。
