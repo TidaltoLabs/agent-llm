@@ -221,6 +221,7 @@ class OpenAiResponsesAdapter(BaseChatWireAdapter):
         completed_item_ids: set[str] = set()
         completed_call_ids: set[str] = set()
         finish_reason_override: str | None = None
+        response_model = model.model_name
 
         def _append_arg_part(key: str, piece: str) -> None:
             nonlocal order_seq
@@ -265,6 +266,11 @@ class OpenAiResponsesAdapter(BaseChatWireAdapter):
                     if payload.get("_done"):
                         break
                     etype = str(payload.get("type") or ev_name)
+                    resp_meta = payload.get("response")
+                    if isinstance(resp_meta, dict) and resp_meta.get("model"):
+                        response_model = str(resp_meta["model"])
+                    elif payload.get("model"):
+                        response_model = str(payload["model"])
                     if etype == "response.output_text.delta":
                         delta = str(payload.get("delta") or "")
                         if delta:
@@ -494,6 +500,8 @@ class OpenAiResponsesAdapter(BaseChatWireAdapter):
             finish_reason=finish_reason_override or ("tool_calls" if tool_calls else "stop"),
             usage=usage,
             latency_ms=int((time.monotonic() - started) * 1000),
+            model=response_model,
+            api=model.api or "openai-responses",
         )
 
     async def complete(

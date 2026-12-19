@@ -339,6 +339,7 @@ class OpenAiCompletionsAdapter(BaseChatWireAdapter):
         saw_structured_reasoning = False
         saw_content = False
         thinking_buf: list[str] = []
+        response_model = model.model_name
 
         with map_httpx_errors(provider.id, model.id, stream=True):
             async with client.stream(
@@ -354,6 +355,8 @@ class OpenAiCompletionsAdapter(BaseChatWireAdapter):
                     if payload.get("_done"):
                         break
                     raise_for_inline_error(payload, provider.id, model.api)
+                    if payload.get("model"):
+                        response_model = str(payload["model"])
                     if isinstance(payload.get("usage"), dict):
                         usage = self._extract_usage(payload["usage"])
                     choices = payload.get("choices") or []
@@ -423,6 +426,8 @@ class OpenAiCompletionsAdapter(BaseChatWireAdapter):
             finish_reason=finish_reason,
             usage=usage,
             latency_ms=int((time.monotonic() - started) * 1000),
+            model=response_model,
+            api=model.api or "openai-completions",
         )
 
     async def complete(

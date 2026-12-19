@@ -310,5 +310,19 @@ class ProviderPresetRegistry:
         raise ProviderConfigError("预设注册表缺少 'generic' 兜底预设")
 
 
+#: Azure OpenAI 默认 API 版本回退值
+DEFAULT_AZURE_API_VERSION = "2024-10-21"
+
+
+def resolve_azure_api_version(
+    provider: ProviderConfig,
+    preset: ProviderPreset | None = None,
+) -> str:
+    """解析 Azure OpenAI 请求的 api-version 参数（provider 覆盖 > preset 默认 > 全局默认）。"""
+    explicit = provider.extra_options.get("api_version")
+    preset_default = preset.api_version_default if preset is not None else None
+    return str(explicit or preset_default or DEFAULT_AZURE_API_VERSION)
+
+
 #: 全局默认网关预设注册表
 DEFAULT_PRESET_REGISTRY = ProviderPresetRegistry()

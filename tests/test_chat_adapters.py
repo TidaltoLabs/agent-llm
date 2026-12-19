@@ -312,3 +312,175 @@ async def test_openai_completions_prompt_cache_hit_tokens_and_clamping() -> None
     assert resp.usage.total_tokens == 105
     assert resp.usage.cached_tokens == 100
     await client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("api", "req_model", "real_model", "sse_with_model", "sse_without_model"),
+    [
+        (
+            "openai-completions",
+            "alias-chat",
+            "gpt-4o-2024-11-20",
+            (
+                'data: {"model":"gpt-4o-2024-11-20","choices":[{"delta":{"content":"hi"}}]}\n\n'
+                'data: {"model":"gpt-4o-2024-11-20","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n"
+            ),
+            (
+                'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n"
+            ),
+        ),
+        (
+            "openai-responses",
+            "alias-resp",
+            "gpt-4.1-2025-04-14",
+            (
+                'event: response.created\n'
+                'data: {"type":"response.created","response":{"id":"r1","model":"gpt-4.1-2025-04-14"}}\n\n'
+                'event: response.output_text.delta\n'
+                'data: {"type":"response.output_text.delta","delta":"hi"}\n\n'
+                'event: response.completed\n'
+                'data: {"type":"response.completed",'
+                '"response":{"id":"r1","model":"gpt-4.1-2025-04-14","status":"completed"}}\n\n'
+            ),
+            (
+                'event: response.output_text.delta\n'
+                'data: {"type":"response.output_text.delta","delta":"hi"}\n\n'
+                'event: response.completed\n'
+                'data: {"type":"response.completed","response":{"id":"r1","status":"completed"}}\n\n'
+            ),
+        ),
+        (
+            "anthropic-messages",
+            "alias-claude",
+            "claude-sonnet-4-20250514",
+            (
+                'event: message_start\n'
+                'data: {"type":"message_start",'
+                '"message":{"model":"claude-sonnet-4-20250514","usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+                'event: content_block_delta\n'
+                'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
+                'event: message_delta\n'
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n'
+            ),
+            (
+                'event: message_start\n'
+                'data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+                'event: content_block_delta\n'
+                'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
+                'event: message_delta\n'
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n'
+            ),
+        ),
+        (
+            "google-genai",
+            "alias-gemini",
+            "gemini-2.5-pro-001",
+            (
+                'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],'
+                '"modelVersion":"gemini-2.5-pro-001"}\n\n'
+            ),
+            (
+                'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}\n\n'
+            ),
+        ),
+    ],
+)
+async def test_four_adapters_stream_done_model_and_api_passthrough(
+    api: str,
+    req_model: str,
+    real_model: str,
+    sse_with_model: str,
+    sse_without_model: str,
+) -> None:
+    """验证 4 家 Chat Adapter 流式 done chunk 透传响应真实 model 与对应 api，缺失时回退请求 model_name。"""
+    call_count = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        sse = sse_with_model if call_count == 1 else sse_without_model
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    cfg = LlmKitConfig(
+        providers={
+            "p": ProviderConfig(
+                id="p",
+                base_url="https://api.local/v1",
+                auth=AuthConfig(type="bearer", token="k"),
+            )
+        },
+        models={"p/m": ModelSpec(id="p/m", provider="p", model_name=req_model, kind="chat", api=api)},
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LlmRouter(cfg, http_client=client)
+
+    chunks_with = [c async for c in router.chat("chat.main").stream([LlmMessage.text("user", "hi")])]
+    assert chunks_with[-1].kind == "done"
+    assert chunks_with[-1].model == real_model
+    assert chunks_with[-1].api == api
+
+    chunks_without = [c async for c in router.chat("chat.main").stream([LlmMessage.text("user", "hi")])]
+    assert chunks_without[-1].kind == "done"
+    assert chunks_without[-1].model == req_model
+    assert chunks_without[-1].api == api
+    await client.aclose()
+
+
+async def test_resolve_azure_api_version_shared_between_assembly_and_ping() -> None:
+    """验证 Azure api-version 统一解析函数优先级及 assembly 与 _ping_pair 行为一致性。"""
+    from tidaltolabs.agent_llm import assemble_chat_request
+    from tidaltolabs.agent_llm.presets import (
+        DEFAULT_AZURE_API_VERSION,
+        ProviderPreset,
+        resolve_azure_api_version,
+    )
+
+    p_plain = ProviderConfig(id="az", base_url="https://demo.openai.azure.com", preset="azure")
+    p_explicit = ProviderConfig(
+        id="az",
+        base_url="https://demo.openai.azure.com",
+        preset="azure",
+        extra_options={"api_version": "2025-02-01-preview"},
+    )
+    preset_custom = ProviderPreset(id="azure", display_name="Azure", api_version_default="2024-12-01")
+    preset_empty = ProviderPreset(id="azure", display_name="Azure", api_version_default=None)
+
+    assert resolve_azure_api_version(p_plain, None) == DEFAULT_AZURE_API_VERSION
+    assert resolve_azure_api_version(p_plain, preset_empty) == DEFAULT_AZURE_API_VERSION
+    assert resolve_azure_api_version(p_plain, preset_custom) == "2024-12-01"
+    assert resolve_azure_api_version(p_explicit, preset_custom) == "2025-02-01-preview"
+
+    captured_ping_params: dict[str, str] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured_ping_params.update(dict(req.url.params))
+        return httpx.Response(200, json={"data": [{"id": "gpt-4o"}]})
+
+    for provider, expected in (
+        (p_plain, DEFAULT_AZURE_API_VERSION),
+        (p_explicit, "2025-02-01-preview"),
+    ):
+        captured_ping_params.clear()
+        model = ModelSpec(id="az/gpt4o", provider="az", model_name="gpt-4o", kind="chat", api="openai-completions")
+        assembled = assemble_chat_request(
+            provider=provider,
+            model=model,
+            messages=[LlmMessage.text("user", "hi")],
+        )
+        assert assembled.params["api-version"] == expected
+
+        cfg = LlmKitConfig(
+            providers={"az": provider},
+            models={"az/gpt4o": model},
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="az/gpt4o")},
+        )
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        router = LlmRouter(cfg, http_client=client)
+        res = await router._ping_pair(provider, model)
+        assert res.ok is True
+        assert captured_ping_params["api-version"] == expected
+        await client.aclose()

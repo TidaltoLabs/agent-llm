@@ -311,6 +311,8 @@ class ChatStreamChunk:
     thinking_signature: str | None = None
     thought_signatures: dict[str, str] = field(default_factory=dict)
     thinking_blocks: tuple[LlmContentBlock, ...] = ()
+    model: str | None = None
+    api: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "thought_signatures", dict(self.thought_signatures))

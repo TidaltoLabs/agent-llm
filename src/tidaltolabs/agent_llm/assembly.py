@@ -20,7 +20,12 @@ from tidaltolabs.agent_llm.handoff import (
     HandoffPolicy,
     _normalize_messages_single_pass,
 )
-from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPreset, ProviderPresetRegistry
+from tidaltolabs.agent_llm.presets import (
+    DEFAULT_PRESET_REGISTRY,
+    ProviderPreset,
+    ProviderPresetRegistry,
+    resolve_azure_api_version,
+)
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
     LlmMessage,
@@ -168,8 +173,7 @@ def _azure_deployment_url_transform(
     if ctx.preset.id != "azure":
         return url
     base = ctx.provider.base_url.rstrip("/")
-    api_ver = str(ctx.provider.extra_options.get("api_version") or ctx.preset.api_version_default or "2024-10-21")
-    params.setdefault("api-version", api_ver)
+    params.setdefault("api-version", resolve_azure_api_version(ctx.provider, ctx.preset))
     if ctx.provider.auth.type == "header" and ctx.provider.auth.token:
         headers.setdefault("api-key", ctx.provider.auth.token)
     if "/openai/deployments/" in base or ctx.model.compat.get("endpoint_path"):

@@ -180,6 +180,7 @@ class GoogleGenAiAdapter(BaseChatWireAdapter):
         thinking_sig: str | None = None
         finish_reason = "stop"
         saw_candidate_finish = False
+        response_model = model.model_name
 
         with map_httpx_errors(provider.id, model.id, stream=True):
             async with client.stream(
@@ -193,6 +194,9 @@ class GoogleGenAiAdapter(BaseChatWireAdapter):
                 await raise_for_http_error_async(resp, provider.id, model.api)
                 async for _, payload in iter_sse_events(resp, strict_json=True):
                     raise_for_inline_error(payload, provider.id, model.api)
+                    raw_model = payload.get("modelVersion") or payload.get("model")
+                    if raw_model:
+                        response_model = str(raw_model)
                     if isinstance(payload.get("usageMetadata"), dict):
                         usage = self._extract_usage(payload["usageMetadata"])
                     prompt_fb = payload.get("promptFeedback")
@@ -241,6 +245,8 @@ class GoogleGenAiAdapter(BaseChatWireAdapter):
             latency_ms=int((time.monotonic() - started) * 1000),
             thinking_signature=thinking_sig,
             thought_signatures=thought_sigs,
+            model=response_model,
+            api=model.api or "google-genai",
         )
 
     async def complete(

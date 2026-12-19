@@ -281,6 +281,7 @@ class AnthropicMessagesAdapter(BaseChatWireAdapter):
         tool_calls: list[ToolCall] = []
         thinking_sigs: dict[int, list[str]] = {}
         thinking_blocks_by_idx: dict[int, dict[str, Any]] = {}
+        response_model = model.model_name
 
         with map_httpx_errors(provider.id, model.id, stream=True):
             async with client.stream(
@@ -295,6 +296,8 @@ class AnthropicMessagesAdapter(BaseChatWireAdapter):
                 async for ev_name, payload in iter_sse_events(resp, strict_json=True):
                     if ev_name == "message_start":
                         msg_obj = payload.get("message") or {}
+                        if isinstance(msg_obj, dict) and msg_obj.get("model"):
+                            response_model = str(msg_obj["model"])
                         usage = self._extract_usage(msg_obj.get("usage"))
                     elif ev_name == "content_block_start":
                         idx = int(payload.get("index", 0))
@@ -448,6 +451,8 @@ class AnthropicMessagesAdapter(BaseChatWireAdapter):
             latency_ms=int((time.monotonic() - started) * 1000),
             thinking_signature=full_sig,
             thinking_blocks=tuple(ordered_thinking_blocks),
+            model=response_model,
+            api=model.api or "anthropic-messages",
         )
 
     async def complete(

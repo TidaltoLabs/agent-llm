@@ -24,6 +24,9 @@
   - 将 `capabilities.py`（711 → 529 LOC）的 JSON Schema 校验加载逻辑拆出至 `capabilities_loader.py` 并显式重导出；将 `assembly.py` 与 `handoff.py` 的双遍 thinking 清洗合并为单趟 `_normalize_messages_single_pass`，并将 `handoff.py` 21 行手写块克隆改为 `dataclasses.replace`；
   - 对大规格 Spec / Options 数据类（`ProviderConfig`、`ModelSpec`、`ChatOptions`、`JudgmentSpec`、`ModelCapability`、`ResolvedCapability`、`ProviderPreset`、`TransformContext`、`AssembledRequest`、`RouterOptions`）启用 `kw_only=True`，并对可变 `dict`/`Sequence` 字段补齐 `__post_init__` 防污染拷贝；
   - 补充空 `choices: []`、重复 `tool_call_id` / 复用 `index`、流中途断连（`RemoteProtocolError`）、多协议 HTTP 200 内联错误 VCR 夹具与可插拔 `WireApiRegistry` 回归用例。
+- **M37-Fix（R04 盲审修复）**：
+  - `ChatStreamChunk` 新增可选 `model: str | None = None`、`api: str | None = None` 字段，贯通四大 Chat 适配器（`OpenAiCompletionsAdapter`、`OpenAiResponsesAdapter`、`AnthropicMessagesAdapter`、`GoogleGenAiAdapter`）流式 `done` chunk 透传响应实际返回的 `model`（缺失回退请求 `model.model_name`）与对应 `api`，修复多模型路由/fallback 切换时流式来源失真；
+  - 在 `presets.py` 抽取统一常量 `DEFAULT_AZURE_API_VERSION = "2024-10-21"` 与 `resolve_azure_api_version(provider, preset)`，消除 `assembly.py` 与 `router.py` 中的 Azure `api-version` 重复回退逻辑；补充对应单测覆盖。
 
 ## [1.0.0] - 2026-12-19
 

@@ -36,7 +36,7 @@ from tidaltolabs.agent_llm.config import ConfigSource, load_config_file, parse_c
 from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError
 from tidaltolabs.agent_llm.handoff import HandoffPolicy
 from tidaltolabs.agent_llm.pool import HttpClientFactory, HttpClientPool
-from tidaltolabs.agent_llm.presets import ProviderPresetRegistry
+from tidaltolabs.agent_llm.presets import ProviderPresetRegistry, resolve_azure_api_version
 from tidaltolabs.agent_llm.retry import RetryPolicy
 from tidaltolabs.agent_llm.routed_clients import (
     RoutedChatClient,
@@ -545,9 +545,7 @@ class LlmRouter:
         headers = build_request_headers(provider, extra=extra_ping_headers or None)
         params = provider.auth.build_query_params()
         if (preset.id == "azure" or "openai.azure.com" in base.lower()) and "api-version" not in params:
-            api_ver = str(provider.extra_options.get("api_version") or preset.api_version_default or "2024-10-21")
-            if api_ver:
-                params["api-version"] = api_ver
+            params["api-version"] = resolve_azure_api_version(provider, preset)
         eff_timeout = max(0.2, float(timeout_sec)) if timeout_sec is not None else (provider.timeout_ms / 1000.0)
         started = time.monotonic()
 
