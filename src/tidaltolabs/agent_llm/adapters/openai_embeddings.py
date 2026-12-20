@@ -8,7 +8,12 @@ from typing import Any
 
 import httpx
 
-from tidaltolabs.agent_llm.adapters.base import build_request_headers, parse_json_object, raise_for_http_error
+from tidaltolabs.agent_llm.adapters.base import (
+    build_request_headers,
+    parse_json_object,
+    raise_for_http_error,
+    raise_for_inline_error,
+)
 from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.types import EmbeddingResult, ModelSpec, ProviderConfig, TokenUsage
 
@@ -67,6 +72,7 @@ class OpenAiEmbeddingsAdapter:
                 )
                 raise_for_http_error(resp, provider.id, model.api)
                 data = parse_json_object(resp, provider.id)
+                raise_for_inline_error(data, provider.id, model.api)
             except httpx.TimeoutException as exc:
                 raise LlmError("EMBEDDING_TIMEOUT", f"请求 {model.id} 超时", status_code=504, retryable=True) from exc
             except (httpx.StreamError, httpx.RequestError) as exc:

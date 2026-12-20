@@ -175,7 +175,7 @@ class KeyedRouterPool:
 
     @property
     def retired_count(self) -> int:
-        """已移出活跃表、仍有在途租约等待安全关闭的退役条目数（`aclose()` 完成后归 `0`）。"""
+        """已移出活跃表、仍有在途租约等待安全关闭的退役条目数（在途租约全部退出后归 `0`）。"""
         with self._lock:
             return len(self._retired)
 
@@ -238,10 +238,6 @@ class KeyedRouterPool:
                 self._bg_close_tasks.discard(done_task)
 
         task.add_done_callback(_on_done)
-
-    def _track_bg_task(self, task: asyncio.Task[None]) -> None:
-        with self._lock:
-            self._track_bg_task_locked(task)
 
     def _schedule_or_defer_close_locked(self, routers: list[LlmRouter]) -> None:
         """持锁处理关池竞态下遗留的路由器：优先在当前运行事件循环异步关闭，否则告警暂存待显式回收。"""
@@ -399,6 +395,9 @@ class KeyedRouterPool:
                 existing.last_used = now
                 self._entries.move_to_end(key)
                 result_router = existing.router
+                if evicted_routers:
+                    # 命中活跃键不会进入新建分支，须立即将已摘除的过期条目登记至待关闭队列
+                    self._pending_close.extend(evicted_routers)
 
         if result_router is None:
             try:
@@ -437,10 +436,12 @@ class KeyedRouterPool:
         """在当前运行事件循环内释放所有活跃路由器在本循环的隔离连接池，并回收待关闭条目。"""
         with self._lock:
             routers = [entry.router for entry in self._entries.values()]
-            pending = self._drain_pending_locked()
         closed_total = 0
         for router in routers:
             closed_total += await router.aclose_current_loop()
+        # 遍历活跃路由器后再摘取 _pending_close，防止中途取消导致待关闭条目永久丢失
+        with self._lock:
+            pending = self._drain_pending_locked()
         if pending:
             await self._close_routers(pending)
             closed_total += len(pending)
@@ -461,9 +462,12 @@ class KeyedRouterPool:
                     self._retired.add(entry)
             self._entries.clear()
             to_close.extend(self._drain_pending_locked())
-            pending_tasks = [t for t in self._bg_close_tasks if not t.done()]
 
         await self._close_routers(to_close)
+
+        # 在完成同步关闭队列后再快照后台关闭任务，覆盖关闭期间并发登记的任务
+        with self._lock:
+            pending_tasks = [t for t in self._bg_close_tasks if not t.done()]
 
         if pending_tasks:
             try:

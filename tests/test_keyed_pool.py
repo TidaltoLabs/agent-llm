@@ -353,3 +353,101 @@ async def test_get_or_create_close_race_auto_closes_in_running_loop_and_warns_wi
     assert "no-loop-built" not in closed_tags
     await pool_no_loop.aclose()
     assert closed_tags == ["no-loop-built"]
+
+
+async def test_get_or_create_active_hit_flushes_expired_routers() -> None:
+    """v1.2.0-rc.3 P1：get_or_create 命中活跃键时，同轮摘除的过期路由器不得永久泄漏。"""
+    closed_tags: list[str] = []
+
+    class _Tracked(LlmRouter):
+        def __init__(self, tag: str) -> None:
+            super().__init__(_cfg(f"tok-{tag}"))
+            self.tag = tag
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+            closed_tags.append(self.tag)
+            await super().aclose()
+
+    pool = KeyedRouterPool(max_size=4, idle_ttl_sec=0.06)
+    expired_router = _Tracked("expired")
+    _ = pool.get_or_create("k_exp", lambda: expired_router)
+    await asyncio.sleep(0.04)
+    live_router = _Tracked("live")
+    _ = pool.get_or_create("k_live", lambda: live_router)
+    # 再等 0.04s：k_exp 空闲 0.08s 已过期，k_live 空闲 0.04s 仍活跃
+    await asyncio.sleep(0.04)
+
+    got = pool.get_or_create("k_live", lambda: _Tracked("should-not-build"))
+    assert got is live_router
+    assert pool.evicted_total == 1
+    assert not expired_router.closed
+
+    await pool.aclose()
+    assert expired_router.closed is True
+    assert live_router.closed is True
+    assert "expired" in closed_tags and "live" in closed_tags
+
+
+async def test_aclose_current_loop_cancel_preserves_pending_and_aclose_waits_bg_tasks() -> None:
+    """v1.2.0-rc.3 P2：aclose_current_loop 取消不丢待关闭条目；aclose 会等待同步关闭期登记的后台任务。"""
+    closed_tags: list[str] = []
+
+    class _CancelLoopRouter(LlmRouter):
+        def __init__(self, tag: str, *, cancel_loop: bool = False) -> None:
+            super().__init__(_cfg(f"tok-{tag}"))
+            self.tag = tag
+            self.cancel_loop = cancel_loop
+            self.closed = False
+
+        async def aclose_current_loop(self) -> int:
+            if self.cancel_loop:
+                raise asyncio.CancelledError()
+            return await super().aclose_current_loop()
+
+        async def aclose(self) -> None:
+            self.closed = True
+            closed_tags.append(self.tag)
+            await super().aclose()
+
+    # 1. aclose_current_loop 遍历活跃路由器时被取消，pending 队列不得丢失
+    pool = KeyedRouterPool(max_size=4)
+    r_active = _CancelLoopRouter("active", cancel_loop=True)
+    r_pending = _CancelLoopRouter("pending")
+    _ = pool.get_or_create("a", lambda: r_active)
+    with pool._lock:
+        pool._pending_close.append(r_pending)
+
+    with pytest.raises(asyncio.CancelledError):
+        await pool.aclose_current_loop()
+    assert r_pending.closed is False
+
+    await pool.aclose()
+    assert r_pending.closed is True
+    assert r_active.closed is True
+
+    # 2. aclose() 在 _close_routers(to_close) 期间并发登记的后台关闭任务也必须被等待完成
+    bg_finished = asyncio.Event()
+    bg_allow = asyncio.Event()
+    pool2 = KeyedRouterPool(max_size=4)
+
+    async def _late_bg_job() -> None:
+        await bg_allow.wait()
+        bg_finished.set()
+
+    class _SpawnBgOnCloseRouter(LlmRouter):
+        async def aclose(self) -> None:
+            t = asyncio.create_task(_late_bg_job())
+            with pool2._lock:
+                pool2._track_bg_task_locked(t)
+            await super().aclose()
+
+    _ = pool2.get_or_create("spawner", lambda: _SpawnBgOnCloseRouter(_cfg("tok-spawner")))
+    close_task = asyncio.create_task(pool2.aclose())
+    await asyncio.sleep(0.02)
+    assert not close_task.done()
+    bg_allow.set()
+    await close_task
+    assert bg_finished.is_set()
+    assert not hasattr(pool2, "_track_bg_task")

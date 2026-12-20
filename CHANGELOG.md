@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [1.2.0-rc.3] - 2026-12-21
+
+### 问题修复与发布加固
+- **修复 `KeyedRouterPool.get_or_create` 命中活跃键泄漏过期路由器（P1）**：`keyed_pool.py` 在首次持锁命中 `existing is not None` 时立即将已摘除的 `evicted_routers` 存入 `_pending_close`，确保后续 `aclose()` / `aclose_current_loop()` 完整回收。
+- **`KeyedRouterPool` 边角加固**：`aclose_current_loop()` 改为遍历活跃路由器后再摘取 `_pending_close`（防中途取消丢待关闭条目）；`aclose()` 改为先完成 `_close_routers(to_close)` 再快照并等待 `_bg_close_tasks`；移除死方法 `_track_bg_task`；修正 `retired_count` 文档注释明确“在途租约全部退出后归 `0`”。
+- **`OpenAiEmbeddingsAdapter` 内联错误检测**：解析 HTTP 200 JSON 响应后补充调用 `raise_for_inline_error`，与对话适配器行为保持一致。
+- **发布脚本加固**：`.github/scripts/release_check.py` 收紧 CHANGELOG 节标题正则为精确版本边界，并校验 `src/tidaltolabs/agent_llm/__init__.py` 中 `__version__` 与 Tag 映射 PEP 440 版本一致。
+- 依 `TidaltoLabs/agent-kit` 全生态锁步发版纪律升版至 `1.2.0rc3`（`v1.2.0-rc.3`）。
+
 ## [1.2.0-rc.2] - 2026-12-21
 
 ### 新增与改进

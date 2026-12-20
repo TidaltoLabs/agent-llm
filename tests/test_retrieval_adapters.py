@@ -100,3 +100,39 @@ async def test_embedding_batching_and_rerank_with_fail_open() -> None:
     noop_res = await router.rerank("rerank.noop").rerank("查询词", ["文档0", "文档1"])
     assert noop_res.fallback_used is True and len(noop_res.items) == 2
     await client.aclose()
+
+
+async def test_embedding_http_200_inline_error_raises_llm_error() -> None:
+    """v1.2.0-rc.3 P2：OpenAiEmbeddingsAdapter 在 HTTP 200 内联 error 载荷时必须抛出 LlmError。"""
+    import pytest
+
+    from tidaltolabs.agent_llm import LlmError
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"error": {"code": 429, "message": "embedding rate limited"}},
+        )
+
+    cfg = LlmKitConfig(
+        providers={"ret": ProviderConfig(id="ret", base_url="http://ret.local/v1")},
+        models={
+            "ret/emb": ModelSpec(
+                id="ret/emb",
+                provider="ret",
+                model_name="bge-m3",
+                kind="embedding",
+                api="openai-embeddings",
+            ),
+        },
+        slots={"embedding.default": SlotBinding(slot="embedding.default", kind="embedding", primary="ret/emb")},
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
+    try:
+        with pytest.raises(LlmError) as exc_info:
+            await router.embedding("embedding.default").embed(["测试"], disable_retry=True)
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.retryable is True
+    finally:
+        await client.aclose()

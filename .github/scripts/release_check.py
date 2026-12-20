@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import pathlib
 import re
 import sys
@@ -48,6 +49,23 @@ def main() -> int:
         )
         return 1
 
+    init_path = pathlib.Path("src/tidaltolabs/agent_llm/__init__.py")
+    init_tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+    init_ver: str | None = None
+    for node in init_tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets
+        ):
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                init_ver = node.value.value.strip()
+    if init_ver != expected_pep440:
+        print(
+            f"__version__ mismatch: tag={tag!r} expects {expected_pep440!r}, "
+            f"but {init_path} has {init_ver!r}",
+            file=sys.stderr,
+        )
+        return 1
+
     changelog_path = pathlib.Path("CHANGELOG.md")
     if not changelog_path.exists():
         print("Missing CHANGELOG.md", file=sys.stderr)
@@ -55,7 +73,7 @@ def main() -> int:
 
     changelog = changelog_path.read_text(encoding="utf-8")
     pattern = re.compile(
-        rf"^##\s+\[?(?:{re.escape(expected_semver)}|{re.escape(expected_pep440)})\]?.*?\n(.*?)(?=^##\s+|\Z)",
+        rf"^##\s+(?:\[(?:{re.escape(expected_semver)}|{re.escape(expected_pep440)})\](?=\s|$|[(:])|(?:{re.escape(expected_semver)}|{re.escape(expected_pep440)})(?=\s|$))[^\n]*\n(.*?)(?=^##\s+|\Z)",
         re.MULTILINE | re.DOTALL,
     )
     match = pattern.search(changelog)
