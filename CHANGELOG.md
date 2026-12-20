@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## [1.2.0] - 2026-12-21
+
+### 正式版切正说明（GA）
+- 经两大生产业务宿主（`huanxi-menagement` 与 `big-data-project`）基于 `v1.2.0-rc.3` 联合复验并签字 **`Go for v1.2.0 GA`**，且通过 `agent-kit` `R07` 终局深度自审与三轮双路红队复审（**`PASS · 0 P0 / 0 P1`**），与 `v1.2.0-rc.3` **零业务逻辑差异**锁步切正发布正式版 `1.2.0`。
+- 汇总 `v1.2.0-rc.1 ~ rc.3` 核心演进：新增 `LlmCallInterceptor`（含 `CURRENT_CALL_ID` 防跨 `yield` 泄漏）、`KeyedRouterPool`（LRU + 租约安全回收 + `evicted_total` + 活跃命中回收过期路由器修复）、`HandoffPolicy.for_locale` 贯通全部内置 Chat 适配器、`OpenAiEmbeddingsAdapter` 内联错误检测、发布脚本精确边界与 `__version__` 断言。
+
 ## [1.2.0-rc.3] - 2026-12-21
 
 ### 问题修复与发布加固
