@@ -61,7 +61,7 @@ def test_keyed_pool_param_validation() -> None:
     with pytest.raises(ValueError, match="max_size"):
         KeyedRouterPool(max_size=0)
     with pytest.raises(ValueError, match="max_size"):
-        KeyedRouterPool(max_size=True)  # type: ignore[arg-type]
+        KeyedRouterPool(max_size=True)
     with pytest.raises(ValueError, match="idle_ttl_sec"):
         KeyedRouterPool(idle_ttl_sec=-1.0)
     with pytest.raises(ValueError, match="idle_ttl_sec"):

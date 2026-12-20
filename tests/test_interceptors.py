@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from collections.abc import AsyncGenerator
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -179,7 +180,7 @@ async def test_interceptor_onion_order_partial_sync_and_four_kinds() -> None:
         _make_multi_kind_config(),
         options=RouterOptions(
             http_client=http,
-            interceptors=[i1, i2, i3],
+            interceptors=[i1, i2, i3],  # type: ignore[list-item]
             retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0.0, max_delay_seconds=0.0),
         ),
     )
@@ -271,7 +272,7 @@ async def test_interceptor_stream_normal_early_break_and_zero_fast_path() -> Non
     gen = router.chat("chat.main").stream([LlmMessage.text("user", "hi")])
     first = await gen.__anext__()
     assert first.kind == "content_delta"
-    await gen.aclose()
+    await cast(AsyncGenerator[Any, None], gen).aclose()
     _, aborted_outcome = [data for _, k, data in events if k == "after"][0]
     assert aborted_outcome.ok is False and aborted_outcome.aborted is True and aborted_outcome.cancelled is False
     assert aborted_outcome.ttft_ms is not None
@@ -409,14 +410,14 @@ async def test_stream_abort_resets_call_id_before_after_hook_and_no_leak() -> No
         _make_multi_kind_config(),
         options=RouterOptions(
             http_client=http,
-            interceptors=[_CheckAndRaiseOnAbort()],
+            interceptors=[_CheckAndRaiseOnAbort()],  # type: ignore[list-item]
             interceptor_error_policy="raise",
         ),
     )
     gen = router.chat("chat.main").stream([LlmMessage.text("user", "hi")])
     _ = await gen.__anext__()
     with pytest.raises(RuntimeError, match="abort hook boom"):
-        await gen.aclose()
+        await cast(AsyncGenerator[Any, None], gen).aclose()
     assert seen_call_ids == [None]
     assert get_current_call_id() is None
     await router.aclose()
@@ -550,7 +551,7 @@ async def test_stream_early_exit_calls_underlying_raw_iter_aclose() -> None:
     )
     gen1 = r1.chat("chat.main").stream([LlmMessage.text("user", "hi")])
     assert (await gen1.__anext__()).delta == "1"
-    await gen1.aclose()
+    await cast(AsyncGenerator[Any, None], gen1).aclose()
     assert closed_count == 1
     assert any(k == "after" and data[1].aborted is True for _, k, data in events)
     await r1.aclose()
@@ -559,7 +560,7 @@ async def test_stream_early_exit_calls_underlying_raw_iter_aclose() -> None:
     r2 = LlmRouter(_make_multi_kind_config(), options=RouterOptions(wire_registry=reg))
     gen2 = r2.chat("chat.main").stream([LlmMessage.text("user", "hi")])
     assert (await gen2.__anext__()).delta == "1"
-    await gen2.aclose()
+    await cast(AsyncGenerator[Any, None], gen2).aclose()
     assert closed_count == 2
     await r2.aclose()
 
