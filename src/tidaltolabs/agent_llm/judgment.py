@@ -81,6 +81,8 @@ class JudgmentSpec:
     enable_thinking: bool = False
     temperature: float = 0.0
     chat_options_overrides: Mapping[str, Any] | None = None
+    default_directive: str | None = None
+    malformed_args_feedback: str | None = None
 
     def __post_init__(self) -> None:
         if self.failure_policy == "fail_closed" and self.fallback is not None:
@@ -117,6 +119,8 @@ def build_judgment_messages(
     instruction: str,
     materials: Sequence[tuple[str, str | None]],
     directive: str,
+    *,
+    default_directive: str | None = None,
 ) -> list[LlmMessage]:
     """判断型调用唯一消息构造原语：恒产 2 条消息（system=说明+具名材料，user=指令），避免对话历史诱发接话。"""
     sections = [instruction.strip()]
@@ -124,9 +128,10 @@ def build_judgment_messages(
         text = (content or "").strip()
         if text:
             sections.append(f"## {name}\n{text}")
+    fallback_dir = (default_directive or "").strip() or "Please output the required judgment result directly."
     return [
         LlmMessage.text("system", "\n\n".join(sections)),
-        LlmMessage.text("user", directive.strip() or "Please output the required judgment result directly."),
+        LlmMessage.text("user", directive.strip() or fallback_dir),
     ]
 
 
@@ -230,7 +235,12 @@ async def run_judgment(
 
         try:
             j_input = make_input(attempt, rejected)
-            messages = build_judgment_messages(j_input.instruction, j_input.materials, j_input.directive)
+            messages = build_judgment_messages(
+                j_input.instruction,
+                j_input.materials,
+                j_input.directive,
+                default_directive=spec.default_directive,
+            )
             eff_tool_choice = spec.tool_choice
             if spec.output == "tool" and eff_tool_choice is None and len(tools_schema) == 1:
                 eff_tool_choice = {"type": "function", "function": {"name": expected_name}}
@@ -357,7 +367,10 @@ async def run_judgment(
             if is_malformed_tool_args(call.arguments):
                 result.error = "rejected"
                 result.tool_call = None
-                rejected = "Tool arguments failed JSON parsing; please call the tool again with a valid JSON object."
+                rejected = (
+                    spec.malformed_args_feedback
+                    or "Tool arguments failed JSON parsing; please call the tool again with a valid JSON object."
+                )
                 result.rejected = rejected
                 logger.warning(
                     "[agent_llm.judgment] %s 第 %d/%d 次工具参数解析失败（保留 _raw），已拒绝采信",

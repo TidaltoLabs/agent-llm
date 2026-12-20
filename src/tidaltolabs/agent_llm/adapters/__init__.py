@@ -134,8 +134,9 @@ class WireApiRegistry:
         capability_registry: Any | None = None,
         preset_registry: Any | None = None,
         transform_registry: Any | None = None,
+        handoff_policy: Any | None = None,
     ) -> WireApiRegistry:
-        """克隆注册表及受影响的内置对话适配器并绑定自定义注册表，绝不原地污染共享实例。"""
+        """克隆注册表及受影响的内置对话适配器并绑定自定义注册表与 `handoff_policy`，绝不原地污染共享实例。"""
         import copy
         from dataclasses import replace
 
@@ -153,10 +154,18 @@ class WireApiRegistry:
             computed = self._compute_registry_updates(
                 adapter, eff_cap=eff_cap, eff_pre=eff_pre, eff_tr=eff_tr
             )
-            if computed is not None:
-                bundle, updates = computed
+            need_handoff = (
+                handoff_policy is not None
+                and hasattr(adapter, "_handoff_policy")
+                and getattr(adapter, "_handoff_policy", None) is None
+            )
+            if computed is not None or need_handoff:
                 adapter_copy = copy.copy(adapter)
-                adapter_copy._registries = replace(bundle, **updates)  # type: ignore[attr-defined]
+                if computed is not None:
+                    bundle, updates = computed
+                    adapter_copy._registries = replace(bundle, **updates)  # type: ignore[attr-defined]
+                if need_handoff:
+                    adapter_copy._handoff_policy = handoff_policy  # type: ignore[attr-defined]
                 cloned._chat[api] = adapter_copy
         return cloned
 
@@ -167,8 +176,9 @@ class WireApiRegistry:
         capability_registry: Any | None = None,
         preset_registry: Any | None = None,
         transform_registry: Any | None = None,
+        handoff_policy: Any | None = None,
     ) -> None:
-        """当外部注入自定义能力/预设/变换注册表时，原地同步仍引用全局默认表的内置对话适配器。"""
+        """当外部注入自定义能力/预设/变换注册表或 `handoff_policy` 时，原地同步仍使用全局默认的内置适配器。"""
         from dataclasses import replace
 
         eff_cap = capability_registry if capability_registry is not None else getattr(
@@ -187,6 +197,12 @@ class WireApiRegistry:
             if computed is not None:
                 bundle, updates = computed
                 adapter._registries = replace(bundle, **updates)  # type: ignore[attr-defined]
+            if (
+                handoff_policy is not None
+                and hasattr(adapter, "_handoff_policy")
+                and getattr(adapter, "_handoff_policy", None) is None
+            ):
+                adapter._handoff_policy = handoff_policy
 
 
 __all__ = [

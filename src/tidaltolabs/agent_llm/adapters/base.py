@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 if TYPE_CHECKING:
     from tidaltolabs.agent_llm.assembly import AssembledRequest, RegistryBundle, RequestTransformRegistry
     from tidaltolabs.agent_llm.capabilities import ModelCapabilityRegistry
+    from tidaltolabs.agent_llm.handoff import HandoffPolicy
     from tidaltolabs.agent_llm.presets import ProviderPresetRegistry
 
 import httpx
@@ -294,6 +295,7 @@ class BaseChatWireAdapter:
         capability_registry: ModelCapabilityRegistry | None = None,
         preset_registry: ProviderPresetRegistry | None = None,
         transform_registry: RequestTransformRegistry | None = None,
+        handoff_policy: HandoffPolicy | None = None,
     ) -> None:
         from tidaltolabs.agent_llm.assembly import resolve_registry_bundle
 
@@ -303,6 +305,7 @@ class BaseChatWireAdapter:
             preset_registry=preset_registry,
             transform_registry=transform_registry,
         )
+        self._handoff_policy: HandoffPolicy | None = handoff_policy
 
     @property
     def _capability_registry(self) -> ModelCapabilityRegistry:
@@ -343,9 +346,11 @@ class BaseChatWireAdapter:
         tools: Sequence[dict[str, Any]],
         options: ChatOptions | None,
         stream: bool,
+        handoff_policy: HandoffPolicy | None = None,
     ) -> AssembledRequest:
         from tidaltolabs.agent_llm.assembly import assemble_chat_request
 
+        eff_handoff = handoff_policy if handoff_policy is not None else getattr(self, "_handoff_policy", None)
         return assemble_chat_request(
             provider=provider,
             model=model,
@@ -355,6 +360,7 @@ class BaseChatWireAdapter:
             stream=stream,
             registries=self._registries,
             adapter=self,
+            handoff_policy=eff_handoff,
         )
 
 

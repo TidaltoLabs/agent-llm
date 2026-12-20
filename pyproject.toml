@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-llm"
-version = "1.1.0"
+version = "1.2.0rc1"
 description = "Unified Wire API x Provider x ModelSpec + Slot routing layer for Chat, Decision, Embedding, and Rerank."
 readme = "README.md"
 license = "Apache-2.0"
@@ -44,6 +44,7 @@ dev = [
   "ruff>=0.8",
   "mypy>=1.11",
   "types-PyYAML>=6.0.12",
+  "hypothesis>=6.100",
 ]
 
 [project.urls]

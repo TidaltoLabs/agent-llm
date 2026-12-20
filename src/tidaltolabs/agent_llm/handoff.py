@@ -36,6 +36,22 @@ class HandoffPolicy:
     def __post_init__(self) -> None:
         object.__setattr__(self, "modality_labels", dict(self.modality_labels))
 
+    @classmethod
+    def for_locale(cls, locale: Literal["en", "zh"]) -> HandoffPolicy:
+        """按语言区域返回内置英文或中文跨模型转换文案策略；非法 `locale` 抛出 `ValueError`。"""
+        if locale == "en":
+            return DEFAULT_HANDOFF_POLICY
+        if locale == "zh":
+            return cls(
+                modality_labels={"image": "图片", "audio": "音频", "file": "文件"},
+                unsupported_modality_template="[附件 {label}{extra}：当前模型不支持，已降级]",
+                unsupported_modality_extra_template="（{filename}）",
+                artifact_ref_fallback_label="未命名产物",
+                artifact_ref_template="[产物引用：{label}（{kind}{uid_part}{status_part}）]",
+                empty_message_placeholder="(空)",
+            )
+        raise ValueError(f"不支持的 locale={locale!r}，仅支持 'en' 或 'zh'")
+
 
 #: 默认语言中性跨模型转换文案策略（英文默认）
 DEFAULT_HANDOFF_POLICY = HandoffPolicy()
@@ -358,7 +374,8 @@ def to_openai_completions_messages(
 
         role_out = "developer" if (use_developer_role and msg.role == "system") else msg.role
         item: dict[str, Any] = {"role": role_out}
-        if has_multimodal and not flatten_text_content_list:
+        if has_multimodal:
+            # 即使启用 flatten_text_content_list（仅用于扁平化纯文本），含多模态块时也必须保留 content_parts 防静默丢块
             item["content"] = content_parts
         else:
             joined = "".join(text_parts)
@@ -393,13 +410,32 @@ def to_openai_responses_input(
             instructions.append(msg.plain_text())
             continue
         if msg.role == "tool":
+            has_tool_result = False
+            fallback_parts: list[str] = []
             for b in msg.blocks:
                 if b.type == "tool_result":
+                    has_tool_result = True
                     items.append({
                         "type": "function_call_output",
                         "call_id": b.call_id,
                         "output": b.content,
                     })
+                elif b.type == "text" and b.text:
+                    fallback_parts.append(b.text)
+                elif b.type == "artifact_ref":
+                    fallback_parts.append(_format_artifact_ref_text(b, policy))
+                elif b.type in ("image", "audio", "file"):
+                    fallback_parts.append(_degrade_modality_block(b, policy).text)
+            if fallback_parts:
+                items.append({
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "".join(fallback_parts)}],
+                })
+            elif not has_tool_result:
+                items.append({
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": policy.empty_message_placeholder}],
+                })
             continue
 
         content_items: list[dict[str, Any]] = []
@@ -407,12 +443,16 @@ def to_openai_responses_input(
         for b in msg.blocks:
             if b.type == "text" and b.text:
                 content_items.append({"type": text_kind, "text": b.text})
-            elif b.type == "image" and msg.role == "user":
+            elif b.type == "image":
                 url = b.url or (f"data:{b.mime_type};base64,{b.base64}" if b.base64 else "")
-                if url:
+                if msg.role == "user" and url:
                     content_items.append({"type": "input_image", "image_url": url})
-            elif b.type == "file" and msg.role == "user":
-                if b.base64:
+                else:
+                    content_items.append({"type": text_kind, "text": _degrade_modality_block(b, policy).text})
+            elif b.type == "audio":
+                content_items.append({"type": text_kind, "text": _degrade_modality_block(b, policy).text})
+            elif b.type == "file":
+                if msg.role == "user" and b.base64:
                     f_item: dict[str, Any] = {
                         "type": "input_file",
                         "file_data": f"data:{b.mime_type};base64,{b.base64}",
@@ -420,8 +460,10 @@ def to_openai_responses_input(
                     if b.filename:
                         f_item["filename"] = b.filename
                     content_items.append(f_item)
-                elif b.url:
+                elif msg.role == "user" and b.url:
                     content_items.append({"type": "input_file", "file_url": b.url})
+                else:
+                    content_items.append({"type": text_kind, "text": _degrade_modality_block(b, policy).text})
             elif b.type == "artifact_ref":
                 content_items.append({"type": text_kind, "text": _format_artifact_ref_text(b, policy)})
         if content_items:
@@ -457,14 +499,27 @@ def to_anthropic_messages(
 
         blocks: list[dict[str, Any]] = []
         if msg.role == "tool":
+            has_tool_result = False
+            fallback_parts: list[str] = []
             for b in msg.blocks:
                 if b.type == "tool_result":
+                    has_tool_result = True
                     blocks.append({
                         "type": "tool_result",
                         "tool_use_id": b.call_id,
                         "content": b.content,
                         "is_error": b.is_error,
                     })
+                elif b.type == "text" and b.text:
+                    fallback_parts.append(b.text)
+                elif b.type == "artifact_ref":
+                    fallback_parts.append(_format_artifact_ref_text(b, policy))
+                elif b.type in ("image", "audio", "file"):
+                    fallback_parts.append(_degrade_modality_block(b, policy).text)
+            if fallback_parts:
+                blocks.append({"type": "text", "text": "".join(fallback_parts)})
+            elif not has_tool_result:
+                blocks.append({"type": "text", "text": policy.empty_message_placeholder})
             if blocks:
                 if out and out[-1]["role"] == "user" and isinstance(out[-1].get("content"), list):
                     out[-1]["content"].extend(blocks)
@@ -516,9 +571,11 @@ def to_anthropic_messages(
                         "type": "document",
                         "source": {"type": "url", "url": b.url},
                     })
+            elif b.type == "audio":
+                blocks.append({"type": "text", "text": _degrade_modality_block(b, policy).text})
             elif b.type == "artifact_ref":
                 blocks.append({"type": "text", "text": _format_artifact_ref_text(b, policy)})
-        if not blocks and msg.role == "assistant":
+        if not blocks and msg.role in ("user", "assistant"):
             blocks.append({"type": "text", "text": policy.empty_message_placeholder})
         if blocks:
             if out and out[-1]["role"] == msg.role and isinstance(out[-1].get("content"), list):

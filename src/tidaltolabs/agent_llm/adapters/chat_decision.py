@@ -26,6 +26,7 @@ from tidaltolabs.agent_llm.types import (
 )
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_TEMPLATE_PLACEHOLDER_RE = re.compile(r"\{(state|questions)\}")
 
 
 async def decide_via_chat_client(
@@ -73,6 +74,8 @@ async def decide_via_chat_client(
             native_probability=False,
         )
     except LlmError as exc:
+        if exc.error_code == "ROUTER_CLOSED":
+            raise
         err_code = "DECISION_TIMEOUT" if exc.error_code == "LLM_TIMEOUT" else "DECISION_CHAT_FALLBACK_FAILED"
         return DecisionResult(
             ok=False,
@@ -192,7 +195,9 @@ class ChatStructuredDecisionAdapter:
 
         questions_json = json.dumps(q_desc, ensure_ascii=False)
         if prompt_template:
-            return prompt_template.format(state=state_text, questions=questions_json)
+            # 单趟正则仅替换 {state} 与 {questions} 字面量，防止 JSON 示例花括号触发 KeyError 或二次替换
+            replacements = {"state": state_text, "questions": questions_json}
+            return _TEMPLATE_PLACEHOLDER_RE.sub(lambda m: replacements[m.group(1)], prompt_template)
         return (
             "You are a strict structured classification and scoring engine. "
             "Answer each question based on the input state and output ONLY a single JSON object "

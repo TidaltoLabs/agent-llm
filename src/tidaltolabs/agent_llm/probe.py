@@ -43,6 +43,15 @@ class WindowProbeReport:
     total_prompt_tokens: int = 0
 
 
+def _normalize_locale(locale: str) -> Literal["en", "zh"]:
+    """严格校验探针语言标识，仅接受 'en' 或 'zh'。"""
+    if locale == "en":
+        return "en"
+    if locale == "zh":
+        return "zh"
+    raise ValueError(f"不支持的 locale={locale!r}，仅支持 'en' 或 'zh'")
+
+
 def build_window_probe_messages(
     target_tokens: int,
     secret_head: str,
@@ -52,12 +61,13 @@ def build_window_probe_messages(
     locale: Literal["en", "zh"] = "en",
 ) -> list[LlmMessage]:
     """构造在开头与正中间分别嵌入随机口令的长填充提示词（识破网关「留首尾截中间」静默截断）。"""
+    eff_locale = _normalize_locale(locale)
     generator = rng or random.Random(f"{secret_head}-{secret_mid}")
     n_words = max(20, int(target_tokens / 1.3))
     words = [generator.choice(_FILLER_WORDS) for _ in range(n_words)]
     mid_idx = len(words) // 2
     filler = " ".join(words[:mid_idx]) + f"\n[MIDDLE_TOKEN: {secret_mid}]\n" + " ".join(words[mid_idx:])
-    if locale == "zh":
+    if eff_locale == "zh":
         prompt = (
             f"请记住两个口令。第一个口令（HEAD_TOKEN）是：{secret_head}。"
             "第二个口令隐藏在下方文本正中间，标记为 [MIDDLE_TOKEN: ...]。\n\n"
@@ -91,6 +101,7 @@ async def probe_context_window(
     locale: Literal["en", "zh"] = "en",
 ) -> WindowProbeReport:
     """阶梯式实测模型真实可用上下文窗口，定向直测主模型防降级链串台，关闭思考并支持预算与二分细化。"""
+    eff_locale = _normalize_locale(locale)
     if model_id is not None:
         client = router.chat_by_model(model_id)
     else:
@@ -107,7 +118,7 @@ async def probe_context_window(
         nonlocal best_tokens, total_prompt_tokens
         head = f"K{rng.randrange(10**6):06d}X"
         mid = f"M{rng.randrange(10**6):06d}Y"
-        msgs = build_window_probe_messages(size, head, mid, rng=rng, locale=locale)
+        msgs = build_window_probe_messages(size, head, mid, rng=rng, locale=eff_locale)
         options = ChatOptions(enable_thinking=False, temperature=0.0, max_tokens=max_tokens)
 
         t0 = time.monotonic()

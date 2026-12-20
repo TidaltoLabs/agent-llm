@@ -35,6 +35,7 @@ from tidaltolabs.agent_llm.capabilities import ModelCapabilityRegistry, Resolved
 from tidaltolabs.agent_llm.config import ConfigSource, load_config_file, parse_config_dict
 from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError
 from tidaltolabs.agent_llm.handoff import HandoffPolicy
+from tidaltolabs.agent_llm.interceptors import InterceptorErrorPolicy, LlmCallInterceptor
 from tidaltolabs.agent_llm.pool import HttpClientFactory, HttpClientPool
 from tidaltolabs.agent_llm.presets import ProviderPresetRegistry, resolve_azure_api_version
 from tidaltolabs.agent_llm.retry import RetryPolicy
@@ -75,6 +76,16 @@ class RouterOptions:
     loop_isolated_clients: bool = False
     retry_policy: RetryPolicy | None = None
     sleep_fn: Callable[[float], Awaitable[Any]] | None = None
+    interceptors: Sequence[LlmCallInterceptor] = ()
+    interceptor_error_policy: InterceptorErrorPolicy = "log"
+    handoff_policy: HandoffPolicy | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "interceptors", tuple(self.interceptors))
+        if self.interceptor_error_policy not in ("log", "raise"):
+            raise ValueError(
+                f"interceptor_error_policy 非法：{self.interceptor_error_policy!r}，仅支持 'log' 或 'raise'"
+            )
 
 
 def _lookup_model_pair(
@@ -110,12 +121,28 @@ def _resolve_is_slot(
     return True
 
 
-def _build_default_wire_registry(registries: RegistryBundle) -> WireApiRegistry:
+def _build_default_wire_registry(
+    registries: RegistryBundle,
+    *,
+    handoff_policy: HandoffPolicy | None = None,
+) -> WireApiRegistry:
     wire_registry = WireApiRegistry()
-    wire_registry.register_chat("openai-completions", OpenAiCompletionsAdapter(registries=registries))
-    wire_registry.register_chat("openai-responses", OpenAiResponsesAdapter(registries=registries))
-    wire_registry.register_chat("anthropic-messages", AnthropicMessagesAdapter(registries=registries))
-    wire_registry.register_chat("google-genai", GoogleGenAiAdapter(registries=registries))
+    wire_registry.register_chat(
+        "openai-completions",
+        OpenAiCompletionsAdapter(registries=registries, handoff_policy=handoff_policy),
+    )
+    wire_registry.register_chat(
+        "openai-responses",
+        OpenAiResponsesAdapter(registries=registries, handoff_policy=handoff_policy),
+    )
+    wire_registry.register_chat(
+        "anthropic-messages",
+        AnthropicMessagesAdapter(registries=registries, handoff_policy=handoff_policy),
+    )
+    wire_registry.register_chat(
+        "google-genai",
+        GoogleGenAiAdapter(registries=registries, handoff_policy=handoff_policy),
+    )
     return wire_registry
 
 
@@ -142,13 +169,20 @@ class LlmRouter:
         self.capability_registry = self._registries.capability_registry
         self.preset_registry = self._registries.preset_registry
         self.transform_registry = self._registries.transform_registry
+        self._interceptors: tuple[LlmCallInterceptor, ...] = tuple(opts.interceptors)
+        self._interceptor_error_policy: InterceptorErrorPolicy = opts.interceptor_error_policy
+        self._handoff_policy: HandoffPolicy | None = opts.handoff_policy
         if opts.wire_registry is None:
-            self.wire_registry = _build_default_wire_registry(self._registries)
+            self.wire_registry = _build_default_wire_registry(
+                self._registries,
+                handoff_policy=self._handoff_policy,
+            )
         else:
             self.wire_registry = opts.wire_registry.with_synced_registries(
                 capability_registry=opts.capability_registry,
                 preset_registry=opts.preset_registry,
                 transform_registry=opts.transform_registry,
+                handoff_policy=self._handoff_policy,
             )
         self.retry_policy = opts.retry_policy or RetryPolicy()
         self._sleep_fn = opts.sleep_fn
@@ -232,6 +266,11 @@ class LlmRouter:
     def config(self) -> LlmKitConfig:
         """返回当前生效的不可变配置快照。"""
         return self._config
+
+    @property
+    def interceptors(self) -> tuple[LlmCallInterceptor, ...]:
+        """返回已注册的只读拦截器元组。"""
+        return self._interceptors
 
     def _resolve_model_pair(self, model_id: str, expected_kind: ModelKind) -> tuple[ProviderConfig, ModelSpec]:
         return _lookup_model_pair(self._config, model_id, expected_kind=expected_kind)
@@ -383,6 +422,7 @@ class LlmRouter:
     ) -> AssembledRequest:
         """在不发送网络请求的前提下执行五步统一请求组装，供干跑调试与单测自证。"""
         provider, model, _ = self._resolve_target_pair(target, is_slot=is_slot)
+        eff_handoff = handoff_policy if handoff_policy is not None else self._handoff_policy
         return _assemble_chat_request(
             provider=provider,
             model=model,
@@ -392,7 +432,7 @@ class LlmRouter:
             stream=stream,
             registries=self._registries,
             wire_registry=self.wire_registry,
-            handoff_policy=handoff_policy,
+            handoff_policy=eff_handoff,
         )
 
     def explain_model(
@@ -402,9 +442,11 @@ class LlmRouter:
         is_slot: bool | None = None,
         options: ChatOptions | None = None,
         tools: Sequence[dict[str, Any]] = (),
+        handoff_policy: HandoffPolicy | None = None,
     ) -> dict[str, Any]:
         """输出指定模型或槽位的只读解析与装配诊断报告（零网络请求）。"""
         provider, model, used_slot = self._resolve_target_pair(target, is_slot=is_slot)
+        eff_handoff = handoff_policy if handoff_policy is not None else self._handoff_policy
         assembled = _assemble_chat_request(
             provider=provider,
             model=model,
@@ -414,6 +456,7 @@ class LlmRouter:
             stream=True,
             registries=self._registries,
             wire_registry=self.wire_registry,
+            handoff_policy=eff_handoff,
         )
         cap = assembled.resolved_capability
         cap_dict: dict[str, Any] | None = None

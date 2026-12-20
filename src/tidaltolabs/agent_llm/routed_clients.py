@@ -3,10 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from tidaltolabs.agent_llm.errors import LlmError, SlotNotFoundError
+from tidaltolabs.agent_llm.interceptors import (
+    CallOperation,
+    LlmCallContext,
+    LlmCallOutcome,
+    build_call_context,
+    dispatch_after_call,
+    dispatch_before_call,
+    dispatch_error,
+    push_current_call_id,
+    reset_current_call_id,
+)
 from tidaltolabs.agent_llm.retry import (
     RetryPolicy,
     compute_backoff_delay,
@@ -27,6 +39,7 @@ from tidaltolabs.agent_llm.types import (
     ProviderConfig,
     RerankItem,
     RerankResult,
+    TokenUsage,
 )
 
 if TYPE_CHECKING:
@@ -61,6 +74,40 @@ def _is_router_closed(exc: Exception) -> bool:
     return isinstance(exc, LlmError) and exc.error_code == "ROUTER_CLOSED"
 
 
+def _elapsed_ms(started_monotonic: float) -> int:
+    return int((time.monotonic() - started_monotonic) * 1000)
+
+
+def _error_outcome(
+    ctx: LlmCallContext,
+    exc: BaseException,
+    *,
+    fallback_used: bool,
+    ttft_ms: int | None = None,
+    model: str | None = None,
+    api: str | None = None,
+    usage: TokenUsage | None = None,
+    finish_reason: str | None = None,
+) -> LlmCallOutcome:
+    is_cancelled = isinstance(exc, asyncio.CancelledError)
+    err_code = "CANCELLED" if is_cancelled else str(getattr(exc, "error_code", type(exc).__name__))
+    return LlmCallOutcome(
+        ok=False,
+        cancelled=is_cancelled,
+        latency_ms=_elapsed_ms(ctx.started_monotonic),
+        ttft_ms=ttft_ms,
+        model=model or ctx.model,
+        provider=ctx.provider,
+        slot=ctx.slot,
+        api=api or ctx.api,
+        usage=usage,
+        cached_tokens=usage.cached_tokens if usage is not None else 0,
+        finish_reason=finish_reason,
+        error_code=err_code,
+        fallback_used=fallback_used,
+    )
+
+
 async def _run_chain_with_retry(
     router: LlmRouter,
     chain: list[tuple[ProviderConfig, ModelSpec]],
@@ -68,31 +115,113 @@ async def _run_chain_with_retry(
     policy: RetryPolicy,
     get_adapter: Callable[[str], Any],
     call_adapter: Callable[[Any, Any, ProviderConfig, ModelSpec], Awaitable[_T]],
+    kind: ModelKind,
+    operation: CallOperation,
+    target: str,
+    slot: str | None,
+    make_outcome: Callable[[LlmCallContext, _T, bool], LlmCallOutcome],
 ) -> _T:
-    """在 Chat.complete 与 Embedding.embed 间共用的降级链与指数退避执行器。"""
+    """在 Chat.complete 与 Embedding.embed 间共用的降级链、指数退避与单次 attempt 拦截器执行器。"""
+    interceptors = router._interceptors
+    error_policy = router._interceptor_error_policy
     sleep = router._sleep_fn
-    last_exc: Exception | None = None
+    if not interceptors:
+        # 零拦截器零开销快路径
+        last_exc: Exception | None = None
+        for idx, (provider, model) in enumerate(chain):
+            adapter = get_adapter(model.api)
+
+            async def _call_one(
+                _adapter: Any = adapter,
+                _provider: ProviderConfig = provider,
+                _model: ModelSpec = model,
+            ) -> _T:
+                async with router._borrow_http_client(_provider) as client:
+                    return await call_adapter(_adapter, client, _provider, _model)
+
+            try:
+                return await run_with_transient_retry(_call_one, policy=policy, sleep_fn=sleep)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if _is_router_closed(exc):
+                    raise
+                last_exc = exc
+                if idx == len(chain) - 1:
+                    raise
+        assert last_exc is not None
+        raise last_exc
+
+    eff_sleep = sleep or asyncio.sleep
+    last_exc = None
     for idx, (provider, model) in enumerate(chain):
         adapter = get_adapter(model.api)
+        fallback_used = idx > 0
+        for attempt in range(1, policy.max_attempts + 1):
+            ctx = build_call_context(
+                kind=kind,
+                operation=operation,
+                target=target,
+                slot=slot,
+                model_id=model.id,
+                model=model.model_name,
+                provider=provider.id,
+                api=model.api,
+                attempt=attempt,
+                chain_index=idx,
+                stream=False,
+            )
+            token = push_current_call_id(ctx.call_id)
+            caught_cancelled: asyncio.CancelledError | None = None
+            caught_exc: Exception | None = None
+            result: _T | None = None
+            try:
+                await dispatch_before_call(interceptors, ctx, error_policy=error_policy)
+                try:
+                    async with router._borrow_http_client(provider) as client:
+                        result = await call_adapter(adapter, client, provider, model)
+                except asyncio.CancelledError as exc:
+                    caught_cancelled = exc
+                except Exception as exc:
+                    caught_exc = exc
+            finally:
+                reset_current_call_id(token)
 
-        async def _call_one(
-            _adapter: Any = adapter,
-            _provider: ProviderConfig = provider,
-            _model: ModelSpec = model,
-        ) -> _T:
-            async with router._borrow_http_client(_provider) as client:
-                return await call_adapter(_adapter, client, _provider, _model)
+            if caught_cancelled is not None:
+                await dispatch_error(
+                    interceptors,
+                    ctx,
+                    caught_cancelled,
+                    _error_outcome(ctx, caught_cancelled, fallback_used=fallback_used),
+                    error_policy=error_policy,
+                )
+                raise caught_cancelled
+            if caught_exc is not None:
+                await dispatch_error(
+                    interceptors,
+                    ctx,
+                    caught_exc,
+                    _error_outcome(ctx, caught_exc, fallback_used=fallback_used),
+                    error_policy=error_policy,
+                )
+                if _is_router_closed(caught_exc):
+                    raise caught_exc
+                last_exc = caught_exc
+                if attempt < policy.max_attempts and is_retryable_error(caught_exc, policy=policy):
+                    await eff_sleep(compute_backoff_delay(attempt, policy, exc=caught_exc))
+                    continue
+                if idx == len(chain) - 1:
+                    raise caught_exc
+                break
 
-        try:
-            return await run_with_transient_retry(_call_one, policy=policy, sleep_fn=sleep)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if _is_router_closed(exc):
-                raise
-            last_exc = exc
-            if idx == len(chain) - 1:
-                raise
+            assert result is not None
+            await dispatch_after_call(
+                interceptors,
+                ctx,
+                make_outcome(ctx, result, fallback_used),
+                error_policy=error_policy,
+            )
+            return result
     assert last_exc is not None
     raise last_exc
 
@@ -110,29 +239,103 @@ async def _run_failover_slot(
     retry_prefix: str,
     transient_codes: frozenset[str],
     default_error_code: str,
+    kind: ModelKind,
+    operation: CallOperation,
+    slot: str,
+    make_outcome: Callable[[LlmCallContext, _R, bool], LlmCallOutcome],
 ) -> _R:
-    """在 Decision 与 Rerank 间共用的带重试与 ROUTER_CLOSED 透传降级执行器。"""
+    """在 Decision 与 Rerank 间共用的带重试、ROUTER_CLOSED 透传与拦截器降级执行器。"""
+    interceptors = router._interceptors
+    error_policy = router._interceptor_error_policy
     sleep = router._sleep_fn or asyncio.sleep
     last_res = make_error(default_error_code, "")
     router_closed = False
-    for provider, model in chain:
+    for idx, (provider, model) in enumerate(chain):
         adapter = get_adapter(model.api)
+        fallback_used = idx > 0
         for attempt in range(1, policy.max_attempts + 1):
-            try:
-                async with router._borrow_http_client(provider) as client:
-                    res = await call_adapter(adapter, client, provider, model)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if _is_router_closed(exc):
-                    last_res = make_error("ROUTER_CLOSED", model.model_name)
-                    router_closed = True
+            if not interceptors:
+                # 零拦截器零开销快路径
+                try:
+                    async with router._borrow_http_client(provider) as client:
+                        res = await call_adapter(adapter, client, provider, model)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if _is_router_closed(exc):
+                        last_res = make_error("ROUTER_CLOSED", model.model_name)
+                        router_closed = True
+                        break
+                    last_res = make_error(exception_code, model.model_name)
+                    if attempt < policy.max_attempts and is_retryable_error(exc, policy=policy):
+                        await sleep(compute_backoff_delay(attempt, policy, exc=exc))
+                        continue
                     break
-                last_res = make_error(exception_code, model.model_name)
-                if attempt < policy.max_attempts and is_retryable_error(exc, policy=policy):
-                    await sleep(compute_backoff_delay(attempt, policy, exc=exc))
-                    continue
-                break
+            else:
+                ctx = build_call_context(
+                    kind=kind,
+                    operation=operation,
+                    target=slot,
+                    slot=slot,
+                    model_id=model.id,
+                    model=model.model_name,
+                    provider=provider.id,
+                    api=model.api,
+                    attempt=attempt,
+                    chain_index=idx,
+                    stream=False,
+                )
+                token = push_current_call_id(ctx.call_id)
+                caught_cancelled: asyncio.CancelledError | None = None
+                caught_exc: Exception | None = None
+                res_opt: _R | None = None
+                try:
+                    await dispatch_before_call(interceptors, ctx, error_policy=error_policy)
+                    try:
+                        async with router._borrow_http_client(provider) as client:
+                            res_opt = await call_adapter(adapter, client, provider, model)
+                    except asyncio.CancelledError as exc:
+                        caught_cancelled = exc
+                    except Exception as exc:
+                        caught_exc = exc
+                finally:
+                    reset_current_call_id(token)
+
+                if caught_cancelled is not None:
+                    await dispatch_error(
+                        interceptors,
+                        ctx,
+                        caught_cancelled,
+                        _error_outcome(ctx, caught_cancelled, fallback_used=fallback_used),
+                        error_policy=error_policy,
+                    )
+                    raise caught_cancelled
+                if caught_exc is not None:
+                    await dispatch_error(
+                        interceptors,
+                        ctx,
+                        caught_exc,
+                        _error_outcome(ctx, caught_exc, fallback_used=fallback_used),
+                        error_policy=error_policy,
+                    )
+                    if _is_router_closed(caught_exc):
+                        last_res = make_error("ROUTER_CLOSED", model.model_name)
+                        router_closed = True
+                        break
+                    last_res = make_error(exception_code, model.model_name)
+                    if attempt < policy.max_attempts and is_retryable_error(caught_exc, policy=policy):
+                        await sleep(compute_backoff_delay(attempt, policy, exc=caught_exc))
+                        continue
+                    break
+                assert res_opt is not None
+                res = res_opt
+                await dispatch_after_call(
+                    interceptors,
+                    ctx,
+                    make_outcome(ctx, res, fallback_used),
+                    error_policy=error_policy,
+                )
+
             if is_success(res, model, len(chain)):
                 return res
             last_res = res
@@ -198,38 +401,207 @@ class RoutedChatClient(_RoutedClientBase):
         chain, _ = self._resolve_chain()
         policy = RetryPolicy(max_attempts=1) if disable_retry else self._router.retry_policy
         sleep = self._router._sleep_fn or asyncio.sleep
+        interceptors = self._router._interceptors
+        error_policy = self._router._interceptor_error_policy
+        slot_val = self._target if self._is_slot else None
         last_exc: Exception | None = None
         for idx, (provider, model) in enumerate(chain):
             adapter = self._router.wire_registry.get_chat(model.api)
+            fallback_used = idx > 0
             for attempt in range(1, policy.max_attempts + 1):
                 emitted_any = False
+                if not interceptors:
+                    # 零拦截器零开销快路径
+                    try:
+                        async with self._router._borrow_http_client(provider) as client:
+                            async for chunk in adapter.stream(
+                                client=client,
+                                provider=provider,
+                                model=model,
+                                messages=messages,
+                                tools=tools,
+                                options=options,
+                            ):
+                                emitted_any = True
+                                yield chunk
+                        return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if _is_router_closed(exc):
+                            raise
+                        last_exc = exc
+                        if emitted_any:
+                            raise
+                        if attempt < policy.max_attempts and is_retryable_error(exc, policy=policy):
+                            await sleep(compute_backoff_delay(attempt, policy=policy, exc=exc))
+                            continue
+                        if idx == len(chain) - 1:
+                            raise
+                        break
+
+                ctx = build_call_context(
+                    kind="chat",
+                    operation="stream",
+                    target=self._target,
+                    slot=slot_val,
+                    model_id=model.id,
+                    model=model.model_name,
+                    provider=provider.id,
+                    api=model.api,
+                    attempt=attempt,
+                    chain_index=idx,
+                    stream=True,
+                )
+                ttft_ms: int | None = None
+                final_usage: TokenUsage | None = None
+                final_finish: str | None = None
+                final_model = model.model_name
+                final_api = model.api
+                completed_normally = False
+                before_ok = False
+                caught_cancelled: asyncio.CancelledError | None = None
+                caught_exc: Exception | None = None
+                caught_base_exc: BaseException | None = None
+                token = push_current_call_id(ctx.call_id)
                 try:
-                    async with self._router._borrow_http_client(provider) as client:
-                        async for chunk in adapter.stream(
-                            client=client,
-                            provider=provider,
-                            model=model,
-                            messages=messages,
-                            tools=tools,
-                            options=options,
-                        ):
-                            emitted_any = True
-                            yield chunk
-                    return
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    if _is_router_closed(exc):
-                        raise
-                    last_exc = exc
-                    if emitted_any:
-                        raise
-                    if attempt < policy.max_attempts and is_retryable_error(exc, policy=policy):
-                        await sleep(compute_backoff_delay(attempt, policy=policy, exc=exc))
+                    await dispatch_before_call(interceptors, ctx, error_policy=error_policy)
+                    before_ok = True
+                    try:
+                        async with self._router._borrow_http_client(provider) as client:
+                            async for chunk in adapter.stream(
+                                client=client,
+                                provider=provider,
+                                model=model,
+                                messages=messages,
+                                tools=tools,
+                                options=options,
+                            ):
+                                if ttft_ms is None and chunk.kind != "done":
+                                    ttft_ms = _elapsed_ms(ctx.started_monotonic)
+                                if chunk.kind == "done":
+                                    final_usage = chunk.usage
+                                    final_finish = chunk.finish_reason
+                                    if chunk.model:
+                                        final_model = chunk.model
+                                    if chunk.api:
+                                        final_api = chunk.api
+                                emitted_any = True
+                                yield chunk
+                        completed_normally = True
+                    except asyncio.CancelledError as exc:
+                        caught_cancelled = exc
+                    except Exception as exc:
+                        caught_exc = exc
+                    except BaseException as exc:
+                        if isinstance(exc, GeneratorExit):
+                            raise
+                        caught_base_exc = exc
+                finally:
+                    # 务必先恢复 CURRENT_CALL_ID，确保 aborted=True 的 on_after_call 内不指向自身且异常/取消绝不泄漏
+                    reset_current_call_id(token)
+                    # 提前 break / aclose()（GeneratorExit）时绝不 yield，仅安全异步触发 aborted=True 的 on_after_call
+                    if (
+                        before_ok
+                        and not completed_normally
+                        and caught_cancelled is None
+                        and caught_exc is None
+                        and caught_base_exc is None
+                    ):
+                        aborted_outcome = LlmCallOutcome(
+                            ok=False,
+                            aborted=True,
+                            latency_ms=_elapsed_ms(ctx.started_monotonic),
+                            ttft_ms=ttft_ms,
+                            model=final_model,
+                            provider=provider.id,
+                            slot=ctx.slot,
+                            api=final_api,
+                            usage=final_usage,
+                            cached_tokens=final_usage.cached_tokens if final_usage is not None else 0,
+                            finish_reason=final_finish,
+                            fallback_used=fallback_used,
+                        )
+                        await dispatch_after_call(interceptors, ctx, aborted_outcome, error_policy=error_policy)
+
+                if caught_base_exc is not None:
+                    await dispatch_error(
+                        interceptors,
+                        ctx,
+                        caught_base_exc,
+                        _error_outcome(
+                            ctx,
+                            caught_base_exc,
+                            fallback_used=fallback_used,
+                            ttft_ms=ttft_ms,
+                            model=final_model,
+                            api=final_api,
+                            usage=final_usage,
+                            finish_reason=final_finish,
+                        ),
+                        error_policy=error_policy,
+                    )
+                    raise caught_base_exc
+                if caught_cancelled is not None:
+                    await dispatch_error(
+                        interceptors,
+                        ctx,
+                        caught_cancelled,
+                        _error_outcome(
+                            ctx,
+                            caught_cancelled,
+                            fallback_used=fallback_used,
+                            ttft_ms=ttft_ms,
+                            model=final_model,
+                            api=final_api,
+                            usage=final_usage,
+                            finish_reason=final_finish,
+                        ),
+                        error_policy=error_policy,
+                    )
+                    raise caught_cancelled
+                if caught_exc is not None:
+                    last_exc = caught_exc
+                    await dispatch_error(
+                        interceptors,
+                        ctx,
+                        caught_exc,
+                        _error_outcome(
+                            ctx,
+                            caught_exc,
+                            fallback_used=fallback_used,
+                            ttft_ms=ttft_ms,
+                            model=final_model,
+                            api=final_api,
+                            usage=final_usage,
+                            finish_reason=final_finish,
+                        ),
+                        error_policy=error_policy,
+                    )
+                    if _is_router_closed(caught_exc) or emitted_any:
+                        raise caught_exc
+                    if attempt < policy.max_attempts and is_retryable_error(caught_exc, policy=policy):
+                        await sleep(compute_backoff_delay(attempt, policy=policy, exc=caught_exc))
                         continue
                     if idx == len(chain) - 1:
-                        raise
+                        raise caught_exc
                     break
+
+                ok_outcome = LlmCallOutcome(
+                    ok=True,
+                    latency_ms=_elapsed_ms(ctx.started_monotonic),
+                    ttft_ms=ttft_ms,
+                    model=final_model,
+                    provider=provider.id,
+                    slot=ctx.slot,
+                    api=final_api,
+                    usage=final_usage,
+                    cached_tokens=final_usage.cached_tokens if final_usage is not None else 0,
+                    finish_reason=final_finish,
+                    fallback_used=fallback_used,
+                )
+                await dispatch_after_call(interceptors, ctx, ok_outcome, error_policy=error_policy)
+                return
         if last_exc is not None:
             raise last_exc
 
@@ -256,6 +628,23 @@ class RoutedChatClient(_RoutedClientBase):
                 messages=messages,
                 tools=tools,
                 options=options,
+            ),
+            kind="chat",
+            operation="complete",
+            target=self._target,
+            slot=self._target if self._is_slot else None,
+            make_outcome=lambda ctx, resp, fb: LlmCallOutcome(
+                ok=True,
+                latency_ms=_elapsed_ms(ctx.started_monotonic),
+                model=resp.model or ctx.model,
+                provider=ctx.provider,
+                slot=ctx.slot,
+                api=resp.api or ctx.api,
+                usage=resp.usage,
+                cached_tokens=resp.usage.cached_tokens,
+                finish_reason=resp.finish_reason,
+                fallback_used=fb,
+                raw_result=resp,
             ),
         )
 
@@ -315,6 +704,25 @@ class RoutedDecisionClient(_RoutedClientBase):
             retry_prefix="DECISION_HTTP_",
             transient_codes=_DECISION_RETRY_CODES,
             default_error_code="DECISION_FAILED",
+            kind="decision",
+            operation="decide",
+            slot=self._slot,
+            make_outcome=lambda ctx, res, fb: LlmCallOutcome(
+                ok=res.ok,
+                latency_ms=_elapsed_ms(ctx.started_monotonic),
+                model=res.model or ctx.model,
+                provider=ctx.provider,
+                slot=ctx.slot,
+                api=ctx.api,
+                usage=(
+                    TokenUsage(prompt_tokens=res.input_tokens, total_tokens=res.input_tokens)
+                    if res.input_tokens
+                    else None
+                ),
+                error_code=res.error_code or None,
+                fallback_used=fb,
+                raw_result=res,
+            ),
         )
         if last_res.ok:
             return last_res
@@ -337,13 +745,15 @@ class RoutedEmbeddingClient(_RoutedClientBase):
         texts: Sequence[str],
         *,
         dimensions: int | None = None,
+        disable_retry: bool = False,
     ) -> EmbeddingResult:
         """调用向量槽位生成文本嵌入向量，支持瞬时重试与降级链。"""
         chain, _ = self._resolve_chain()
+        policy = RetryPolicy(max_attempts=1) if disable_retry else self._router.retry_policy
         return await _run_chain_with_retry(
             self._router,
             chain,
-            policy=self._router.retry_policy,
+            policy=policy,
             get_adapter=self._router.wire_registry.get_embedding,
             call_adapter=lambda adapter, client, provider, model: adapter.embed(
                 client=client,
@@ -351,6 +761,23 @@ class RoutedEmbeddingClient(_RoutedClientBase):
                 model=model,
                 texts=texts,
                 dimensions=dimensions,
+            ),
+            kind="embedding",
+            operation="embed",
+            target=self._slot,
+            slot=self._slot,
+            make_outcome=lambda ctx, res, fb: LlmCallOutcome(
+                ok=res.ok,
+                latency_ms=_elapsed_ms(ctx.started_monotonic),
+                model=res.model or ctx.model,
+                provider=ctx.provider,
+                slot=ctx.slot,
+                api=ctx.api,
+                usage=res.usage,
+                cached_tokens=res.usage.cached_tokens,
+                error_code=res.error_code or None,
+                fallback_used=fb,
+                raw_result=res,
             ),
         )
 
@@ -410,6 +837,20 @@ class RoutedRerankClient(_RoutedClientBase):
             retry_prefix="RERANK_HTTP_",
             transient_codes=_RERANK_RETRY_CODES,
             default_error_code="RERANK_FAILED",
+            kind="rerank",
+            operation="rerank",
+            slot=self._slot,
+            make_outcome=lambda ctx, res, fb: LlmCallOutcome(
+                ok=res.ok,
+                latency_ms=_elapsed_ms(ctx.started_monotonic),
+                model=res.model or ctx.model,
+                provider=ctx.provider,
+                slot=ctx.slot,
+                api=ctx.api,
+                error_code=res.error_code or None,
+                fallback_used=bool(fb or res.fallback_used),
+                raw_result=res,
+            ),
         )
         if last_res.ok and (not last_res.fallback_used or (len(chain) == 1 and chain[0][1].api == "noop")):
             return last_res

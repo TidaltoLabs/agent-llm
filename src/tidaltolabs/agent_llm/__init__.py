@@ -79,6 +79,11 @@ from tidaltolabs.agent_llm.handoff import (
     to_openai_completions_messages,
     to_openai_responses_input,
 )
+from tidaltolabs.agent_llm.interceptors import (
+    LlmCallContext,
+    LlmCallInterceptor,
+    LlmCallOutcome,
+)
 from tidaltolabs.agent_llm.judgment import (
     FailurePolicy,
     JudgmentInput,
@@ -89,6 +94,10 @@ from tidaltolabs.agent_llm.judgment import (
     build_judgment_messages,
     pick_forced_tool_call,
     run_judgment,
+)
+from tidaltolabs.agent_llm.keyed_pool import (
+    KeyedRouterPool,
+    config_fingerprint,
 )
 from tidaltolabs.agent_llm.presets import (
     DEFAULT_PRESET_REGISTRY,
@@ -164,7 +173,7 @@ from tidaltolabs.agent_llm.types import (
     normalize_finish_reason,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0rc1"
 
 __all__ = [
     "__version__",
@@ -213,6 +222,10 @@ __all__ = [
     "JudgmentInput",
     "JudgmentResult",
     "JudgmentSpec",
+    "KeyedRouterPool",
+    "LlmCallContext",
+    "LlmCallInterceptor",
+    "LlmCallOutcome",
     "LlmContentBlock",
     "LlmError",
     "LlmKitConfig",
@@ -276,6 +289,7 @@ __all__ = [
     "coerce_llm_message",
     "complete_with_truncation_retry",
     "compute_backoff_delay",
+    "config_fingerprint",
     "context_window_for",
     "decide_via_chat_client",
     "has_window_row",

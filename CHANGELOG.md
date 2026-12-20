@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## [1.2.0-rc.1] - 2026-12-20
+
+### 新增特性
+- **统一调用拦截器契约（`interceptors.py`）**：新增并顶层导出 `LlmCallContext`、`LlmCallOutcome`、`LlmCallInterceptor`（Protocol，支持同步/异步与部分钩子实现）。`RouterOptions` 新增 `interceptors`、`interceptor_error_policy`（`"log"` / `"raise"`，默认 `"log"` 隔离异常）与 `handoff_policy`，`LlmRouter` 暴露只读 `interceptors` 属性。在 `routed_clients.py` 单次实际发包 attempt 层切入四类客户端（`Chat.stream` / `Chat.complete` / `Decision.decide` / `Embedding.embed` / `Rerank.rerank`），**零拦截器走零开销快路径**；流式提前 `break`/`aclose()` 触发 `aborted=True`（绝不在 `GeneratorExit` 中 `yield`）；`asyncio.CancelledError` 触发 `on_error(cancelled=True)` 后原样抛出；通过 `contextvars.ContextVar` 在嵌套桥接调用（如 `ChatStructuredDecisionAdapter` 内部二次调 `router.chat_by_model`）中注入 `parent_call_id`；`after`/`error` 按洋葱逆序调用。
+- **键控路由器 LRU 连接池（`keyed_pool.py`）**：新增并顶层导出脱敏指纹函数 `config_fingerprint(config, *, options_key="")`（SHA-256，不泄露明文 `api_key`）与线程安全有界 LRU 池 `KeyedRouterPool(max_size=64, idle_ttl_sec=None)`；提供租约 API `async with pool.acquire(key, builder) as router:`（淘汰优先选 `lease_count == 0` 条目，全在途时标记 `evicted=True` 移出活跃表并由最后一个归还者安全 `aclose()`，绝不撞断在途流或多步 ReAct）、同步便捷方法 `get_or_create(key, builder)`、`aclose_current_loop()` 与 `aclose()`（支持异步上下文管理器）。
+- **`HandoffPolicy.for_locale` 与 `JudgmentSpec` 可定制提示**：`HandoffPolicy` 新增类方法 `for_locale("en" | "zh")`（非法 `locale` 显式抛 `ValueError`）；`JudgmentSpec` 与 `build_judgment_messages` 新增可选 `default_directive` 与 `malformed_args_feedback`（默认保持英文中性文案零破坏）。
+
+### 问题修复（R05 盲审全部 P1/P2）
+- **`HandoffPolicy` 全链路贯通**：将 `RouterOptions.handoff_policy` 贯通至 `BaseChatWireAdapter._assemble_request`、`WireApiRegistry.with_synced_registries`、`assembly.py`、`LlmRouter.assemble_chat_request` / `explain_model` 及全部 4 个内置 Chat 适配器。
+- **`probe.py` 严格校验 `locale`**：新增 `_normalize_locale`，仅接受 `"en"` 或 `"zh"`，传入非法值（如 `"zh-CN"` / `"ja"` / `""`）显式抛出 `ValueError`。
+- **`chat_decision.py` 双 P1 修复**：`prompt_template` 改为单趟正则仅安全替换 `{state}` 与 `{questions}` 字面量（模板含 JSON 示例 `{}` 不再触发 `KeyError`，亦防值内二次替换）；捕获 `LlmError` 时放行 `exc.error_code == "ROUTER_CLOSED"` 原样抛出不吞噬。
+- **`handoff.py` 3 处静默丢块修复**：
+  - `to_openai_completions_messages`：启用 `flatten_text_content_list=True` 且消息含多模态块时保留 `content_parts`，不再丢弃图片/音频/文件块；
+  - `to_openai_responses_input`：处理 `audio` 块、非 `user` 角色媒体块及无 `tool_result` 的 `role="tool"` 消息（按 `HandoffPolicy` 降级文本占位，不静默丢弃）；
+  - `to_anthropic_messages`：空 `user` 消息同样以 `empty_message_placeholder` 兜底，并将 `audio` 块按策略降级为文本占位。
+- **`RoutedEmbeddingClient.embed` 参数对称**：补齐 `disable_retry: bool = False`，与其他 3 类路由客户端保持一致。
+
+### 测试与依赖
+- `[project.optional-dependencies].dev` 新增 `hypothesis>=6.100`（核心运行时依赖仍仅保留 `httpx>=0.27,<1.0` 与 `PyYAML>=6.0`），新增 `tests/test_property_fuzz.py` 属性测试及拦截器、`KeyedRouterPool`、R05 修复专项单测。
+- 依 `TidaltoLabs/agent-kit` 锁步发版纪律升版至 `1.2.0rc1`（`v1.2.0-rc.1`）。
+
 ## [1.1.0] - 2026-12-20
 
 ### 正式版发布（GA）
