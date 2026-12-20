@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## [1.1.0-rc.3] - 2026-12-20
+
+### 新增与优化
+- **窗口探针支持双语提示词（`locale`）**：`build_window_probe_messages` 与 `probe_context_window` 新增 keyword-only 参数 `locale: Literal["en", "zh"] = "en"`。默认 `"en"` 保持现有英文中性提示词不变；传入 `"zh"` 时返回语义对称的中文双口令提示词（原样嵌入 `secret_head` 与 `[MIDDLE_TOKEN: {secret_mid}]`，并要求仅回复英文逗号分隔的两个口令），`probe_context_window` 正确透传该参数。
+- 依 `TidaltoLabs/agent-kit` 全生态锁步发版纪律同步升版至 `1.1.0rc3`（`v1.1.0-rc.3`）。
+
 ## [1.1.0-rc.2] - 2026-12-20
 
 ### 破坏性变更

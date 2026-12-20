@@ -26,6 +26,7 @@ from tidaltolabs.agent_llm import (
     ToolCall,
     Verdict,
     build_judgment_messages,
+    build_window_probe_messages,
     complete_with_truncation_retry,
     compute_backoff_delay,
     is_malformed_tool_args,
@@ -1300,3 +1301,62 @@ async def test_run_judgment_duck_typed_router_defense_and_disable_retry_probe() 
     )
     assert res_429.outcome == "ok" and res_429.value == "DONE" and calls_429 == 2
     assert seen_disable_flags == [True, True, True]
+
+
+@pytest.mark.asyncio
+async def test_probe_context_window_locale_en_and_zh() -> None:
+    """验证 build_window_probe_messages 与 probe_context_window 支持 locale='en'（默认）与 'zh' 透传。"""
+    # 直接校验两种 locale 输出
+    en_default = build_window_probe_messages(100, "HEAD_EN_1", "MID_EN_2")[0].plain_text()
+    en_explicit = build_window_probe_messages(100, "HEAD_EN_1", "MID_EN_2", locale="en")[0].plain_text()
+    assert en_default == en_explicit
+    assert "Memorize two tokens." in en_default
+    assert "HEAD_EN_1" in en_default
+    assert "[MIDDLE_TOKEN: MID_EN_2]" in en_default
+    assert "separated by a comma" in en_default
+
+    zh_prompt = build_window_probe_messages(100, "HEAD_ZH_1", "MID_ZH_2", locale="zh")[0].plain_text()
+    assert "请记住两个口令" in zh_prompt
+    assert "HEAD_ZH_1" in zh_prompt
+    assert "[MIDDLE_TOKEN: MID_ZH_2]" in zh_prompt
+    assert "用英文逗号分隔" in zh_prompt
+    assert "Memorize two tokens." not in zh_prompt
+
+    # 校验 probe_context_window 分别透传默认 en 与显式 zh
+    seen_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = str(body["messages"][0]["content"])
+        seen_prompts.append(prompt)
+        if "HEAD_TOKEN）是：" in prompt:
+            head_line = [ln for ln in prompt.splitlines() if "HEAD_TOKEN）是：" in ln][0]
+            head_secret = head_line.split("HEAD_TOKEN）是：")[1].split("。")[0].strip()
+        else:
+            head_line = [ln for ln in prompt.splitlines() if "HEAD_TOKEN) is:" in ln][0]
+            head_secret = head_line.split("HEAD_TOKEN) is:")[1].split(".")[0].strip()
+        mid_line = [ln for ln in prompt.splitlines() if ln.startswith("[MIDDLE_TOKEN:")][0]
+        mid_secret = mid_line.split("[MIDDLE_TOKEN:")[1].rstrip("]").strip()
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": f"{head_secret},{mid_secret}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 200, "completion_tokens": 8},
+            },
+        )
+
+    router_l = LlmRouter.from_dict(
+        _router_cfg(),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))),
+    )
+    try:
+        rep_en = await probe_context_window(router_l, slot="chat.main", sizes=(100,), seed="loc-en")
+        rep_zh = await probe_context_window(router_l, slot="chat.main", sizes=(100,), seed="loc-zh", locale="zh")
+        assert rep_en.probes[0].recalled is True
+        assert rep_zh.probes[0].recalled is True
+        assert len(seen_prompts) == 2
+        assert "Memorize two tokens." in seen_prompts[0]
+        assert "请记住两个口令" in seen_prompts[1]
+        assert "[MIDDLE_TOKEN:" in seen_prompts[1]
+    finally:
+        await router_l.aclose()

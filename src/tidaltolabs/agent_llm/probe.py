@@ -7,6 +7,7 @@ import random
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from tidaltolabs.agent_llm.retry import is_retryable_error
 from tidaltolabs.agent_llm.router import DEFAULT_CHAT_SLOT, LlmRouter
@@ -48,6 +49,7 @@ def build_window_probe_messages(
     secret_mid: str,
     *,
     rng: random.Random | None = None,
+    locale: Literal["en", "zh"] = "en",
 ) -> list[LlmMessage]:
     """构造在开头与正中间分别嵌入随机口令的长填充提示词（识破网关「留首尾截中间」静默截断）。"""
     generator = rng or random.Random(f"{secret_head}-{secret_mid}")
@@ -55,13 +57,22 @@ def build_window_probe_messages(
     words = [generator.choice(_FILLER_WORDS) for _ in range(n_words)]
     mid_idx = len(words) // 2
     filler = " ".join(words[:mid_idx]) + f"\n[MIDDLE_TOKEN: {secret_mid}]\n" + " ".join(words[mid_idx:])
-    prompt = (
-        f"Memorize two tokens. The first token (HEAD_TOKEN) is: {secret_head}. "
-        "The second token is hidden in the middle of the text below, labeled [MIDDLE_TOKEN: ...].\n\n"
-        f"{filler}\n\n"
-        "End of filler text. Reply ONLY with the two tokens: HEAD_TOKEN first, then MIDDLE_TOKEN, "
-        "separated by a comma, with no other text."
-    )
+    if locale == "zh":
+        prompt = (
+            f"请记住两个口令。第一个口令（HEAD_TOKEN）是：{secret_head}。"
+            "第二个口令隐藏在下方文本正中间，标记为 [MIDDLE_TOKEN: ...]。\n\n"
+            f"{filler}\n\n"
+            "以上为填充文本结束。请仅回复这两个口令：先 HEAD_TOKEN，后 MIDDLE_TOKEN，"
+            "用英文逗号分隔，不要输出任何其他内容。"
+        )
+    else:
+        prompt = (
+            f"Memorize two tokens. The first token (HEAD_TOKEN) is: {secret_head}. "
+            "The second token is hidden in the middle of the text below, labeled [MIDDLE_TOKEN: ...].\n\n"
+            f"{filler}\n\n"
+            "End of filler text. Reply ONLY with the two tokens: HEAD_TOKEN first, then MIDDLE_TOKEN, "
+            "separated by a comma, with no other text."
+        )
     return [LlmMessage.text("user", prompt)]
 
 
@@ -77,6 +88,7 @@ async def probe_context_window(
     seed: str | None = None,
     refine_binary_search: bool = False,
     max_total_tokens: int | None = None,
+    locale: Literal["en", "zh"] = "en",
 ) -> WindowProbeReport:
     """阶梯式实测模型真实可用上下文窗口，定向直测主模型防降级链串台，关闭思考并支持预算与二分细化。"""
     if model_id is not None:
@@ -95,7 +107,7 @@ async def probe_context_window(
         nonlocal best_tokens, total_prompt_tokens
         head = f"K{rng.randrange(10**6):06d}X"
         mid = f"M{rng.randrange(10**6):06d}Y"
-        msgs = build_window_probe_messages(size, head, mid, rng=rng)
+        msgs = build_window_probe_messages(size, head, mid, rng=rng, locale=locale)
         options = ChatOptions(enable_thinking=False, temperature=0.0, max_tokens=max_tokens)
 
         t0 = time.monotonic()
