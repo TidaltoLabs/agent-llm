@@ -278,3 +278,65 @@ async def test_keyed_pool_aclose_waits_for_last_lease_bg_close_task() -> None:
     await t_close
     await t_hold
     assert fin.is_set()
+
+
+async def test_get_or_create_close_race_auto_closes_in_running_loop_and_warns_without_loop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """验证 get_or_create 竞态关池时：有运行循环自动异步关闭，无运行循环告警并暂存待回收。"""
+    import threading
+
+    closed_tags: list[str] = []
+
+    class _Tracked(LlmRouter):
+        def __init__(self, tag: str) -> None:
+            super().__init__(_cfg(f"tok-{tag}"))
+            self.tag = tag
+
+        async def aclose(self) -> None:
+            closed_tags.append(self.tag)
+            await super().aclose()
+
+    # 1. 有运行事件循环：builder() 执行期间 pool 被并发关池，抛出 ROUTER_CLOSED 后自动异步关闭新建与过期实例
+    pool = KeyedRouterPool(max_size=2, idle_ttl_sec=0.03)
+    _ = pool.get_or_create("exp", lambda: _Tracked("exp"))
+    await asyncio.sleep(0.05)
+
+    def _race_builder() -> LlmRouter:
+        with pool._lock:
+            pool._closed = True
+        return _Tracked("race-built")
+
+    with pytest.raises(LlmError) as exc_info:
+        pool.get_or_create("new", _race_builder)
+    assert exc_info.value.error_code == "ROUTER_CLOSED"
+    await asyncio.sleep(0.02)
+    assert "exp" in closed_tags and "race-built" in closed_tags
+    await pool.aclose()
+
+    # 2. 无运行事件循环（独立线程）：记录 warning 并暂存，随后显式 aclose() 完成回收
+    closed_tags.clear()
+    pool_no_loop = KeyedRouterPool(max_size=2)
+    captured_exc: list[BaseException] = []
+
+    def _thread_worker() -> None:
+        def _race_build_no_loop() -> LlmRouter:
+            with pool_no_loop._lock:
+                pool_no_loop._closed = True
+            return _Tracked("no-loop-built")
+
+        try:
+            pool_no_loop.get_or_create("k", _race_build_no_loop)
+        except BaseException as exc:
+            captured_exc.append(exc)
+
+    with caplog.at_level("WARNING"):
+        th = threading.Thread(target=_thread_worker)
+        th.start()
+        th.join(timeout=2)
+    assert len(captured_exc) == 1 and isinstance(captured_exc[0], LlmError)
+    assert captured_exc[0].error_code == "ROUTER_CLOSED"
+    assert any("暂存" in rec.message for rec in caplog.records)
+    assert "no-loop-built" not in closed_tags
+    await pool_no_loop.aclose()
+    assert closed_tags == ["no-loop-built"]

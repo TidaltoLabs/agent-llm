@@ -174,6 +174,7 @@ async def _run_chain_with_retry(
             token = push_current_call_id(ctx.call_id)
             caught_cancelled: asyncio.CancelledError | None = None
             caught_exc: Exception | None = None
+            caught_base_exc: BaseException | None = None
             result: _T | None = None
             try:
                 await dispatch_before_call(interceptors, ctx, error_policy=error_policy)
@@ -184,9 +185,20 @@ async def _run_chain_with_retry(
                     caught_cancelled = exc
                 except Exception as exc:
                     caught_exc = exc
+                except BaseException as exc:
+                    caught_base_exc = exc
             finally:
                 reset_current_call_id(token)
 
+            if caught_base_exc is not None:
+                await dispatch_error(
+                    interceptors,
+                    ctx,
+                    caught_base_exc,
+                    _error_outcome(ctx, caught_base_exc, fallback_used=fallback_used),
+                    error_policy=error_policy,
+                )
+                raise caught_base_exc
             if caught_cancelled is not None:
                 await dispatch_error(
                     interceptors,
@@ -288,6 +300,7 @@ async def _run_failover_slot(
                 token = push_current_call_id(ctx.call_id)
                 caught_cancelled: asyncio.CancelledError | None = None
                 caught_exc: Exception | None = None
+                caught_base_exc: BaseException | None = None
                 res_opt: _R | None = None
                 try:
                     await dispatch_before_call(interceptors, ctx, error_policy=error_policy)
@@ -298,9 +311,20 @@ async def _run_failover_slot(
                         caught_cancelled = exc
                     except Exception as exc:
                         caught_exc = exc
+                    except BaseException as exc:
+                        caught_base_exc = exc
                 finally:
                     reset_current_call_id(token)
 
+                if caught_base_exc is not None:
+                    await dispatch_error(
+                        interceptors,
+                        ctx,
+                        caught_base_exc,
+                        _error_outcome(ctx, caught_base_exc, fallback_used=fallback_used),
+                        error_policy=error_policy,
+                    )
+                    raise caught_base_exc
                 if caught_cancelled is not None:
                     await dispatch_error(
                         interceptors,
@@ -412,18 +436,31 @@ class RoutedChatClient(_RoutedClientBase):
                 emitted_any = False
                 if not interceptors:
                     # 零拦截器零开销快路径
+                    raw_iter_fast: AsyncIterator[ChatStreamChunk] | None = None
+                    stream_exhausted_fast = False
                     try:
                         async with self._router._borrow_http_client(provider) as client:
-                            async for chunk in adapter.stream(
+                            raw_iter_fast = adapter.stream(
                                 client=client,
                                 provider=provider,
                                 model=model,
                                 messages=messages,
                                 tools=tools,
                                 options=options,
-                            ):
-                                emitted_any = True
-                                yield chunk
+                            )
+                            try:
+                                async for chunk in raw_iter_fast:
+                                    emitted_any = True
+                                    yield chunk
+                                stream_exhausted_fast = True
+                            finally:
+                                if raw_iter_fast is not None and not stream_exhausted_fast:
+                                    aclose_fast = getattr(raw_iter_fast, "aclose", None)
+                                    if callable(aclose_fast):
+                                        try:
+                                            await aclose_fast()
+                                        except Exception:
+                                            pass
                         return
                     except asyncio.CancelledError:
                         raise
@@ -463,31 +500,60 @@ class RoutedChatClient(_RoutedClientBase):
                 caught_cancelled: asyncio.CancelledError | None = None
                 caught_exc: Exception | None = None
                 caught_base_exc: BaseException | None = None
-                token = push_current_call_id(ctx.call_id)
+                raw_iter: AsyncIterator[ChatStreamChunk] | None = None
+                stream_exhausted = False
+                # 绝不跨 yield 持有 CURRENT_CALL_ID：仅在 before 钩子与每次底层拉取周围局部 push/reset
+                before_token = push_current_call_id(ctx.call_id)
                 try:
                     await dispatch_before_call(interceptors, ctx, error_policy=error_policy)
                     before_ok = True
+                finally:
+                    reset_current_call_id(before_token)
+                try:
                     try:
                         async with self._router._borrow_http_client(provider) as client:
-                            async for chunk in adapter.stream(
-                                client=client,
-                                provider=provider,
-                                model=model,
-                                messages=messages,
-                                tools=tools,
-                                options=options,
-                            ):
-                                if ttft_ms is None and chunk.kind != "done":
-                                    ttft_ms = _elapsed_ms(ctx.started_monotonic)
-                                if chunk.kind == "done":
-                                    final_usage = chunk.usage
-                                    final_finish = chunk.finish_reason
-                                    if chunk.model:
-                                        final_model = chunk.model
-                                    if chunk.api:
-                                        final_api = chunk.api
-                                emitted_any = True
-                                yield chunk
+                            init_token = push_current_call_id(ctx.call_id)
+                            try:
+                                raw_iter = adapter.stream(
+                                    client=client,
+                                    provider=provider,
+                                    model=model,
+                                    messages=messages,
+                                    tools=tools,
+                                    options=options,
+                                )
+                            finally:
+                                reset_current_call_id(init_token)
+                            try:
+                                while True:
+                                    step_token = push_current_call_id(ctx.call_id)
+                                    try:
+                                        chunk = await raw_iter.__anext__()
+                                    except StopAsyncIteration:
+                                        stream_exhausted = True
+                                        break
+                                    finally:
+                                        reset_current_call_id(step_token)
+                                    if ttft_ms is None and chunk.kind != "done":
+                                        ttft_ms = _elapsed_ms(ctx.started_monotonic)
+                                    if chunk.kind == "done":
+                                        final_usage = chunk.usage
+                                        final_finish = chunk.finish_reason
+                                        if chunk.model:
+                                            final_model = chunk.model
+                                        if chunk.api:
+                                            final_api = chunk.api
+                                    emitted_any = True
+                                    yield chunk
+                            finally:
+                                # 提前退出/中止/异常时尽力关闭底层异步迭代器，确保 HTTP 流及时回收
+                                if raw_iter is not None and not stream_exhausted:
+                                    aclose_fn = getattr(raw_iter, "aclose", None)
+                                    if callable(aclose_fn):
+                                        try:
+                                            await aclose_fn()
+                                        except Exception:
+                                            pass
                         completed_normally = True
                     except asyncio.CancelledError as exc:
                         caught_cancelled = exc
@@ -498,8 +564,6 @@ class RoutedChatClient(_RoutedClientBase):
                             raise
                         caught_base_exc = exc
                 finally:
-                    # 务必先恢复 CURRENT_CALL_ID，确保 aborted=True 的 on_after_call 内不指向自身且异常/取消绝不泄漏
-                    reset_current_call_id(token)
                     # 提前 break / aclose()（GeneratorExit）时绝不 yield，仅安全异步触发 aborted=True 的 on_after_call
                     if (
                         before_ok

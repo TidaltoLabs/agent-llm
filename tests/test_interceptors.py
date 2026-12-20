@@ -456,3 +456,155 @@ async def test_stream_non_exception_base_exception_triggers_on_error_not_aborted
     assert isinstance(exc, _CustomFatalBase) and outcome.ok is False and outcome.aborted is False
     assert get_current_call_id() is None
     await router.aclose()
+
+
+async def test_stream_does_not_leak_call_id_into_loop_body_or_interleaved_streams() -> None:
+    """验证 stream 绝不跨 yield 持有 CURRENT_CALL_ID：循环体侧调与双流交错均零污染。"""
+    from tidaltolabs.agent_llm.interceptors import get_current_call_id
+
+    sse_payload = (
+        'data: {"model":"m-chat-1","choices":[{"delta":{"content":"A"}}]}\n\n'
+        'data: {"model":"m-chat-1","choices":[{"delta":{"content":"B"}}]}\n\n'
+        'data: {"model":"m-chat-1","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        if body.get("stream"):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse_payload)
+        return httpx.Response(
+            200,
+            json={"model": "m-chat-1", "choices": [{"finish_reason": "stop", "message": {"content": "side"}}]},
+        )
+
+    events: list[tuple[str, str, Any]] = []
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = LlmRouter(
+        _make_multi_kind_config(),
+        options=RouterOptions(http_client=http, interceptors=[_RecordingInterceptor("rec", events)]),
+    )
+
+    # (a) stream 循环体内侧调 complete，s2.parent_call_id 必须为 None
+    side_called = False
+    async for ch in router.chat("chat.main").stream([LlmMessage.text("user", "s1")]):
+        assert get_current_call_id() is None
+        if not side_called and ch.kind == "content_delta":
+            side_called = True
+            resp = await router.chat_by_model("p1/chat2").complete([LlmMessage.text("user", "s2")])
+            assert resp.content == "side"
+    befores = [data for _, k, data in events if k == "before"]
+    assert len(befores) == 2
+    assert befores[0].operation == "stream" and befores[0].parent_call_id is None
+    assert befores[1].operation == "complete" and befores[1].parent_call_id is None
+    assert get_current_call_id() is None
+
+    # (b) 同协程双流交错推进：anext(s1) -> anext(s2) -> 耗尽 s1 -> 耗尽 s2
+    events.clear()
+    s1 = router.chat("chat.main").stream([LlmMessage.text("user", "s1")])
+    s2 = router.chat_by_model("p1/chat2").stream([LlmMessage.text("user", "s2")])
+    assert (await s1.__anext__()).delta == "A"
+    assert get_current_call_id() is None
+    assert (await s2.__anext__()).delta == "A"
+    assert get_current_call_id() is None
+    async for _ in s1:
+        assert get_current_call_id() is None
+    assert get_current_call_id() is None
+    async for _ in s2:
+        assert get_current_call_id() is None
+    assert get_current_call_id() is None
+
+    interleaved_befores = [data for _, k, data in events if k == "before"]
+    assert len(interleaved_befores) == 2
+    assert all(ctx.parent_call_id is None for ctx in interleaved_befores)
+    assert interleaved_befores[0].call_id != interleaved_befores[1].call_id
+    await router.aclose()
+    await http.aclose()
+
+
+async def test_stream_early_exit_calls_underlying_raw_iter_aclose() -> None:
+    """验证无论有无拦截器，流式提前 break/aclose 均显式关闭底层迭代器且零 RuntimeError。"""
+    from tidaltolabs.agent_llm import ChatStreamChunk, WireApiRegistry
+
+    closed_count = 0
+
+    class _TrackingStreamAdapter:
+        async def stream(self, **_kwargs: Any) -> Any:
+            nonlocal closed_count
+            try:
+                yield ChatStreamChunk(kind="content_delta", delta="1")
+                yield ChatStreamChunk(kind="content_delta", delta="2")
+            finally:
+                closed_count += 1
+
+        async def complete(self, **_kwargs: Any) -> Any:
+            raise NotImplementedError
+
+    reg = WireApiRegistry()
+    reg.register_chat("openai-completions", _TrackingStreamAdapter())
+
+    # 1. 有拦截器路径
+    events: list[tuple[str, str, Any]] = []
+    r1 = LlmRouter(
+        _make_multi_kind_config(),
+        options=RouterOptions(wire_registry=reg, interceptors=[_RecordingInterceptor("rec", events)]),
+    )
+    gen1 = r1.chat("chat.main").stream([LlmMessage.text("user", "hi")])
+    assert (await gen1.__anext__()).delta == "1"
+    await gen1.aclose()
+    assert closed_count == 1
+    assert any(k == "after" and data[1].aborted is True for _, k, data in events)
+    await r1.aclose()
+
+    # 2. 零拦截器快路径
+    r2 = LlmRouter(_make_multi_kind_config(), options=RouterOptions(wire_registry=reg))
+    gen2 = r2.chat("chat.main").stream([LlmMessage.text("user", "hi")])
+    assert (await gen2.__anext__()).delta == "1"
+    await gen2.aclose()
+    assert closed_count == 2
+    await r2.aclose()
+
+
+async def test_complete_and_decide_non_exception_base_exception_dispatches_error() -> None:
+    """验证 _run_chain_with_retry 与 _run_failover_slot 对非 Exception 的 BaseException 触发 on_error 后原样重抛。"""
+    from tidaltolabs.agent_llm import WireApiRegistry
+
+    class _FatalCompleteBase(BaseException):
+        pass
+
+    class _FatalDecideBase(BaseException):
+        pass
+
+    class _FatalChatAdapter:
+        async def stream(self, **_kwargs: Any) -> Any:
+            if False:
+                yield None
+
+        async def complete(self, **_kwargs: Any) -> Any:
+            raise _FatalCompleteBase("fatal complete")
+
+    class _FatalDecisionAdapter:
+        async def decide(self, **_kwargs: Any) -> Any:
+            raise _FatalDecideBase("fatal decide")
+
+    reg = WireApiRegistry()
+    reg.register_chat("openai-completions", _FatalChatAdapter())
+    reg.register_decision("chat-structured-decision", _FatalDecisionAdapter())
+    events: list[tuple[str, str, Any]] = []
+    router = LlmRouter(
+        _make_multi_kind_config(),
+        options=RouterOptions(wire_registry=reg, interceptors=[_RecordingInterceptor("rec", events)]),
+    )
+    with pytest.raises(_FatalCompleteBase, match="fatal complete"):
+        await router.chat("chat.main").complete([LlmMessage.text("user", "hi")])
+    assert [(n, k) for n, k, _ in events] == [("rec", "before"), ("rec", "error")]
+    assert isinstance(events[1][2][1], _FatalCompleteBase)
+
+    events.clear()
+    with pytest.raises(_FatalDecideBase, match="fatal decide"):
+        await router.decision("decision.default").decide(
+            {"x": 1},
+            {"q": DecisionQuestion(type="noul", instructions="ok?")},
+        )
+    assert [(n, k) for n, k, _ in events] == [("rec", "before"), ("rec", "error")]
+    assert isinstance(events[1][2][1], _FatalDecideBase)
+    await router.aclose()

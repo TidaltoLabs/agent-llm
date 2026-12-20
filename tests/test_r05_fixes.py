@@ -185,6 +185,28 @@ async def test_chat_decision_safe_template_and_router_closed_passthrough() -> No
         )
     assert exc_info.value.error_code == "ROUTER_CLOSED"
 
+    # router_resolver 抛出 ROUTER_CLOSED 时同样应显式重抛而非吞为 DECISION_CHAT_FALLBACK_FAILED
+    def _closed_resolver(_target: str) -> Any:
+        raise LlmError("ROUTER_CLOSED", "路由器已关闭", status_code=503)
+
+    adapter = ChatStructuredDecisionAdapter()
+    bridge_model = ModelSpec(
+        id="p/bridge",
+        provider="p",
+        model_name="bridge",
+        kind="decision",
+        api="chat-structured-decision",
+        compat={"target_chat_model": "p/oai"},
+    )
+    with pytest.raises(LlmError) as exc_info2:
+        await adapter.decide(
+            model=bridge_model,
+            state={"x": 1},
+            questions={"q1": DecisionQuestion(type="noul", instructions="判定")},
+            router_resolver=_closed_resolver,
+        )
+    assert exc_info2.value.error_code == "ROUTER_CLOSED"
+
 
 def test_handoff_three_silent_drop_fixes() -> None:
     """验证 handoff.py 3 处静默丢块修复。"""

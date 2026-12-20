@@ -264,6 +264,16 @@ class ChatStructuredDecisionAdapter:
 
         try:
             chat_client = router_resolver(target_id)
+        except LlmError as exc:
+            if exc.error_code == "ROUTER_CLOSED":
+                raise
+            return DecisionResult(
+                ok=False,
+                latency_ms=0,
+                error_code="DECISION_CHAT_FALLBACK_FAILED",
+                model=target_id,
+                native_probability=False,
+            )
         except Exception:
             return DecisionResult(
                 ok=False,

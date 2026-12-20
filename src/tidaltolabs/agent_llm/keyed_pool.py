@@ -219,15 +219,42 @@ class KeyedRouterPool:
             self._retired.add(entry)
         return to_close
 
-    def _track_bg_task(self, task: asyncio.Task[None]) -> None:
-        with self._lock:
-            self._bg_close_tasks.add(task)
+    def _track_bg_task_locked(self, task: asyncio.Task[None]) -> None:
+        """在已持有 `_lock` 时登记后台关闭任务，完成后自动移除。"""
+        self._bg_close_tasks.add(task)
 
         def _on_done(done_task: asyncio.Task[None]) -> None:
             with self._lock:
                 self._bg_close_tasks.discard(done_task)
 
         task.add_done_callback(_on_done)
+
+    def _track_bg_task(self, task: asyncio.Task[None]) -> None:
+        with self._lock:
+            self._track_bg_task_locked(task)
+
+    def _schedule_or_defer_close_locked(self, routers: list[LlmRouter]) -> None:
+        """持锁处理关池竞态下遗留的路由器：优先在当前运行事件循环异步关闭，否则告警暂存待显式回收。"""
+        if not routers:
+            return
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None:
+            try:
+                close_task = running_loop.create_task(self._close_routers(routers))
+            except RuntimeError:
+                pass
+            else:
+                self._track_bg_task_locked(close_task)
+                return
+        self._pending_close.extend(routers)
+        logger.warning(
+            "[agent-llm.keyed_pool] 池已关闭且当前无运行事件循环，"
+            "%d 个竞态构建/淘汰路由器已暂存，请调用 aclose()/aclose_current_loop() 完成回收",
+            len(routers),
+        )
 
     def _drain_pending_locked(self) -> list[LlmRouter]:
         if not self._pending_close:
@@ -270,10 +297,13 @@ class KeyedRouterPool:
                 produced = builder()
                 built_router = await produced if inspect.isawaitable(produced) else produced
             except BaseException:
-                # builder 失败或取消时归还已弹出的过期/待关闭条目，交由后续回收
+                # builder 失败或取消时归还已弹出的过期/待关闭条目；若期间已关池则尽力异步回收
                 if to_close:
                     with self._lock:
-                        self._pending_close.extend(to_close)
+                        if self._closed:
+                            self._schedule_or_defer_close_locked(to_close)
+                        else:
+                            self._pending_close.extend(to_close)
                 raise
             now_after = time.monotonic()
             discard_router: LlmRouter | None = None
@@ -327,14 +357,8 @@ class KeyedRouterPool:
                         except RuntimeError:
                             close_inline = True
                         else:
-                            self._bg_close_tasks.add(close_task)
+                            self._track_bg_task_locked(close_task)
                             self._retired.discard(entry)
-
-                            def _on_done(done_task: asyncio.Task[None]) -> None:
-                                with self._lock:
-                                    self._bg_close_tasks.discard(done_task)
-
-                            close_task.add_done_callback(_on_done)
                     else:
                         close_inline = True
             if close_task is not None:
@@ -370,16 +394,18 @@ class KeyedRouterPool:
             try:
                 built_router = builder()
             except BaseException:
-                # builder 失败或取消时将已弹出的过期条目退回 _pending_close，确保后续回收
+                # builder 失败或取消时将已弹出的过期条目退回回收队列；若期间已关池则尽力异步回收
                 if evicted_routers:
                     with self._lock:
-                        self._pending_close.extend(evicted_routers)
+                        if self._closed:
+                            self._schedule_or_defer_close_locked(evicted_routers)
+                        else:
+                            self._pending_close.extend(evicted_routers)
                 raise
             now_after = time.monotonic()
             with self._lock:
                 if self._closed:
-                    self._pending_close.extend(evicted_routers)
-                    self._pending_close.append(built_router)
+                    self._schedule_or_defer_close_locked([*evicted_routers, built_router])
                     raise LlmError("ROUTER_CLOSED", "KeyedRouterPool 已在构建路由器期间关闭", status_code=503)
                 existing = self._entries.get(key)
                 if existing is not None:
