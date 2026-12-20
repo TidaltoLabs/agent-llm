@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [1.1.0-rc.2] - 2026-12-20
+
+### 破坏性变更
+- **`LlmRouter` 构造器彻底收敛为双参签名**：`LlmRouter.__init__` 精简为 `(config: LlmKitConfig, *, options: RouterOptions | None = None)`，移除 9 个残留扁平兼容关键字参数及 `_resolve_router_options` 胶水；同步移除 `from_dict`、`from_file`、`from_source` 上的透传 `**kwargs`。全部可选注册表、连接池与重试配置统一经 `RouterOptions` 传入。
+
+### 新增与优化
+- **`ModelCapabilityRegistry` 显式开关 `strip_version_suffix`**：新增 keyword-only 参数 `strip_version_suffix: bool = True`（并在 `with_overrides`、`with_override_file`、`from_file` 正确接受/透传）。设为 `False` 时，`resolve()` 与 `has_window_row()` 跳过日期/快照后缀剥离，避免 `exact_base` 误命中其他版本精确行。
+- **`adapters/__init__.py` 再导出 `SystemOneAdapter` 与 `register_systemone_adapter`**：支持直接 `from tidaltolabs.agent_llm.adapters import SystemOneAdapter, register_systemone_adapter`；`WireApiRegistry` 默认仍不注册 `"systemone"`，顶层 `tidaltolabs.agent_llm` 亦不导出，保持核心路由零额外耦合。
+
 ## [1.1.0-rc.1] - 2026-12-19
 
 ### 破坏性变更

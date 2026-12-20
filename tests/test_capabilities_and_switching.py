@@ -21,6 +21,7 @@ from tidaltolabs.agent_llm import (
     ModelNotFoundError,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
     capability_for,
     coerce_llm_message,
@@ -196,7 +197,7 @@ async def test_openai_capability_auto_toggle_strip_and_reasoning_fallback() -> N
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/ds")},
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
 
     resp = await router.chat("chat.main").complete(
         [LlmMessage.text("user", "hi")],
@@ -277,7 +278,7 @@ async def test_router_switching_override_isolation_and_gemini_thoughts() -> None
         },
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
 
     assert len(router.list_models(kind="chat")) == 3
     assert set(router.list_slots(kind="chat").keys()) == {"chat.main", "chat.gem"}

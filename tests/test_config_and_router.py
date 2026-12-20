@@ -29,6 +29,7 @@ from tidaltolabs.agent_llm import (
     ProviderConfig,
     ProviderConfigError,
     RetryPolicy,
+    RouterOptions,
     SlotBinding,
     SlotNotFoundError,
     StaticConfigSource,
@@ -104,7 +105,7 @@ async def test_router_fallback_reload_and_errors(tmp_path: Path) -> None:
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     cfg = parse_config_dict(_sample_dict(), environ={"TEST_API_KEY": "tok"})
-    router = await LlmRouter.from_source(StaticConfigSource(cfg), http_client=client)
+    router = await LlmRouter.from_source(StaticConfigSource(cfg), options=RouterOptions(http_client=client))
 
     resp = await router.chat("chat.main").complete([LlmMessage.text("user", "hi")])
     assert resp.content == "降级成功"
@@ -157,7 +158,7 @@ async def test_dict_config_from_file_v1_dedup_and_rerank_fallback(tmp_path: Path
     import tidaltolabs.agent_llm as pkg
     from tidaltolabs.agent_llm import DecisionQuestion
 
-    assert pkg.__version__ == "1.1.0rc1"
+    assert pkg.__version__ == "1.1.0rc2"
 
     dict_cfg = {
         "providers": {
@@ -200,7 +201,7 @@ async def test_dict_config_from_file_v1_dedup_and_rerank_fallback(tmp_path: Path
     from tidaltolabs.agent_llm.adapters.systemone import register_systemone_adapter
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter.from_file(cfg_file, http_client=http)
+    router = LlmRouter.from_file(cfg_file, options=RouterOptions(http_client=http))
     register_systemone_adapter(router)
 
     dec_res = await router.decision().decide(
@@ -267,7 +268,7 @@ async def test_router_ping_endpoints_and_fail_open() -> None:
         },
     )
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=http)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=http))
 
     p_chat = await router.chat("chat.main").ping(timeout_sec=1.5)
     assert p_chat.ok is True
@@ -327,8 +328,10 @@ async def test_stream_disable_retry_and_http_client_factory() -> None:
     )
     router = LlmRouter(
         cfg,
-        http_client_factory=client_factory,
-        retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.0, max_delay_seconds=0.0),
+        options=RouterOptions(
+            http_client_factory=client_factory,
+            retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.0, max_delay_seconds=0.0),
+        ),
     )
 
     with pytest.raises(LlmError):
@@ -391,7 +394,7 @@ def test_loop_isolated_clients_across_event_loops(monkeypatch: pytest.MonkeyPatc
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="vllm/qwen")},
     )
-    router = LlmRouter(cfg, loop_isolated_clients=True)
+    router = LlmRouter(cfg, options=RouterOptions(loop_isolated_clients=True))
     seen_clients: list[httpx.AsyncClient] = []
     provider = cfg.providers["vllm"]
 
@@ -464,7 +467,7 @@ def test_loop_isolated_clients_real_http_no_leak_without_per_run_aclose() -> Non
             },
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="vllm/qwen")},
         )
-        router = LlmRouter(cfg, loop_isolated_clients=True)
+        router = LlmRouter(cfg, options=RouterOptions(loop_isolated_clients=True))
         clients_per_round: list[httpx.AsyncClient] = []
 
         async def _call_without_closing_router() -> None:
@@ -531,7 +534,7 @@ async def test_loop_isolated_reload_schedules_other_loop_and_aclose_handles_reti
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="vllm/qwen")},
     )
-    router = LlmRouter(cfg, loop_isolated_clients=True)
+    router = LlmRouter(cfg, options=RouterOptions(loop_isolated_clients=True))
 
     bg_loop = asyncio.new_event_loop()
     bg_ready = threading.Event()
@@ -634,8 +637,10 @@ async def test_stream_disable_retry_preserves_fallback_chain() -> None:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     router = LlmRouter(
         cfg,
-        http_client=client,
-        retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.0, max_delay_seconds=0.0),
+        options=RouterOptions(
+            http_client=client,
+            retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.0, max_delay_seconds=0.0),
+        ),
     )
     chunks = [
         ch
@@ -713,7 +718,7 @@ def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> No
     """验证真实本地 keep-alive socket 跨 asyncio.run() 时，aclose_current_loop 与 factory 均零 ResourceWarning。"""
     with _local_keepalive_server() as (cfg, provider_vllm):
         # 1. loop_isolated_clients=True + 退出循环前显式调用 aclose_current_loop()
-        router_iso = LlmRouter(cfg, loop_isolated_clients=True)
+        router_iso = LlmRouter(cfg, options=RouterOptions(loop_isolated_clients=True))
 
         async def _round_iso() -> None:
             res = await router_iso.chat("chat.main").complete([LlmMessage.text("user", "hi")])
@@ -736,7 +741,7 @@ def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> No
             async with httpx.AsyncClient(timeout=provider.timeout_ms / 1000.0) as c:
                 yield c
 
-        router_fac = LlmRouter(cfg, http_client_factory=_factory)
+        router_fac = LlmRouter(cfg, options=RouterOptions(http_client_factory=_factory))
 
         async def _round_fac() -> None:
             res = await router_fac.chat("chat.main").complete([LlmMessage.text("user", "hi")])
@@ -752,7 +757,7 @@ def test_aclose_current_loop_and_factory_zero_resource_warning_keepalive() -> No
         # 3. 覆盖 aclose_current_loop() 的无 running loop 兜底、在途转退役池以及顺带清理已关闭旧循环
         assert asyncio.run(router_fac.aclose_current_loop()) == 0
 
-        router_inflight = LlmRouter(cfg, loop_isolated_clients=True)
+        router_inflight = LlmRouter(cfg, options=RouterOptions(loop_isolated_clients=True))
 
         async def _test_inflight_and_stale_cleanup() -> None:
             async with router_inflight._borrow_http_client(provider_vllm) as active_client:
@@ -793,8 +798,7 @@ def test_pooled_plain_and_early_closed_factory_keepalive() -> None:
 
         router_pooled_fac = LlmRouter(
             cfg,
-            http_client_factory=_pooled_factory,
-            loop_isolated_clients=True,
+            options=RouterOptions(http_client_factory=_pooled_factory, loop_isolated_clients=True),
         )
 
         async def _round_pooled() -> tuple[int, int]:
@@ -826,7 +830,10 @@ def test_pooled_plain_and_early_closed_factory_keepalive() -> None:
             plain_clients.append(c)
             return c
 
-        router_plain_fac = LlmRouter(cfg, http_client_factory=_plain_factory, loop_isolated_clients=False)
+        router_plain_fac = LlmRouter(
+            cfg,
+            options=RouterOptions(http_client_factory=_plain_factory, loop_isolated_clients=False),
+        )
         asyncio.run(router_plain_fac.chat("chat.main").complete([LlmMessage.text("user", "plain")]))
         assert len(plain_clients) == 1 and plain_clients[0].is_closed
 
@@ -842,8 +849,7 @@ def test_pooled_plain_and_early_closed_factory_keepalive() -> None:
 
         router_early = LlmRouter(
             cfg,
-            http_client_factory=_early_close_factory,
-            loop_isolated_clients=True,
+            options=RouterOptions(http_client_factory=_early_close_factory, loop_isolated_clients=True),
         )
 
         async def _test_early_closed_acm_exit() -> None:
@@ -895,7 +901,7 @@ def test_llm_router_replaced_closed_client_and_cross_thread_acm_exit() -> None:
         exits += 1
 
     # 1. 同一 loop 内提前关闭 existing 后再次借用，重建时必须退出旧 ACM
-    router_replace = LlmRouter(cfg, http_client_factory=_factory, loop_isolated_clients=True)
+    router_replace = LlmRouter(cfg, options=RouterOptions(http_client_factory=_factory, loop_isolated_clients=True))
 
     async def _run_replace() -> None:
         async with router_replace._borrow_http_client(provider) as c1:
@@ -919,7 +925,7 @@ def test_llm_router_replaced_closed_client_and_cross_thread_acm_exit() -> None:
             yield c
         exits_xt += 1
 
-    router_xt = LlmRouter(cfg, http_client_factory=_factory_xt, loop_isolated_clients=True)
+    router_xt = LlmRouter(cfg, options=RouterOptions(http_client_factory=_factory_xt, loop_isolated_clients=True))
     ready = threading.Event()
     done = threading.Event()
     bg_loop: asyncio.AbstractEventLoop | None = None

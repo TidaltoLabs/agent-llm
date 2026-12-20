@@ -21,6 +21,10 @@ from tidaltolabs.agent_llm.adapters.noop import NoopDecisionAdapter, NoopRerankA
 from tidaltolabs.agent_llm.adapters.openai_completions import OpenAiCompletionsAdapter
 from tidaltolabs.agent_llm.adapters.openai_embeddings import OpenAiEmbeddingsAdapter
 from tidaltolabs.agent_llm.adapters.openai_responses import OpenAiResponsesAdapter
+from tidaltolabs.agent_llm.adapters.systemone import (
+    SystemOneAdapter,
+    register_systemone_adapter,
+)
 from tidaltolabs.agent_llm.errors import UnsupportedWireApiError
 
 
@@ -199,6 +203,8 @@ __all__ = [
     "OpenAiEmbeddingsAdapter",
     "OpenAiResponsesAdapter",
     "RerankWireAdapter",
+    "SystemOneAdapter",
     "WireApiRegistry",
     "decide_via_chat_client",
+    "register_systemone_adapter",
 ]

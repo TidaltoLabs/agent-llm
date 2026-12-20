@@ -20,6 +20,7 @@ from tidaltolabs.agent_llm import (
     ModelSpec,
     ProviderConfig,
     RetryPolicy,
+    RouterOptions,
     SlotBinding,
     ToolCallAccumulator,
     assemble_chat_request,
@@ -234,7 +235,7 @@ async def test_run_judgment_avoids_multi_layer_retry_amplification_and_supports_
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="m1")},
     )
-    router = LlmRouter(cfg, retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.0))
+    router = LlmRouter(cfg, options=RouterOptions(retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.0)))
 
     calls = 0
     seen_top_k: list[int | None] = []
@@ -343,7 +344,7 @@ async def test_config_explicit_128k_and_ping_override_slot() -> None:
         return httpx.Response(200, json={"data": [{"id": "alt-model"}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_models_handler)) as client:
-        router = LlmRouter(cfg, http_client=client)
+        router = LlmRouter(cfg, options=RouterOptions(http_client=client))
         assert router.resolve_capability("chat.main").context_window == 128_000
         with router.override_slot("chat.main", "m_alt"):
             ping_res = await router.ping("chat.main")
@@ -463,9 +464,11 @@ async def test_b6_rc_llm_fixes_handoff_thinking_streaming_and_router() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_transport)) as http_client:
         async with LlmRouter(
             cfg,
-            http_client=http_client,
-            retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0.0, jitter_ratio=0.0),
-            sleep_fn=_no_sleep,
+            options=RouterOptions(
+                http_client=http_client,
+                retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0.0, jitter_ratio=0.0),
+                sleep_fn=_no_sleep,
+            ),
         ) as router:
             # preset.models_endpoint_path 生效，路径应为 /api/paas/v4/models 而非 /v4/v1/models
             p_res = await router.ping("zp/glm")
@@ -744,7 +747,7 @@ async def test_b6_r2_router_override_decision_gemini_ping_and_handoff(tmp_path: 
                     },
                     "slots": {"decision.default": {"kind": "decision", "primary": "d"}},
                 },
-                http_client=c_dec,
+                options=RouterOptions(http_client=c_dec),
             )
             res = await ChatStructuredDecisionAdapter().decide(
                 client=c_dec,
@@ -759,7 +762,7 @@ async def test_b6_r2_router_override_decision_gemini_ping_and_handoff(tmp_path: 
         async with _mock_client(
             lambda _r: httpx.Response(200, json={"models": [{"name": "models/gemini-2.5-pro"}]})
         ) as c_ping:
-            r_gem = LlmRouter(router.config, http_client=c_ping)
+            r_gem = LlmRouter(router.config, options=RouterOptions(http_client=c_ping))
             with r_gem.override_slot("shared", "big"):
                 p_gem = await r_gem.ping("shared")
                 assert p_gem.ok and p_gem.model_available and "gemini-2.5-pro" in p_gem.models

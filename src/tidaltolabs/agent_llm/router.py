@@ -77,34 +77,6 @@ class RouterOptions:
     sleep_fn: Callable[[float], Awaitable[Any]] | None = None
 
 
-def _resolve_router_options(
-    options: RouterOptions | None,
-    *,
-    wire_registry: WireApiRegistry | None = None,
-    capability_registry: ModelCapabilityRegistry | None = None,
-    preset_registry: ProviderPresetRegistry | None = None,
-    transform_registry: RequestTransformRegistry | None = None,
-    http_client: httpx.AsyncClient | None = None,
-    http_client_factory: HttpClientFactory | None = None,
-    loop_isolated_clients: bool = False,
-    retry_policy: RetryPolicy | None = None,
-    sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
-) -> RouterOptions:
-    """合并 `RouterOptions` 与向后兼容关键字参数。"""
-    base = options or RouterOptions()
-    return RouterOptions(
-        wire_registry=wire_registry if wire_registry is not None else base.wire_registry,
-        capability_registry=capability_registry if capability_registry is not None else base.capability_registry,
-        preset_registry=preset_registry if preset_registry is not None else base.preset_registry,
-        transform_registry=transform_registry if transform_registry is not None else base.transform_registry,
-        http_client=http_client if http_client is not None else base.http_client,
-        http_client_factory=http_client_factory if http_client_factory is not None else base.http_client_factory,
-        loop_isolated_clients=loop_isolated_clients or base.loop_isolated_clients,
-        retry_policy=retry_policy if retry_policy is not None else base.retry_policy,
-        sleep_fn=sleep_fn if sleep_fn is not None else base.sleep_fn,
-    )
-
-
 def _lookup_model_pair(
     cfg: LlmKitConfig,
     model_id: str,
@@ -158,33 +130,9 @@ class LlmRouter:
       （仅当整个路由器生命周期结束不再使用时，才改调用 `aclose()`）。
     """
 
-    def __init__(
-        self,
-        config: LlmKitConfig,
-        *,
-        options: RouterOptions | None = None,
-        wire_registry: WireApiRegistry | None = None,
-        capability_registry: ModelCapabilityRegistry | None = None,
-        preset_registry: ProviderPresetRegistry | None = None,
-        transform_registry: RequestTransformRegistry | None = None,
-        http_client: httpx.AsyncClient | None = None,
-        http_client_factory: HttpClientFactory | None = None,
-        loop_isolated_clients: bool = False,
-        retry_policy: RetryPolicy | None = None,
-        sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
-    ) -> None:
-        opts = _resolve_router_options(
-            options,
-            wire_registry=wire_registry,
-            capability_registry=capability_registry,
-            preset_registry=preset_registry,
-            transform_registry=transform_registry,
-            http_client=http_client,
-            http_client_factory=http_client_factory,
-            loop_isolated_clients=loop_isolated_clients,
-            retry_policy=retry_policy,
-            sleep_fn=sleep_fn,
-        )
+    def __init__(self, config: LlmKitConfig, *, options: RouterOptions | None = None) -> None:
+        """初始化路由器，所有可选依赖与连接池/重试策略统一经 `options: RouterOptions` 传入。"""
+        opts = options or RouterOptions()
         self._config = config
         self._registries = resolve_registry_bundle(
             capability_registry=opts.capability_registry,
@@ -251,10 +199,9 @@ class LlmRouter:
         *,
         environ: Mapping[str, str] | None = None,
         options: RouterOptions | None = None,
-        **kwargs: Any,
     ) -> LlmRouter:
         """从配置字典快速构造路由器实例。"""
-        return cls(parse_config_dict(raw, environ=environ), options=options, **kwargs)
+        return cls(parse_config_dict(raw, environ=environ), options=options)
 
     @classmethod
     def from_file(
@@ -263,10 +210,9 @@ class LlmRouter:
         *,
         environ: Mapping[str, str] | None = None,
         options: RouterOptions | None = None,
-        **kwargs: Any,
     ) -> LlmRouter:
         """从本地 YAML 或 JSON 配置文件同步构造路由器实例。"""
-        return cls(load_config_file(path, environ=environ), options=options, **kwargs)
+        return cls(load_config_file(path, environ=environ), options=options)
 
     @classmethod
     async def from_source(
@@ -275,10 +221,9 @@ class LlmRouter:
         *,
         watch: bool = False,
         options: RouterOptions | None = None,
-        **kwargs: Any,
     ) -> LlmRouter:
         """从 ConfigSource 加载并可选开启后台热更新监听。"""
-        router = cls(await source.load(), options=options, **kwargs)
+        router = cls(await source.load(), options=options)
         if watch:
             router._unwatch = source.watch(router.reload)
         return router

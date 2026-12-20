@@ -21,6 +21,7 @@ from tidaltolabs.agent_llm import (
     LlmMessage,
     LlmRouter,
     RetryPolicy,
+    RouterOptions,
     TokenUsage,
     ToolCall,
     Verdict,
@@ -135,8 +136,12 @@ async def test_transient_retry_router_backoff_fallback_and_stream() -> None:
 
     router = LlmRouter.from_dict(
         _router_cfg(fallbacks=["backup_m"]),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_recover)),
-        retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.2, max_delay_seconds=0.3, jitter_ratio=0.0),
+        options=RouterOptions(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_recover)),
+            retry_policy=RetryPolicy(
+                max_attempts=3, base_delay_seconds=0.2, max_delay_seconds=0.3, jitter_ratio=0.0
+            ),
+        ),
     )
     router._sleep_fn = fake_sleep
     try:
@@ -171,7 +176,7 @@ async def test_transient_retry_router_backoff_fallback_and_stream() -> None:
 
     router_t = LlmRouter.from_dict(
         _router_cfg(),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_trunc)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_trunc))),
     )
     try:
         full = await complete_with_truncation_retry(
@@ -212,8 +217,10 @@ async def test_transient_retry_router_backoff_fallback_and_stream() -> None:
 
     router_s = LlmRouter.from_dict(
         _router_cfg(fallbacks=["backup_m"]),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_stream)),
-        retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0.01),
+        options=RouterOptions(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_stream)),
+            retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0.01),
+        ),
     )
     router_s._sleep_fn = fake_sleep
     try:
@@ -359,7 +366,7 @@ async def test_run_judgment_tool_repair_and_feedback() -> None:
 
     router_j = LlmRouter.from_dict(
         _router_cfg(),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_judgment)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_judgment))),
     )
     try:
         res_ok = await run_judgment(
@@ -403,7 +410,7 @@ async def test_run_judgment_fail_closed_fallback_and_no_output() -> None:
 
     router_f = LlmRouter.from_dict(
         _router_cfg(),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_fail_or_text)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_fail_or_text))),
     )
     try:
         spec_closed = JudgmentSpec(
@@ -448,7 +455,7 @@ async def test_run_judgment_fail_closed_fallback_and_no_output() -> None:
 
         router_err = LlmRouter.from_dict(
             _router_cfg(),
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_err)),
+            options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_err))),
         )
         try:
             async def _on_done(_name: str, res: Any) -> None:
@@ -496,7 +503,7 @@ async def test_run_judgment_fail_closed_fallback_and_no_output() -> None:
 
     router_empty = LlmRouter.from_dict(
         _router_cfg(),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_empty)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_empty))),
     )
     try:
         r_empty_text = await run_judgment(
@@ -572,7 +579,7 @@ async def test_probe_context_window_double_secret() -> None:
 
     router_p = LlmRouter.from_dict(
         _router_cfg(),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_probe)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_probe))),
     )
     try:
         report = await probe_context_window(
@@ -667,7 +674,7 @@ async def test_m01_judgment_malformed_json_truncation_double_and_4xx_stop() -> N
 
     router_m = LlmRouter.from_dict(
         _router_cfg(),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_mixed)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_mixed))),
     )
     try:
         res = await run_judgment(
@@ -698,8 +705,10 @@ async def test_m01_judgment_malformed_json_truncation_double_and_4xx_stop() -> N
 
     router_400 = LlmRouter.from_dict(
         _router_cfg(),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_400)),
-        retry_policy=RetryPolicy(max_attempts=1),
+        options=RouterOptions(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_400)),
+            retry_policy=RetryPolicy(max_attempts=1),
+        ),
     )
     try:
         res_400 = await run_judgment(
@@ -742,8 +751,10 @@ async def test_m01_retry_jitter_retry_after_and_stream_error_body() -> None:
 
     router_s = LlmRouter.from_dict(
         _router_cfg(),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_stream_429)),
-        retry_policy=RetryPolicy(max_attempts=1),
+        options=RouterOptions(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_stream_429)),
+            retry_policy=RetryPolicy(max_attempts=1),
+        ),
     )
     try:
         with pytest.raises(LlmError) as exc_info:
@@ -778,7 +789,7 @@ async def test_m01_reload_defers_close_chat_decision_zero_conf_handoff_and_probe
 
     router_dec = LlmRouter.from_dict(
         cfg,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_dec_zero)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_dec_zero))),
     )
     try:
         dec_res = await router_dec.decision("decision.default").decide(
@@ -845,7 +856,7 @@ async def test_m01_reload_defers_close_chat_decision_zero_conf_handoff_and_probe
 
     router_iso = LlmRouter.from_dict(
         _router_cfg(fallbacks=["backup_m"]),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_probe_iso)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_probe_iso))),
     )
     try:
         rep = await probe_context_window(
@@ -1047,8 +1058,7 @@ async def test_m01_review_fixes_loopback_stream_mid_drop_and_503() -> None:
     tcp_hc = httpx.AsyncClient(trust_env=False)
     tcp_router = LlmRouter(
         tcp_cfg,
-        http_client=tcp_hc,
-        retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0.01),
+        options=RouterOptions(http_client=tcp_hc, retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0.01)),
     )
     try:
         got_chunks: list[str] = []
@@ -1155,7 +1165,7 @@ async def test_m01_review_fixes_round2_decision_judgment_and_reload_race() -> No
             },
             "slots": {"chat.main": {"slot": "chat.main", "kind": "chat", "primary": "m"}},
         },
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler_503)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler_503))),
     )
     try:
         spec_narrow = JudgmentSpec(

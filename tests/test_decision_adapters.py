@@ -18,6 +18,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
     TokenUsage,
     decide_via_chat_client,
@@ -85,7 +86,7 @@ async def test_systemone_batching_optional_diagnostics_and_fail_open() -> None:
         },
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
     register_systemone_adapter(router)
 
     dec_client = router.decision("decision.default")
@@ -172,7 +173,7 @@ async def test_systemone_fallback_to_chat_and_noop() -> None:
         },
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
     register_systemone_adapter(router)
 
     res = await router.decision("decision.guard").decide(
@@ -256,7 +257,7 @@ async def test_systemone_top_level_diagnostics_model_field_and_http_errors() -> 
         },
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
     register_systemone_adapter(router)
     dec = router.decision("decision.strict")
 

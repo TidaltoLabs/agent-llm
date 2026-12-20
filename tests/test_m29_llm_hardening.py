@@ -34,6 +34,7 @@ from tidaltolabs.agent_llm import (
     LlmKitConfig,
     LlmMessage,
     LlmRouter,
+    ModelCapability,
     ModelCapabilityRegistry,
     ModelSpec,
     OpenAiCompletionsAdapter,
@@ -43,6 +44,7 @@ from tidaltolabs.agent_llm import (
     ProviderPresetRegistry,
     RerankResult,
     RetryPolicy,
+    RouterOptions,
     SlotBinding,
     ThinkTagStreamParser,
     ToolCallAccumulator,
@@ -278,7 +280,7 @@ async def test_systemone_pluggable_registration_and_bounded_concurrency() -> Non
         return httpx.Response(200, json={"answers": answers})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
-        r_conc = LlmRouter(cfg, http_client=hc)
+        r_conc = LlmRouter(cfg, options=RouterOptions(http_client=hc))
         register_systemone_adapter(r_conc, max_concurrency=2)
         qs = {f"q{i}": DecisionQuestion(type="noul", instructions=f"q{i}") for i in range(6)}
         res = await r_conc.decision("decision.default").decide("state", qs)
@@ -737,7 +739,9 @@ async def test_router_inflight_safety_retry_for_decision_rerank_and_file_config_
     )
     r_retry = LlmRouter(
         rr_cfg,
-        retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.0, max_delay_seconds=0.0, jitter_ratio=0.0),
+        options=RouterOptions(
+            retry_policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.0, max_delay_seconds=0.0, jitter_ratio=0.0)
+        ),
     )
     r_retry.wire_registry.register_decision("flaky-dec", _FlakyDecisionAdapter())
     r_retry.wire_registry.register_rerank("flaky-rr", _FlakyRerankAdapter())
@@ -835,7 +839,7 @@ async def test_judgment_overrides_validate_bug_break_tool_choice_and_english_def
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="z/glm")},
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
-        router = LlmRouter(cfg, http_client=hc)
+        router = LlmRouter(cfg, options=RouterOptions(http_client=hc))
         spec = JudgmentSpec(
             name="bug_val",
             output="tool",
@@ -1010,7 +1014,7 @@ async def test_m29b_router_closed_watch_retry_and_decision_prompt_regressions(tm
             yield c
         exited_holder["count"] += 1
 
-    router_race = LlmRouter(cfg_r, http_client_factory=_slow_factory, loop_isolated_clients=True)
+    router_race = LlmRouter(cfg_r, options=RouterOptions(http_client_factory=_slow_factory, loop_isolated_clients=True))
 
     async def _borrow_task() -> None:
         async with router_race._borrow_http_client(cfg_r.providers["p"]):
@@ -1196,3 +1200,89 @@ async def test_m29b_assembly_sse_google_and_config_regressions() -> None:
         base_model.update(bad_model_patch)
         with pytest.raises(ProviderConfigError):
             parse_config_dict({"providers": [{"id": "p", "base_url": "http://x"}], "models": [base_model]})
+
+
+def test_router_init_rejects_flat_kwargs() -> None:
+    """验证 LlmRouter 及工厂方法已彻底移除旧扁平构造参数，统一经 RouterOptions 传入。"""
+    cfg = LlmKitConfig(providers={}, models={}, slots={})
+    with pytest.raises(TypeError):
+        LlmRouter(cfg, loop_isolated_clients=True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        LlmRouter(cfg, retry_policy=RetryPolicy(max_attempts=1))  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        LlmRouter.from_dict({"providers": [], "models": []}, loop_isolated_clients=True)  # type: ignore[call-arg]
+
+
+def test_capability_registry_strip_version_suffix_flag(tmp_path: Path) -> None:
+    """验证 ModelCapabilityRegistry.strip_version_suffix=False 严格禁用 -MMDD 后缀剥离及透传。"""
+    exact_row = ModelCapability(
+        match="deepseek-v4-flash",
+        kind="exact",
+        context_window=128_000,
+        window_source="explicit",
+    )
+    reg_default = ModelCapabilityRegistry([exact_row])
+    res_stripped = reg_default.resolve("deepseek-v4-flash-0901")
+    assert res_stripped.context_window == 128_000
+    assert res_stripped.window_source == "explicit"
+    assert reg_default.has_window_row("deepseek-v4-flash-0901") is True
+
+    reg_strict = ModelCapabilityRegistry([exact_row], strip_version_suffix=False)
+    res_strict = reg_strict.resolve("deepseek-v4-flash-0901")
+    assert res_strict.context_window == DEFAULT_CONTEXT_WINDOW
+    assert res_strict.window_source is None
+    assert reg_strict.has_window_row("deepseek-v4-flash-0901") is False
+    assert reg_strict.resolve("deepseek-v4-flash").context_window == 128_000
+
+    # with_overrides 默认继承父注册表开关，亦支持显式覆盖
+    inherited = reg_strict.with_overrides([])
+    assert inherited.resolve("deepseek-v4-flash-0901").window_source is None
+    overridden = reg_strict.with_overrides([], strip_version_suffix=True)
+    assert overridden.resolve("deepseek-v4-flash-0901").context_window == 128_000
+
+    cap_file = tmp_path / "strict_caps.json"
+    cap_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "capabilities": [
+                    {
+                        "match": "deepseek-v4-flash",
+                        "kind": "exact",
+                        "context_window": 128_000,
+                        "window_source": "explicit",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    from_file_strict = ModelCapabilityRegistry.from_file(cap_file, strip_version_suffix=False)
+    assert from_file_strict.resolve("deepseek-v4-flash-0901").window_source is None
+    from_file_default = ModelCapabilityRegistry.from_file(cap_file)
+    assert from_file_default.resolve("deepseek-v4-flash-0901").context_window == 128_000
+    ov_file_strict = reg_default.with_override_file(cap_file, strip_version_suffix=False)
+    assert ov_file_strict.resolve("deepseek-v4-flash-0901").window_source is None
+
+
+def test_adapters_reexports_systemone_without_default_registration() -> None:
+    """验证 adapters 包再导出 SystemOneAdapter 与 register_systemone_adapter 且不默认注册。"""
+    import tidaltolabs.agent_llm as top_pkg
+    import tidaltolabs.agent_llm.adapters as adapters_pkg
+    from tidaltolabs.agent_llm.adapters import (
+        SystemOneAdapter as ReExportedAdapter,
+    )
+    from tidaltolabs.agent_llm.adapters import (
+        register_systemone_adapter as re_exported_register,
+    )
+
+    assert "SystemOneAdapter" in adapters_pkg.__all__
+    assert "register_systemone_adapter" in adapters_pkg.__all__
+    assert ReExportedAdapter is SystemOneAdapter
+    assert re_exported_register is register_systemone_adapter
+    assert "SystemOneAdapter" not in top_pkg.__all__
+    assert "register_systemone_adapter" not in top_pkg.__all__
+
+    reg = WireApiRegistry()
+    with pytest.raises(UnsupportedWireApiError):
+        reg.get_decision("systemone")

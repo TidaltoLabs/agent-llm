@@ -11,6 +11,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 
@@ -80,7 +81,7 @@ async def test_embedding_batching_and_rerank_with_fail_open() -> None:
         },
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
 
     emb_res = await router.embedding("embedding.default").embed(["文本A", "文本B", "文本C"])
     assert emb_res.ok is True

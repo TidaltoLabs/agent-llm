@@ -186,8 +186,14 @@ DEFAULT_MODEL_CAPABILITIES: tuple[ModelCapability, ...] = load_builtin_capabilit
 class ModelCapabilityRegistry:
     """可扩展的唯一模型画像真相源（4 层叠加：协议基线 < 通用模型 < 网关×模型特化 < ModelSpec）。"""
 
-    def __init__(self, rows: Sequence[ModelCapability] = DEFAULT_MODEL_CAPABILITIES) -> None:
+    def __init__(
+        self,
+        rows: Sequence[ModelCapability] = DEFAULT_MODEL_CAPABILITIES,
+        *,
+        strip_version_suffix: bool = True,
+    ) -> None:
         self._rows: list[ModelCapability] = [_normalize_row(r) for r in rows]
+        self._strip_version_suffix = bool(strip_version_suffix)
 
     def register(self, capability: ModelCapability) -> None:
         """注册或覆盖同 `(provider_preset, kind, match)` 的能力声明行。"""
@@ -203,21 +209,43 @@ class ModelCapabilityRegistry:
         ]
         self._rows.append(normalized)
 
-    def with_overrides(self, rows: Sequence[ModelCapability]) -> ModelCapabilityRegistry:
+    def with_overrides(
+        self,
+        rows: Sequence[ModelCapability],
+        *,
+        strip_version_suffix: bool | None = None,
+    ) -> ModelCapabilityRegistry:
         """基于当前注册表派生带覆盖行的新实例（不修改原实例）。"""
-        clone = ModelCapabilityRegistry(self._rows)
+        eff_strip = self._strip_version_suffix if strip_version_suffix is None else strip_version_suffix
+        clone = ModelCapabilityRegistry(self._rows, strip_version_suffix=eff_strip)
         for row in rows:
             clone.register(row)
         return clone
 
-    def with_override_file(self, path: str | Path) -> ModelCapabilityRegistry:
+    def with_override_file(
+        self,
+        path: str | Path,
+        *,
+        strip_version_suffix: bool | None = None,
+    ) -> ModelCapabilityRegistry:
         """基于当前注册表加载外部 JSON 覆写文件并派生新实例（不修改原实例）。"""
-        return self.with_overrides(load_capabilities_file(path, reject_duplicates=True))
+        return self.with_overrides(
+            load_capabilities_file(path, reject_duplicates=True),
+            strip_version_suffix=strip_version_suffix,
+        )
 
     @classmethod
-    def from_file(cls, path: str | Path) -> ModelCapabilityRegistry:
+    def from_file(
+        cls,
+        path: str | Path,
+        *,
+        strip_version_suffix: bool = True,
+    ) -> ModelCapabilityRegistry:
         """从外部 JSON 文件构建独立的模型能力注册表。"""
-        return cls(load_capabilities_file(path, reject_duplicates=True))
+        return cls(
+            load_capabilities_file(path, reject_duplicates=True),
+            strip_version_suffix=strip_version_suffix,
+        )
 
     def resolve(
         self,
@@ -232,7 +260,7 @@ class ModelCapabilityRegistry:
     ) -> ResolvedCapability:
         """按四层确定性顺序解析模型能力与兼容开关。"""
         name = normalize_model_name(model_name)
-        base_name = strip_model_version_suffix(name)
+        base_name = strip_model_version_suffix(name) if self._strip_version_suffix else name
         eff_preset = provider_preset.strip().lower() if provider_preset else "generic"
 
         # 通用模型匹配链（provider_preset is None）：exact_raw > exact_base > longer prefix
@@ -429,9 +457,9 @@ class ModelCapabilityRegistry:
         return self.resolve(model_name).context_window
 
     def has_window_row(self, model_name: str | None) -> bool:
-        """判断指定模型（含剥离日期/预览后缀后的基名）是否已登记精确上下文窗口。"""
+        """判断指定模型（当开启后缀剥离时含基名）是否已登记精确上下文窗口。"""
         name = normalize_model_name(model_name)
-        base_name = strip_model_version_suffix(name)
+        base_name = strip_model_version_suffix(name) if self._strip_version_suffix else name
         candidates = {name, base_name}
         return any(
             r.kind == "exact" and r.context_window is not None and r.match in candidates

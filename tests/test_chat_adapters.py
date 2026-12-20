@@ -16,6 +16,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 
@@ -79,7 +80,7 @@ async def test_openai_completions_stream_complete_and_think_tags() -> None:
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/qwen")},
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
 
     events = [
         ch
@@ -241,7 +242,7 @@ async def test_openai_responses_anthropic_and_gemini_adapters() -> None:
     )
     tool_def = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
 
     r1 = await router.chat("chat.resp").complete([LlmMessage.text("user", "hi")], tools=tool_def)
     assert r1.content == "Resp完整" and r1.tool_calls[0].name == "ping"
@@ -277,7 +278,7 @@ async def test_http_timeout_raises_llm_error() -> None:
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
     with pytest.raises(LlmError) as exc:
         await router.chat("chat.main").complete([LlmMessage.text("user", "hi")])
     assert exc.value.error_code == "LLM_TIMEOUT" and exc.value.retryable is True
@@ -306,7 +307,7 @@ async def test_openai_completions_prompt_cache_hit_tokens_and_clamping() -> None
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
     resp = await router.chat("chat.main").complete([LlmMessage.text("user", "hi")])
     assert resp.usage.prompt_tokens == 100
     assert resp.usage.total_tokens == 105
@@ -416,7 +417,7 @@ async def test_four_adapters_stream_done_model_and_api_passthrough(
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router = LlmRouter(cfg, http_client=client)
+    router = LlmRouter(cfg, options=RouterOptions(http_client=client))
 
     chunks_with = [c async for c in router.chat("chat.main").stream([LlmMessage.text("user", "hi")])]
     assert chunks_with[-1].kind == "done"
@@ -479,7 +480,7 @@ async def test_resolve_azure_api_version_shared_between_assembly_and_ping() -> N
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="az/gpt4o")},
         )
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        router = LlmRouter(cfg, http_client=client)
+        router = LlmRouter(cfg, options=RouterOptions(http_client=client))
         res = await router._ping_pair(provider, model)
         assert res.ok is True
         assert captured_ping_params["api-version"] == expected

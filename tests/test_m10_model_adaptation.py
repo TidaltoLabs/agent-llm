@@ -41,6 +41,7 @@ from tidaltolabs.agent_llm import (
     ProviderPreset,
     ProviderPresetRegistry,
     RequestTransformRegistry,
+    RouterOptions,
     SlotBinding,
     TokenUsage,
     ToolCall,
@@ -752,7 +753,7 @@ async def test_e2e_cross_model_switch_protection_and_router_explain() -> None:
     )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_router_transport)) as client:
-        router = LlmRouter(cfg, http_client=client)
+        router = LlmRouter(cfg, options=RouterOptions(http_client=client))
 
         # 干跑自证：无网络开销、返回规则链且不回显凭据值
         report = router.explain_model("chat.main", options=ChatOptions(enable_thinking=True))
@@ -1328,7 +1329,10 @@ async def test_m12_rc_window_resolution_and_public_exports() -> None:
         return httpx.Response(503, json={"error": "unavailable"})
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    router_retry = LlmRouter(cfg, http_client=http, retry_policy=llm_pkg.RetryPolicy(max_attempts=3))
+    router_retry = LlmRouter(
+        cfg,
+        options=RouterOptions(http_client=http, retry_policy=llm_pkg.RetryPolicy(max_attempts=3)),
+    )
     with pytest.raises(LlmError):
         await router_retry.chat("chat.main").complete([LlmMessage.text("user", "hi")], disable_retry=True)
     assert calls == 1

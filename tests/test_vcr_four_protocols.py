@@ -23,6 +23,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
     assemble_chat_request,
     to_anthropic_messages,
@@ -645,7 +646,10 @@ async def test_p2_router_non_isolated_factory_concurrent_aclose_no_leak() -> Non
         plain_clients.append(c)
         return c
 
-    router_plain = LlmRouter(cfg, http_client_factory=_plain_factory, loop_isolated_clients=False)
+    router_plain = LlmRouter(
+        cfg,
+        options=RouterOptions(http_client_factory=_plain_factory, loop_isolated_clients=False),
+    )
 
     async def _use_plain() -> None:
         async with router_plain._borrow_http_client(cfg.providers["p"]):
@@ -674,7 +678,7 @@ async def test_p2_router_non_isolated_factory_concurrent_aclose_no_leak() -> Non
             yield c
         acm_exits += 1
 
-    router_acm = LlmRouter(cfg, http_client_factory=_acm_factory, loop_isolated_clients=False)
+    router_acm = LlmRouter(cfg, options=RouterOptions(http_client_factory=_acm_factory, loop_isolated_clients=False))
 
     async def _use_acm() -> None:
         async with router_acm._borrow_http_client(cfg.providers["p"]):
@@ -979,8 +983,8 @@ async def test_m34b_red_team_fixes_handoff_wire_isolation_pool_and_ping() -> Non
         models={"p/m": m_iso},
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
     )
-    r_a = LlmRouter(cfg_iso, wire_registry=shared_wire, capability_registry=cap_a)
-    r_b = LlmRouter(cfg_iso, wire_registry=shared_wire, capability_registry=cap_b)
+    r_a = LlmRouter(cfg_iso, options=RouterOptions(wire_registry=shared_wire, capability_registry=cap_a))
+    r_b = LlmRouter(cfg_iso, options=RouterOptions(wire_registry=shared_wire, capability_registry=cap_b))
     assert shared_wire.get_chat("openai-completions")._capability_registry is DEFAULT_CAPABILITY_REGISTRY  # type: ignore[attr-defined]
     assert r_a.wire_registry.get_chat("openai-completions")._capability_registry is cap_a  # type: ignore[attr-defined]
     assert r_b.wire_registry.get_chat("openai-completions")._capability_registry is cap_b  # type: ignore[attr-defined]
