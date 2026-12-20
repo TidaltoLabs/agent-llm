@@ -84,6 +84,8 @@ async def test_keyed_pool_lru_prefers_idle_and_protects_inflight_leases() -> Non
             await super().aclose()
 
     async with KeyedRouterPool(max_size=2) as pool:
+        assert pool.evicted_total == 0
+        assert pool.retired_count == 0
         async with pool.acquire("a", lambda: _TrackedRouter("a")) as ra:
             # 1. b 空闲，c 入池应优先淘汰空闲 b 而保留在途 a
             async with pool.acquire("b", lambda: _TrackedRouter("b")) as rb:
@@ -93,6 +95,8 @@ async def test_keyed_pool_lru_prefers_idle_and_protects_inflight_leases() -> Non
             async with pool.acquire("c", lambda: _TrackedRouter("c")) as rc:
                 assert isinstance(rc, _TrackedRouter)
                 assert closed_ids == ["b"]
+                assert pool.evicted_total == 1
+                assert pool.retired_count == 0
                 assert isinstance(ra, _TrackedRouter) and not ra.is_closed
 
                 # 2. 此时 a 与 c 均在途（lease_count==1），d 入池触发全在途淘汰：a 被移出活跃表但不被撞断！
@@ -100,6 +104,7 @@ async def test_keyed_pool_lru_prefers_idle_and_protects_inflight_leases() -> Non
                     assert isinstance(rd, _TrackedRouter)
                     assert len(pool) == 2
                     assert pool.retired_count == 1
+                    assert pool.evicted_total == 2
                     assert not ra.is_closed
                     assert "a" not in closed_ids
                     # 3. 归还 c 与 d 后 a 仍未关闭
@@ -109,6 +114,10 @@ async def test_keyed_pool_lru_prefers_idle_and_protects_inflight_leases() -> Non
         assert ra.is_closed
         assert "a" in closed_ids
         assert pool.retired_count == 0
+        assert pool.evicted_total == 2
+    # 5. aclose() 完成后 retired_count 归 0，而 evicted_total 保留累计值不归零
+    assert pool.retired_count == 0
+    assert pool.evicted_total == 2
 
 
 async def test_keyed_pool_inflight_stream_survives_eviction() -> None:
@@ -162,6 +171,7 @@ async def test_keyed_pool_ttl_get_or_create_and_aclose() -> None:
     _ = pool.get_or_create("k2", lambda: _make("2"))
     _ = pool.get_or_create("k3", lambda: _make("3"))
     assert len(pool) == 2
+    assert pool.evicted_total == 1
     closed_cnt = await pool.aclose_current_loop()
     assert closed_cnt >= 1
 
@@ -170,8 +180,11 @@ async def test_keyed_pool_ttl_get_or_create_and_aclose() -> None:
     assert time.monotonic() > 0
     async with pool.acquire("k2", lambda: _make("2-new")) as r2_new:
         assert r2_new.config.providers["p"].auth.token == "tok-2-new"
+    assert pool.evicted_total == 3
 
     await pool.aclose()
+    assert pool.retired_count == 0
+    assert pool.evicted_total == 3
     with pytest.raises(LlmError) as exc_info:
         async with pool.acquire("k4", lambda: _make("4")):
             pass

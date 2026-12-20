@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [1.2.0-rc.2] - 2026-12-21
+
+### 新增与改进
+- **`KeyedRouterPool` 可观测性语义增强**：
+  - 明确 `retired_count` 文档注释为“已移出活跃表、仍有在途租约等待安全关闭的退役条目数（`aclose()` 完成后归 `0`）”；
+  - 新增只读属性 `evicted_total -> int`，在 `_collect_expired_locked` 与 `_evict_overflow_locked` 每次将条目移出 `_entries` 时累计递增，且绝不随 `aclose()` 归零。
+- 依 `TidaltoLabs/agent-kit` 全生态锁步发版纪律升版至 `1.2.0rc2`（`v1.2.0-rc.2`）。
+
 ## [1.2.0-rc.1] - 2026-12-20
 
 ### 新增特性

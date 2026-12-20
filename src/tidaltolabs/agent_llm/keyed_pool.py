@@ -149,6 +149,7 @@ class KeyedRouterPool:
         self._retired: set[_PoolEntry] = set()
         self._pending_close: list[LlmRouter] = []
         self._bg_close_tasks: set[asyncio.Task[None]] = set()
+        self._evicted_total: int = 0
         self._closed = False
 
     def __repr__(self) -> str:
@@ -174,9 +175,15 @@ class KeyedRouterPool:
 
     @property
     def retired_count(self) -> int:
-        """返回已移出活跃表但仍有在途租约等待安全关闭的条目数量。"""
+        """已移出活跃表、仍有在途租约等待安全关闭的退役条目数（`aclose()` 完成后归 `0`）。"""
         with self._lock:
             return len(self._retired)
+
+    @property
+    def evicted_total(self) -> int:
+        """返回因 TTL 过期或容量超限累计移出活跃表的条目数（绝不随 `aclose()` 归零）。"""
+        with self._lock:
+            return self._evicted_total
 
     def _collect_expired_locked(self, now: float) -> list[LlmRouter]:
         """在持锁状态下摘除已过期的空闲条目。"""
@@ -186,6 +193,7 @@ class KeyedRouterPool:
         for k, entry in list(self._entries.items()):
             if entry.lease_count == 0 and (now - entry.last_used) >= self._idle_ttl_sec:
                 self._entries.pop(k, None)
+                self._evicted_total += 1
                 entry.evicted = True
                 entry.closed = True
                 expired.append(entry.router)
@@ -204,6 +212,7 @@ class KeyedRouterPool:
             if k == protect_key or entry.lease_count > 0:
                 continue
             self._entries.pop(k, None)
+            self._evicted_total += 1
             entry.evicted = True
             entry.closed = True
             to_close.append(entry.router)
@@ -215,6 +224,7 @@ class KeyedRouterPool:
             if k == protect_key:
                 continue
             self._entries.pop(k, None)
+            self._evicted_total += 1
             entry.evicted = True
             self._retired.add(entry)
         return to_close
