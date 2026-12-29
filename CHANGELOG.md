@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## [1.3.0] - 2026-12-29
+
+### 正式版切正说明（GA）
+- 汇集 `v1.3.0-rc.1` ~ `v1.3.0-rc.2` 核心演进：新增 `EvolveBudgetGuard`、`BudgetExceededError`、`BudgetSnapshot`（线程安全预算硬熔断与 `max=0` 防护）、匿名判别辅助（`deterministic_shuffle_candidates`、`build_blind_judgment_spec`），并包含 R08 P2-9 修复（`_extract_usage_deltas` 取 `max(total_tokens, prompt_tokens + completion_tokens)` 防止虚低 `total_tokens` 绕过预算熔断）。
+- 依 `TidaltoLabs/agent-kit` 全 9 仓 / 13 包严格锁步纪律，正式版切正发布 `v1.3.0` GA（PyPI `1.3.0`），与 `v1.3.0-rc.2` 零功能代码差异。
+
 ## [1.3.0-rc.2] - 2026-12-29
 
 ### 锁步预发布
