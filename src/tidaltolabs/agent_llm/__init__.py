@@ -27,6 +27,10 @@ from tidaltolabs.agent_llm.assembly import (
     assemble_chat_request,
     prepare_messages_for_target,
 )
+from tidaltolabs.agent_llm.blind_judge import (
+    build_blind_judgment_spec,
+    deterministic_shuffle_candidates,
+)
 from tidaltolabs.agent_llm.capabilities import (
     DEFAULT_CAPABILITY_REGISTRY,
     DEFAULT_CONTEXT_WINDOW,
@@ -69,6 +73,12 @@ from tidaltolabs.agent_llm.errors import (
     ProviderConfigError,
     SlotNotFoundError,
     UnsupportedWireApiError,
+)
+from tidaltolabs.agent_llm.evolve_budget import (
+    BudgetDimension,
+    BudgetExceededError,
+    BudgetSnapshot,
+    EvolveBudgetGuard,
 )
 from tidaltolabs.agent_llm.handoff import (
     DEFAULT_HANDOFF_POLICY,
@@ -199,6 +209,9 @@ __all__ = [
     "AssembledRequest",
     "AuthConfig",
     "AuthType",
+    "BudgetDimension",
+    "BudgetExceededError",
+    "BudgetSnapshot",
     "CallbackConfigSource",
     "ChatOptions",
     "ChatResponse",
@@ -214,6 +227,7 @@ __all__ = [
     "DecisionWireAdapter",
     "EmbeddingResult",
     "EmbeddingWireAdapter",
+    "EvolveBudgetGuard",
     "FailurePolicy",
     "FileConfigSource",
     "GoogleGenAiAdapter",
@@ -283,6 +297,7 @@ __all__ = [
     "WindowSource",
     "WireApiRegistry",
     "assemble_chat_request",
+    "build_blind_judgment_spec",
     "build_judgment_messages",
     "build_window_probe_messages",
     "capability_for",
@@ -292,6 +307,7 @@ __all__ = [
     "config_fingerprint",
     "context_window_for",
     "decide_via_chat_client",
+    "deterministic_shuffle_candidates",
     "has_window_row",
     "is_malformed_tool_args",
     "is_retryable_error",
