@@ -44,9 +44,17 @@ def _extract_usage_deltas(
     *,
     cost_usd: float | None,
     calls: int | None,
-) -> tuple[int, float, int]:
-    """从 TokenUsage、整数 Token 或字典中解析单次累加增量（tokens, usd, calls）。"""
+) -> tuple[int, float, int, int, int, int, int]:
+    """从 TokenUsage、整数 Token 或字典中解析单次累加增量。
+
+    返回值顺序为：
+    `(delta_tokens, delta_usd, delta_calls, delta_prompt, delta_completion, delta_cached, delta_reasoning)`。
+    """
     delta_tokens = 0
+    delta_prompt = 0
+    delta_completion = 0
+    delta_cached = 0
+    delta_reasoning = 0
     mapping_cost: Any = None
     mapping_calls: Any = None
 
@@ -55,10 +63,22 @@ def _extract_usage_deltas(
     elif isinstance(usage, TokenUsage):
         prompt_t = _validate_non_negative_int(usage.prompt_tokens, field_name="usage.prompt_tokens")
         completion_t = _validate_non_negative_int(usage.completion_tokens, field_name="usage.completion_tokens")
+        cached_t = _validate_non_negative_int(usage.cached_tokens, field_name="usage.cached_tokens")
+        reasoning_t = _validate_non_negative_int(usage.reasoning_tokens, field_name="usage.reasoning_tokens")
         total_t = _validate_non_negative_int(usage.total_tokens, field_name="usage.total_tokens")
-        assert prompt_t is not None and completion_t is not None and total_t is not None
+        assert (
+            prompt_t is not None
+            and completion_t is not None
+            and cached_t is not None
+            and reasoning_t is not None
+            and total_t is not None
+        )
         # 取 total_tokens 与 prompt + completion 的较大值，防止缺省或偏小的 total_tokens 绕过预算熔断
         delta_tokens = max(total_t, prompt_t + completion_t)
+        delta_prompt = prompt_t
+        delta_completion = completion_t
+        delta_cached = cached_t
+        delta_reasoning = reasoning_t
     elif isinstance(usage, int) and not isinstance(usage, bool):
         validated = _validate_non_negative_int(usage, field_name="usage")
         assert validated is not None
@@ -69,15 +89,26 @@ def _extract_usage_deltas(
             usage.get("completion_tokens", 0),
             field_name="usage.completion_tokens",
         )
-        assert prompt_t is not None and completion_t is not None
+        cached_t = _validate_non_negative_int(usage.get("cached_tokens", 0), field_name="usage.cached_tokens")
+        reasoning_t = _validate_non_negative_int(
+            usage.get("reasoning_tokens", 0),
+            field_name="usage.reasoning_tokens",
+        )
+        assert (
+            prompt_t is not None and completion_t is not None and cached_t is not None and reasoning_t is not None
+        )
         raw_total = usage.get("total_tokens")
         if raw_total is not None:
             total_t = _validate_non_negative_int(raw_total, field_name="usage.total_tokens")
             assert total_t is not None
-            # 取较大值，避免偏小的 total_tokens 绕过预算熔断，同时确保三字段均通过严格校验
+            # 取较大值，避免偏小的 total_tokens 绕过预算熔断，同时确保各细项均通过严格校验
             delta_tokens = max(total_t, prompt_t + completion_t)
         else:
             delta_tokens = prompt_t + completion_t
+        delta_prompt = prompt_t
+        delta_completion = completion_t
+        delta_cached = cached_t
+        delta_reasoning = reasoning_t
         mapping_cost = usage.get("cost_usd")
         mapping_calls = usage.get("calls")
     else:
@@ -89,7 +120,15 @@ def _extract_usage_deltas(
     delta_usd = _validate_non_negative_float(raw_cost, field_name="cost_usd")
     delta_calls = _validate_non_negative_int(raw_calls, field_name="calls")
     assert delta_usd is not None and delta_calls is not None
-    return delta_tokens, delta_usd, delta_calls
+    return (
+        delta_tokens,
+        delta_usd,
+        delta_calls,
+        delta_prompt,
+        delta_completion,
+        delta_cached,
+        delta_reasoning,
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -99,6 +138,10 @@ class BudgetSnapshot:
     tokens_used: int = 0
     cost_usd: float = 0.0
     calls_used: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
     max_tokens: int | None = None
     max_usd: float | None = None
     max_calls: int | None = None
@@ -132,8 +175,10 @@ class EvolveBudgetGuard:
 
     说明：
     - 任一上限设为 `None` 表示该维度不限；设为 `0` / `0.0` 表示任何正增量都会立即熔断。
-    - `record(...)` 使用 `threading.Lock` 保护原子累加与阈值判定，保证多线/协程并发下
+    - `record(..., charge_id=...)` 使用 `threading.Lock` 保护原子累加、幂等去重与阈值判定，保证多线程/协程并发下
       用量单调不减，且一旦触发熔断后锁存首个超限维度，后续调用持续抛出 `BudgetExceededError`。
+    - `assert_within_budget()` 提供只读预检：任一上限维度已达或超过上限时直接抛出 `BudgetExceededError`，
+      不递增计数且不锁存熔断状态。
     """
 
     def __init__(
@@ -151,29 +196,62 @@ class EvolveBudgetGuard:
         self._tokens_used = 0
         self._cost_usd = 0.0
         self._calls_used = 0
+        self._prompt_tokens = 0
+        self._completion_tokens = 0
+        self._cached_tokens = 0
+        self._reasoning_tokens = 0
+        self._recorded_charge_ids: set[str] = set()
         self._exceeded_dimension: BudgetDimension | None = None
 
-    def _build_snapshot_unlocked(self) -> BudgetSnapshot:
-        """在持锁状态下构建当前不可变预算快照。"""
+    def _build_snapshot_unlocked(
+        self,
+        *,
+        exceeded_override: BudgetDimension | None = None,
+    ) -> BudgetSnapshot:
+        """在持锁状态下构建当前不可变预算快照（已锁存维度优先于临时预检维度）。"""
+        eff_dim = self._exceeded_dimension if self._exceeded_dimension is not None else exceeded_override
         return BudgetSnapshot(
             tokens_used=self._tokens_used,
             cost_usd=self._cost_usd,
             calls_used=self._calls_used,
+            prompt_tokens=self._prompt_tokens,
+            completion_tokens=self._completion_tokens,
+            cached_tokens=self._cached_tokens,
+            reasoning_tokens=self._reasoning_tokens,
             max_tokens=self._max_tokens,
             max_usd=self._max_usd,
             max_calls=self._max_calls,
-            exceeded_dimension=self._exceeded_dimension,
+            exceeded_dimension=eff_dim,
         )
 
-    def _detect_exceeded_unlocked(self) -> BudgetDimension | None:
-        """按固定顺序（tokens -> usd -> calls）检测是否已超过任一硬上限。"""
-        if self._max_tokens is not None and self._tokens_used > self._max_tokens:
+    def _detect_exceeded_unlocked(self, *, inclusive: bool = False) -> BudgetDimension | None:
+        """按固定顺序（tokens -> usd -> calls）检测超限；inclusive=True 时达上限即拦。"""
+        if self._max_tokens is not None and (
+            self._tokens_used >= self._max_tokens if inclusive else self._tokens_used > self._max_tokens
+        ):
             return "tokens"
-        if self._max_usd is not None and self._cost_usd > self._max_usd:
+        if self._max_usd is not None and (
+            self._cost_usd >= self._max_usd if inclusive else self._cost_usd > self._max_usd
+        ):
             return "usd"
-        if self._max_calls is not None and self._calls_used > self._max_calls:
+        if self._max_calls is not None and (
+            self._calls_used >= self._max_calls if inclusive else self._calls_used > self._max_calls
+        ):
             return "calls"
         return None
+
+    def assert_within_budget(self) -> BudgetSnapshot:
+        """只读预检当前预算是否仍可用；已熔断或任一维度达上限时直接抛出 `BudgetExceededError`。
+
+        注意：预检不会修改任何累计计数，也不会锁存 `exceeded_dimension`。
+        """
+        with self._lock:
+            dim = self._exceeded_dimension
+            if dim is None:
+                dim = self._detect_exceeded_unlocked(inclusive=True)
+            if dim is not None:
+                raise BudgetExceededError(self._build_snapshot_unlocked(exceeded_override=dim))
+            return self._build_snapshot_unlocked()
 
     def record(
         self,
@@ -181,17 +259,47 @@ class EvolveBudgetGuard:
         *,
         cost_usd: float | None = None,
         calls: int | None = None,
+        charge_id: str | None = None,
     ) -> BudgetSnapshot:
-        """原子累加单次调用用量；若已熔断或累加后任一维度超限，立即抛出 `BudgetExceededError`。"""
-        delta_tokens, delta_usd, delta_calls = _extract_usage_deltas(
+        """原子累加单次调用用量；支持 `charge_id` 幂等防双计，超限时立即抛出 `BudgetExceededError`。"""
+        cid: str | None = None
+        if charge_id is not None:
+            if not isinstance(charge_id, str):
+                raise TypeError(f"charge_id 必须为 str 或 None，实际：{type(charge_id).__name__}")
+            stripped = charge_id.strip()
+            if stripped:
+                cid = stripped
+
+        (
+            delta_tokens,
+            delta_usd,
+            delta_calls,
+            delta_prompt,
+            delta_completion,
+            delta_cached,
+            delta_reasoning,
+        ) = _extract_usage_deltas(
             usage,
             cost_usd=cost_usd,
             calls=calls,
         )
         with self._lock:
+            if cid is not None and cid in self._recorded_charge_ids:
+                # 同一 charge_id 幂等忽略重复记账，但若已处于熔断态仍继续抛异常
+                snap = self._build_snapshot_unlocked()
+                if snap.is_exceeded:
+                    raise BudgetExceededError(snap)
+                return snap
+
             self._tokens_used += delta_tokens
             self._cost_usd += delta_usd
             self._calls_used += delta_calls
+            self._prompt_tokens += delta_prompt
+            self._completion_tokens += delta_completion
+            self._cached_tokens += delta_cached
+            self._reasoning_tokens += delta_reasoning
+            if cid is not None:
+                self._recorded_charge_ids.add(cid)
             if self._exceeded_dimension is None:
                 self._exceeded_dimension = self._detect_exceeded_unlocked()
             snap = self._build_snapshot_unlocked()

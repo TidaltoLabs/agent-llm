@@ -182,6 +182,219 @@ def test_budget_guard_rejects_underreported_total_tokens() -> None:
     assert snap_map.tokens_used == 500
 
 
+def test_budget_guard_token_breakdown_and_validation() -> None:
+    """验证 prompt/completion/cached/reasoning 细项准确累加，裸 int 归零，且拒绝 bool/负数细项。"""
+    guard = EvolveBudgetGuard(max_tokens=5000)
+    s0 = guard.snapshot()
+    assert (s0.prompt_tokens, s0.completion_tokens, s0.cached_tokens, s0.reasoning_tokens) == (0, 0, 0, 0)
+
+    # TokenUsage 全细项累加
+    s1 = guard.record(
+        TokenUsage(
+            prompt_tokens=100,
+            completion_tokens=40,
+            total_tokens=140,
+            cached_tokens=60,
+            reasoning_tokens=25,
+        )
+    )
+    assert s1.tokens_used == 140
+    assert s1.prompt_tokens == 100
+    assert s1.completion_tokens == 40
+    assert s1.cached_tokens == 60
+    assert s1.reasoning_tokens == 25
+
+    # Mapping 细项累加（含缺省字段自动归零与 total_tokens 较大值语义保持）
+    s2 = guard.record(
+        {
+            "prompt_tokens": 200,
+            "completion_tokens": 50,
+            "cached_tokens": 80,
+            "reasoning_tokens": 30,
+            "total_tokens": 260,
+        }
+    )
+    assert s2.tokens_used == 400
+    assert s2.prompt_tokens == 300
+    assert s2.completion_tokens == 90
+    assert s2.cached_tokens == 140
+    assert s2.reasoning_tokens == 55
+
+    s3 = guard.record({"prompt_tokens": 10, "completion_tokens": 5})
+    assert s3.tokens_used == 415
+    assert s3.prompt_tokens == 310
+    assert s3.completion_tokens == 95
+    assert s3.cached_tokens == 140
+    assert s3.reasoning_tokens == 55
+
+    # 裸 int 与 None 不改变四类细项
+    s4 = guard.record(50)
+    assert s4.tokens_used == 465
+    assert (s4.prompt_tokens, s4.completion_tokens, s4.cached_tokens, s4.reasoning_tokens) == (310, 95, 140, 55)
+    s5 = guard.record(None, calls=0)
+    assert s5 == s4
+
+    # 拒绝 bool / 负数 / None 细项（Mapping 与 TokenUsage 两条分支均严格校验）
+    bad_mappings: list[dict[str, Any]] = [
+        {"cached_tokens": -1},
+        {"cached_tokens": True},
+        {"cached_tokens": False},
+        {"cached_tokens": None},
+        {"reasoning_tokens": -5},
+        {"reasoning_tokens": True},
+        {"reasoning_tokens": False},
+        {"reasoning_tokens": None},
+        {"prompt_tokens": True},
+        {"completion_tokens": -1},
+    ]
+    for bad_map in bad_mappings:
+        with pytest.raises(ValueError):
+            guard.record(bad_map)
+    assert guard.snapshot() == s4
+
+    with pytest.raises(ValueError):
+        guard.record(TokenUsage(cached_tokens=-1))
+    with pytest.raises(ValueError):
+        guard.record(TokenUsage(reasoning_tokens=True))
+    with pytest.raises(ValueError):
+        guard.record(TokenUsage(cached_tokens=False))
+    with pytest.raises(ValueError):
+        guard.record(TokenUsage(reasoning_tokens=-2))
+    assert guard.snapshot() == s4
+
+
+def test_budget_guard_assert_within_budget_readonly_and_exact_limit() -> None:
+    """验证 assert_within_budget() 只读不递增计数、不锁存熔断，达上限 == 与 max=0 均即拦。"""
+    # max_tokens=0 / max_usd=0.0 / max_calls=0 预检立即拦截，但快照仍未锁存熔断
+    z_tok = EvolveBudgetGuard(max_tokens=0)
+    with pytest.raises(BudgetExceededError) as exc_tok:
+        z_tok.assert_within_budget()
+    assert exc_tok.value.snapshot.exceeded_dimension == "tokens"
+    assert exc_tok.value.snapshot.is_exceeded is True
+    assert exc_tok.value.retryable is False
+    assert z_tok.snapshot().exceeded_dimension is None
+    assert z_tok.snapshot().calls_used == 0
+
+    z_usd = EvolveBudgetGuard(max_usd=0.0)
+    with pytest.raises(BudgetExceededError) as exc_usd:
+        z_usd.assert_within_budget()
+    assert exc_usd.value.snapshot.exceeded_dimension == "usd"
+    assert z_usd.snapshot().is_exceeded is False
+
+    z_calls = EvolveBudgetGuard(max_calls=0)
+    with pytest.raises(BudgetExceededError) as exc_calls:
+        z_calls.assert_within_budget()
+    assert exc_calls.value.snapshot.exceeded_dimension == "calls"
+    assert z_calls.snapshot().is_exceeded is False
+
+    # 正常余量下预检放行且不修改任何计数
+    guard = EvolveBudgetGuard(max_tokens=100, max_usd=1.0, max_calls=2)
+    pre = guard.assert_within_budget()
+    assert pre.calls_used == 0 and pre.tokens_used == 0 and pre.cost_usd == 0.0 and not pre.is_exceeded
+
+    guard.record(TokenUsage(prompt_tokens=60, completion_tokens=40, cached_tokens=10, reasoning_tokens=5), cost_usd=0.5)
+    # tokens 恰好 == max_tokens：预检拦截，但快照计数不变且未锁存熔断
+    with pytest.raises(BudgetExceededError) as eq_exc:
+        guard.assert_within_budget()
+    assert eq_exc.value.snapshot.exceeded_dimension == "tokens"
+    assert eq_exc.value.snapshot.tokens_used == 100
+    assert eq_exc.value.snapshot.calls_used == 1
+    assert eq_exc.value.snapshot.prompt_tokens == 60
+    assert eq_exc.value.snapshot.completion_tokens == 40
+    assert eq_exc.value.snapshot.cached_tokens == 10
+    assert eq_exc.value.snapshot.reasoning_tokens == 5
+    after_pre = guard.snapshot()
+    assert after_pre.is_exceeded is False
+    assert after_pre.calls_used == 1
+    assert after_pre.tokens_used == 100
+
+    # 因为未锁存熔断，0 增量的记账仍可通过
+    assert guard.record(0, cost_usd=0.0, calls=0).is_exceeded is False
+
+    # 若真实熔断先锁存了 usd（即使 tokens 也 == max_tokens），预检必须返回已锁存的 usd 维度
+    with pytest.raises(BudgetExceededError) as latch_exc:
+        guard.record(0, cost_usd=0.6, calls=0)
+    assert latch_exc.value.snapshot.exceeded_dimension == "usd"
+    with pytest.raises(BudgetExceededError) as pre_latched:
+        guard.assert_within_budget()
+    assert pre_latched.value.snapshot.exceeded_dimension == "usd"
+    assert pre_latched.value.snapshot.cost_usd == pytest.approx(1.1)
+
+    # 全 None 上限始终放行
+    assert EvolveBudgetGuard().assert_within_budget().is_exceeded is False
+
+
+def test_budget_guard_charge_id_idempotent_and_concurrent() -> None:
+    """验证 charge_id 幂等防双计（含首尾空白规范化、熔断态重放与多线程并发去重）。"""
+    guard = EvolveBudgetGuard(max_tokens=150, max_calls=3)
+    usage = TokenUsage(prompt_tokens=60, completion_tokens=40, cached_tokens=20, reasoning_tokens=10)
+
+    s1 = guard.record(usage, cost_usd=0.2, charge_id="req-1")
+    s1_dup = guard.record(usage, cost_usd=0.2, charge_id="  req-1  ")
+    assert s1_dup == s1
+    assert s1_dup.tokens_used == 100
+    assert s1_dup.prompt_tokens == 60
+    assert s1_dup.completion_tokens == 40
+    assert s1_dup.cached_tokens == 20
+    assert s1_dup.reasoning_tokens == 10
+    assert s1_dup.cost_usd == pytest.approx(0.2)
+    assert s1_dup.calls_used == 1
+
+    # 空串 / 纯空白 charge_id 不参与去重（与未传一致）
+    s2 = guard.record(10, cost_usd=0.05, charge_id="   ")
+    assert s2.tokens_used == 110 and s2.calls_used == 2
+    s3 = guard.record(10, cost_usd=0.05, charge_id="")
+    assert s3.tokens_used == 120 and s3.calls_used == 3
+
+    # 非 str / None 的 charge_id 显式报错且不污染计数
+    with pytest.raises(TypeError):
+        guard.record(10, charge_id=123)  # type: ignore[arg-type]
+    assert guard.snapshot() == s3
+
+    # 首次记账触发熔断后，重放同一 charge_id 仍抛 BudgetExceededError 且绝不二次累加
+    with pytest.raises(BudgetExceededError) as first_trip:
+        guard.record(50, cost_usd=0.1, calls=1, charge_id="req-trip")
+    assert first_trip.value.snapshot.tokens_used == 170
+    assert first_trip.value.snapshot.calls_used == 4
+    assert first_trip.value.snapshot.exceeded_dimension == "tokens"
+
+    with pytest.raises(BudgetExceededError) as replay_trip:
+        guard.record(50, cost_usd=0.1, calls=1, charge_id="req-trip")
+    assert replay_trip.value.snapshot == first_trip.value.snapshot
+
+    # 此前已成功的 req-1 在熔断态重放：不累加但仍抛 BudgetExceededError
+    with pytest.raises(BudgetExceededError) as replay_old:
+        guard.record(usage, cost_usd=0.2, charge_id="req-1")
+    assert replay_old.value.snapshot == first_trip.value.snapshot
+
+    # 多线程并发同一批 charge_id：每个 unique charge_id 只精确计费一次
+    workers = 16
+    conc_guard = EvolveBudgetGuard(max_tokens=10_000, max_calls=100)
+    barrier = threading.Barrier(workers)
+
+    def _submit_same(idx: int) -> BudgetSnapshot:
+        barrier.wait()
+        cid = f"shared-{idx % 2}"
+        return conc_guard.record(
+            TokenUsage(prompt_tokens=30, completion_tokens=20, cached_tokens=5, reasoning_tokens=7),
+            cost_usd=0.25,
+            calls=1,
+            charge_id=cid,
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_submit_same, range(workers)))
+    assert len(results) == workers
+    final_snap = conc_guard.snapshot()
+    assert final_snap.tokens_used == 100
+    assert final_snap.prompt_tokens == 60
+    assert final_snap.completion_tokens == 40
+    assert final_snap.cached_tokens == 10
+    assert final_snap.reasoning_tokens == 14
+    assert final_snap.cost_usd == pytest.approx(0.5)
+    assert final_snap.calls_used == 2
+
+
 def test_budget_guard_multithreaded_and_async_concurrency() -> None:
     """验证多线程与协程并发累加严格原子且超限必熔断。"""
     workers = 16
