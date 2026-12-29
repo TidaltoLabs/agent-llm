@@ -138,13 +138,13 @@ def test_budget_guard_zero_budget_and_validation() -> None:
         {"max_calls": False},
     ):
         with pytest.raises(ValueError):
-            EvolveBudgetGuard(**bad_kw)  # type: ignore[arg-type]
+            EvolveBudgetGuard(**bad_kw)
 
     guard = EvolveBudgetGuard(max_tokens=10)
     with pytest.raises(TypeError):
         guard.record("not-a-usage")  # type: ignore[arg-type]
     with pytest.raises(TypeError):
-        guard.record(True)  # type: ignore[arg-type]
+        guard.record(True)
     with pytest.raises(ValueError):
         guard.record(-5)
     with pytest.raises(ValueError):

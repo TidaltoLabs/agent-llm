@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [1.3.0-rc.1] - 2026-12-29
+
+### 新增与修复
+- 新增 `EvolveBudgetGuard`、`BudgetExceededError`、`BudgetSnapshot`（线程安全预算硬熔断与 `max=0` 防护）以及 `deterministic_shuffle_candidates`、`build_blind_judgment_spec` 盲评辅助函数。
+- **R08 P2-9 修复**：`_extract_usage_deltas` 在 `TokenUsage` 与 `Mapping` 分支均改为 `max(total_tokens, prompt_tokens + completion_tokens)`，防止虚低 `total_tokens` 绕过预算熔断。
+- 依 `TidaltoLabs/agent-kit` 全 9 仓 / 13 包严格锁步纪律，预发布对齐 `v1.3.0-rc.1`（PEP 440 `1.3.0rc1`）。
+
 ## [1.2.0] - 2026-12-21
 
 ### 正式版切正说明（GA）
