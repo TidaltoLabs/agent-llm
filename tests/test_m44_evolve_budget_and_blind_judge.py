@@ -151,6 +151,35 @@ def test_budget_guard_zero_budget_and_validation() -> None:
         guard.record(cost_usd=float("nan"))
     with pytest.raises(ValueError):
         guard.record(calls=-1)
+    # Mapping 分支即使 total_tokens > 0，也必须严格拒绝非法 prompt_tokens / completion_tokens
+    with pytest.raises(ValueError):
+        guard.record({"prompt_tokens": -1, "completion_tokens": 0, "total_tokens": 10})
+    with pytest.raises(ValueError):
+        guard.record({"prompt_tokens": 0, "completion_tokens": True, "total_tokens": 10})
+
+
+def test_budget_guard_rejects_underreported_total_tokens() -> None:
+    """回归 R08 P2-9：total_tokens 小于 prompt + completion 时按较大值计费并触发熔断。"""
+    obj_guard = EvolveBudgetGuard(max_tokens=100)
+    with pytest.raises(BudgetExceededError) as obj_exc:
+        obj_guard.record(TokenUsage(prompt_tokens=1000, completion_tokens=500, total_tokens=1))
+    assert obj_exc.value.snapshot.exceeded_dimension == "tokens"
+    assert obj_exc.value.snapshot.tokens_used == 1500
+    assert obj_exc.value.snapshot.is_exceeded is True
+
+    map_guard = EvolveBudgetGuard(max_tokens=100)
+    with pytest.raises(BudgetExceededError) as map_exc:
+        map_guard.record({"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1})
+    assert map_exc.value.snapshot.exceeded_dimension == "tokens"
+    assert map_exc.value.snapshot.tokens_used == 1500
+    assert map_exc.value.snapshot.is_exceeded is True
+
+    # 当 total_tokens 大于 prompt + completion（如包含额外计费 token）时仍取 total_tokens
+    high_total_guard = EvolveBudgetGuard(max_tokens=2000)
+    snap_obj = high_total_guard.record(TokenUsage(prompt_tokens=100, completion_tokens=50, total_tokens=200))
+    assert snap_obj.tokens_used == 200
+    snap_map = high_total_guard.record({"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 300})
+    assert snap_map.tokens_used == 500
 
 
 def test_budget_guard_multithreaded_and_async_concurrency() -> None:

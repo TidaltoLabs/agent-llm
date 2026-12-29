@@ -57,34 +57,26 @@ def _extract_usage_deltas(
         completion_t = _validate_non_negative_int(usage.completion_tokens, field_name="usage.completion_tokens")
         total_t = _validate_non_negative_int(usage.total_tokens, field_name="usage.total_tokens")
         assert prompt_t is not None and completion_t is not None and total_t is not None
-        # 当调用方未显式填写 total_tokens（保持默认值 0）时，自动回落为 prompt + completion
-        delta_tokens = total_t if total_t > 0 else (prompt_t + completion_t)
+        # 取 total_tokens 与 prompt + completion 的较大值，防止缺省或偏小的 total_tokens 绕过预算熔断
+        delta_tokens = max(total_t, prompt_t + completion_t)
     elif isinstance(usage, int) and not isinstance(usage, bool):
         validated = _validate_non_negative_int(usage, field_name="usage")
         assert validated is not None
         delta_tokens = validated
     elif isinstance(usage, Mapping):
+        prompt_t = _validate_non_negative_int(usage.get("prompt_tokens", 0), field_name="usage.prompt_tokens")
+        completion_t = _validate_non_negative_int(
+            usage.get("completion_tokens", 0),
+            field_name="usage.completion_tokens",
+        )
+        assert prompt_t is not None and completion_t is not None
         raw_total = usage.get("total_tokens")
         if raw_total is not None:
             total_t = _validate_non_negative_int(raw_total, field_name="usage.total_tokens")
             assert total_t is not None
-            if total_t > 0:
-                delta_tokens = total_t
-            else:
-                prompt_t = _validate_non_negative_int(usage.get("prompt_tokens", 0), field_name="usage.prompt_tokens")
-                completion_t = _validate_non_negative_int(
-                    usage.get("completion_tokens", 0),
-                    field_name="usage.completion_tokens",
-                )
-                assert prompt_t is not None and completion_t is not None
-                delta_tokens = prompt_t + completion_t
+            # 取较大值，避免偏小的 total_tokens 绕过预算熔断，同时确保三字段均通过严格校验
+            delta_tokens = max(total_t, prompt_t + completion_t)
         else:
-            prompt_t = _validate_non_negative_int(usage.get("prompt_tokens", 0), field_name="usage.prompt_tokens")
-            completion_t = _validate_non_negative_int(
-                usage.get("completion_tokens", 0),
-                field_name="usage.completion_tokens",
-            )
-            assert prompt_t is not None and completion_t is not None
             delta_tokens = prompt_t + completion_t
         mapping_cost = usage.get("cost_usd")
         mapping_calls = usage.get("calls")
