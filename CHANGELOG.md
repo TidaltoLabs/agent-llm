@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [1.3.1] - 2026-12-30
+
+### 新增与改进
+- **`EvolveBudgetGuard.assert_within_budget()`**：新增线程安全只读预检，已熔断或任一维度达上限（`>=` / `max=0`）时立即抛出 `BudgetExceededError`，不递增任何累计计数也不锁存 `exceeded_dimension`（已锁存时保留原维度）。
+- **`EvolveBudgetGuard.record(..., charge_id=...)` 幂等防双计**：新增可选 keyword-only 参数 `charge_id`，持锁按 `strip()` 后标识幂等去重；重复记账忽略累加，已处于熔断态时仍继续抛出 `BudgetExceededError`。
+- **`BudgetSnapshot` 四细项 Token 累加**：新增 `prompt_tokens`、`completion_tokens`、`cached_tokens`、`reasoning_tokens` 字段（默认 `0`，向后兼容）；`_extract_usage_deltas` 同步解析并严格校验四类细项，保持 `delta_tokens = max(total_tokens, prompt_tokens + completion_tokens)` 防绕过语义与裸整数输入细项归零。
+- 依 `TidaltoLabs/agent-kit` 全生态锁步发版纪律同步升版至 `v1.3.1`（PyPI `1.3.1`）。
+
 ## [1.3.0] - 2026-12-29
 
 ### 正式版切正说明（GA）
