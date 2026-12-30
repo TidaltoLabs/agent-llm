@@ -88,7 +88,7 @@ class OpenAiCompletionsAdapter(BaseChatWireAdapter):
         max_field = str(compat.get("max_tokens_field") or "max_tokens")
         body[max_field] = effective_max_tokens(ctx)
 
-        eff_ctrl = str(compat.get("thinking_control") or ctx.resolved.thinking_toggle or "none")
+        eff_ctrl = str(compat.get("thinking_control") or ctx.resolved.thinking_toggle or "none").strip().lower()
         enc_res = get_default_thinking_encoder_registry().encode(
             eff_ctrl,
             opts,

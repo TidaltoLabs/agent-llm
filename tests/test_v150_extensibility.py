@@ -18,6 +18,7 @@ from tidaltolabs.agent_llm import (
     AnthropicMessagesAdapter,
     AsyncHttpClientLike,
     AuthConfig,
+    BudgetDimension,
     BudgetExceededError,
     BudgetLedgerRecordResult,
     BudgetLedgerState,
@@ -432,13 +433,168 @@ def test_budget_ledger_store_bounded_dedup_strict_cap_and_shared_guards() -> Non
             self.seen.clear()
 
     ext_store = _CustomStrictStore()
-    ext_guard = EvolveBudgetGuard(max_tokens=50, ledger_store=ext_store)
+    ext_guard = EvolveBudgetGuard(max_tokens=50, ledger_store=ext_store)  # type: ignore[arg-type]
     assert ext_guard.record(30, charge_id="e1").tokens_used == 30
     assert ext_guard.record(30, charge_id="e1").tokens_used == 30
     with pytest.raises(BudgetExceededError) as ext_exc:
         ext_guard.record(25, charge_id="e2")
     assert ext_exc.value.snapshot.exceeded_dimension == "tokens"
     assert ext_store.get_state().tokens_used == 30
+    # 守卫层必须锁存熔断维度，防止后续小额调用穿透旧 1.x 自定义账本
+    with pytest.raises(BudgetExceededError) as ext_latched:
+        ext_guard.record(5, charge_id="e3")
+    assert ext_latched.value.snapshot.exceeded_dimension == "tokens"
+    assert ext_store.get_state().tokens_used == 30
+
+
+def test_budget_ledger_custom_record_on_exceed_heterogeneous_and_lru_rebound() -> None:
+    """回归 R14-PY-P1-03/P1-04/P2-03：自定义新协议账本、异构限额共享隔离与 LRU 淘汰复扣边界。"""
+
+    class _CustomFullLedger:
+        def __init__(self) -> None:
+            self.state = BudgetLedgerState()
+            self.seen: set[str] = set()
+            self.last_record_on_exceed: bool | None = None
+
+        def get_state(self) -> BudgetLedgerState:
+            return self.state
+
+        def try_record(
+            self,
+            delta_tokens: int,
+            delta_usd: float,
+            delta_calls: int,
+            delta_prompt: int,
+            delta_completion: int,
+            delta_cached: int,
+            delta_reasoning: int,
+            *,
+            charge_id: str | None = None,
+            max_tokens: int | None = None,
+            max_usd: float | None = None,
+            max_calls: int | None = None,
+            record_on_exceed: bool = False,
+        ) -> BudgetLedgerRecordResult:
+            del max_usd, max_calls
+            self.last_record_on_exceed = record_on_exceed
+            if charge_id and charge_id in self.seen:
+                return BudgetLedgerRecordResult(state=self.state, applied=False, deduplicated=True)
+            next_tok = self.state.tokens_used + delta_tokens
+            dim: BudgetDimension | None = "tokens" if (max_tokens is not None and next_tok > max_tokens) else None
+            if not record_on_exceed and dim is not None:
+                return BudgetLedgerRecordResult(state=self.state, applied=False, exceeded_dimension=dim)
+            self.state = BudgetLedgerState(
+                tokens_used=next_tok,
+                cost_usd=self.state.cost_usd + delta_usd,
+                calls_used=self.state.calls_used + delta_calls,
+                prompt_tokens=self.state.prompt_tokens + delta_prompt,
+                completion_tokens=self.state.completion_tokens + delta_completion,
+                cached_tokens=self.state.cached_tokens + delta_cached,
+                reasoning_tokens=self.state.reasoning_tokens + delta_reasoning,
+            )
+            if charge_id:
+                self.seen.add(charge_id)
+            return BudgetLedgerRecordResult(state=self.state, applied=True, exceeded_dimension=dim)
+
+        def reset(self) -> None:
+            self.state = BudgetLedgerState()
+            self.seen.clear()
+
+    # 1. R14-PY-P1-03：自定义账本支持 record_on_exceed=True，完整保留超限实耗与 reasoning_tokens
+    full_store = _CustomFullLedger()
+    full_guard = EvolveBudgetGuard(max_tokens=100, ledger_store=full_store)
+    full_guard.record(TokenUsage(prompt_tokens=60, completion_tokens=10, reasoning_tokens=5), charge_id="r1")
+    assert full_store.last_record_on_exceed is True
+    with pytest.raises(BudgetExceededError) as full_exc:
+        full_guard.record(TokenUsage(prompt_tokens=40, completion_tokens=10, reasoning_tokens=8), charge_id="r2")
+    assert full_exc.value.snapshot.tokens_used == 120
+    assert full_exc.value.snapshot.reasoning_tokens == 13
+    assert full_exc.value.snapshot.exceeded_dimension == "tokens"
+    with pytest.raises(BudgetExceededError):
+        full_guard.record(10, charge_id="r3")
+
+    # 2. R14-PY-P1-04：异构限额共享同一账本时，紧阈值锁存绝不毒化宽阈值守卫
+    shared = InMemoryBudgetLedgerStore(max_seen_charge_ids=100)
+    g_wide = EvolveBudgetGuard(max_tokens=100, ledger_store=shared)
+    g_tight = EvolveBudgetGuard(max_tokens=50, ledger_store=shared)
+    assert g_wide.record(40, charge_id="h1").tokens_used == 40
+    with pytest.raises(BudgetExceededError) as tight_exc:
+        g_tight.record(20, charge_id="h2")
+    assert tight_exc.value.snapshot.tokens_used == 60
+    assert tight_exc.value.snapshot.exceeded_dimension == "tokens"
+    assert g_tight.snapshot().is_exceeded is True
+    # g_wide 仍未达 100，必须正常放行
+    assert g_wide.snapshot().is_exceeded is False
+    assert g_wide.assert_within_budget().tokens_used == 60
+    assert g_wide.record(10, charge_id="h3").tokens_used == 70
+    # g_tight 本身仍保持熔断锁存
+    with pytest.raises(BudgetExceededError):
+        g_tight.record(0, calls=0)
+
+    # 3. R14-PY-P2-03：LRU 淘汰边界（max_seen_charge_ids=2 依次 a,b,c,a 得 40）
+    lru_store = InMemoryBudgetLedgerStore(max_seen_charge_ids=2)
+    for cid in ("a", "b", "c", "a"):
+        lru_store.try_record(10, 0.0, 1, 10, 0, 0, 0, charge_id=cid, max_tokens=1000)
+    assert lru_store.get_state().tokens_used == 40
+
+
+def test_openai_completions_zai_tool_stream_case_insensitive() -> None:
+    """回归 R14-PY-P2-02：thinking_control 大写/空白 ' ZAI ' 同样触发 tool_stream=True。"""
+    req = assemble_chat_request(
+        provider=ProviderConfig(id="zai", base_url="https://open.bigmodel.cn/api/paas/v4"),
+        model=ModelSpec(
+            id="zai/glm",
+            provider="zai",
+            model_name="glm-4.5",
+            kind="chat",
+            api="openai-completions",
+            compat={"thinking_control": "zai", "zai_tool_stream": True},
+        ),
+        messages=[LlmMessage.text("user", "call tool")],
+        tools=[{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+        options=ChatOptions(enable_thinking=True),
+        stream=True,
+    )
+    assert req.body.get("tool_stream") is True
+
+    # 通过自定义 CapabilityRegistry 直接验证未归一化大写 ' ZAI ' 场景
+    from tidaltolabs.agent_llm.adapters.openai_completions import OpenAiCompletionsAdapter
+    from tidaltolabs.agent_llm.assembly import TransformContext
+    from tidaltolabs.agent_llm.capabilities import ResolvedCapability
+    from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY
+
+    prov = ProviderConfig(id="zai", base_url="https://open.bigmodel.cn/api/paas/v4")
+    mod = ModelSpec(id="zai/glm", provider="zai", model_name="glm-4.5", kind="chat", api="openai-completions")
+    resolved = ResolvedCapability(
+        thinking_toggle="zai",
+        reasoning_field="reasoning_content",
+        reasoning_fallback_into_content=False,
+        input_modalities=frozenset({"text"}),
+        supports_tools=True,
+        supports_prefix_cache=False,
+        known_defects=(),
+        matched=(),
+        context_window=128_000,
+        compat={"thinking_control": " ZAI ", "zai_tool_stream": True},
+    )
+    ctx = TransformContext(
+        provider=prov,
+        model=mod,
+        preset=DEFAULT_PRESET_REGISTRY.detect(prov),
+        resolved=resolved,
+        options=ChatOptions(enable_thinking=True),
+        stream=True,
+        api="openai-completions",
+        policy="warn",
+    )
+    body = OpenAiCompletionsAdapter().build_request_body(
+        ctx,
+        [LlmMessage.text("user", "hi")],
+        [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+        [],
+    )
+    assert body["thinking"] == {"type": "enabled"}
+    assert body["tool_stream"] is True
 
 
 def test_parse_config_dict_and_load_file_with_custom_preset_registry(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import threading
 from collections import OrderedDict
@@ -217,8 +218,13 @@ class BudgetLedgerStore(Protocol):
         max_tokens: int | None = None,
         max_usd: float | None = None,
         max_calls: int | None = None,
+        record_on_exceed: bool = False,
     ) -> BudgetLedgerRecordResult:
-        """原子检查限额、执行幂等去重并尝试记账。"""
+        """原子检查限额、执行幂等去重并尝试记账。
+
+        当 `record_on_exceed=True` 时，即使本次增量使累计值超出上限，也仍记录真实消耗
+        （不污染其他不同阈值守卫的熔断锁存），并返回按本次限额判定的 `exceeded_dimension`。
+        """
         ...
 
     def reset(self) -> None:
@@ -247,7 +253,11 @@ def _detect_dimension_exceeded(
 
 
 class InMemoryBudgetLedgerStore:
-    """默认有界内存预算账本：内部 `threading.Lock` 原子检查/扣费 + `OrderedDict` 有界去重。"""
+    """默认有界内存预算账本：内部 `threading.Lock` 原子检查/扣费 + `OrderedDict` LRU 有界去重。
+
+    注意：`seen_charge_ids` 容量受 `max_seen_charge_ids` 限制；当超出容量按 LRU 淘汰最旧记录后，
+    再次重放已被淘汰的 `charge_id` 会被视为新请求并重新计费。
+    """
 
     def __init__(self, *, max_seen_charge_ids: int = 10_000) -> None:
         """初始化内存账本；`max_seen_charge_ids` 必须为正整数。"""
@@ -266,7 +276,6 @@ class InMemoryBudgetLedgerStore:
         self._completion_tokens = 0
         self._cached_tokens = 0
         self._reasoning_tokens = 0
-        self._exceeded_dimension: BudgetDimension | None = None
         self._seen_charge_ids: OrderedDict[str, None] = OrderedDict()
 
     def _state_unlocked(self) -> BudgetLedgerState:
@@ -278,7 +287,7 @@ class InMemoryBudgetLedgerStore:
             completion_tokens=self._completion_tokens,
             cached_tokens=self._cached_tokens,
             reasoning_tokens=self._reasoning_tokens,
-            exceeded_dimension=self._exceeded_dimension,
+            exceeded_dimension=None,
         )
 
     def _record_charge_id_unlocked(self, charge_id: str) -> None:
@@ -311,51 +320,52 @@ class InMemoryBudgetLedgerStore:
         """原子检查限额并记账。
 
         说明：
-        - 默认 `record_on_exceed=False`（符合窄端口预检扣费契约）：若拟累加后会超出任一维度上限
-          或已处于熔断态，则拒绝扣费且不登记 `charge_id`；
+        - 默认 `record_on_exceed=False`（符合窄端口预检扣费契约）：若拟累加后会超出任一维度上限，
+          则拒绝扣费且不登记 `charge_id`；
         - 当 `record_on_exceed=True`（供 `EvolveBudgetGuard` 后付费实耗入账兼容既有 1.x 语义）：
-          仍累加本次真实消耗、登记 `charge_id` 并锁存首个超限维度。
+          仍累加本次真实消耗、登记 `charge_id`，并仅返回按本次限额判定的 `exceeded_dimension`
+          （不在账本层全局锁存，避免紧阈值守卫毒化共享同一账本的宽阈值守卫）；
+        - `charge_id` 去重表有界（LRU 淘汰），超过 `max_seen_charge_ids` 被淘汰的旧 ID 重放时会重新计费。
         """
         with self._lock:
             if charge_id is not None and charge_id in self._seen_charge_ids:
                 self._seen_charge_ids.move_to_end(charge_id)
                 cur = self._state_unlocked()
+                cur_dim = _detect_dimension_exceeded(
+                    cur.tokens_used,
+                    cur.cost_usd,
+                    cur.calls_used,
+                    max_tokens=max_tokens,
+                    max_usd=max_usd,
+                    max_calls=max_calls,
+                )
                 return BudgetLedgerRecordResult(
                     state=cur,
                     applied=False,
                     deduplicated=True,
-                    exceeded_dimension=cur.exceeded_dimension,
+                    exceeded_dimension=cur_dim,
                 )
 
             next_tokens = self._tokens_used + delta_tokens
             next_usd = self._cost_usd + delta_usd
             next_calls = self._calls_used + delta_calls
+            dim = _detect_dimension_exceeded(
+                next_tokens,
+                next_usd,
+                next_calls,
+                max_tokens=max_tokens,
+                max_usd=max_usd,
+                max_calls=max_calls,
+            )
 
-            if not record_on_exceed:
-                if self._exceeded_dimension is not None:
-                    cur = self._state_unlocked()
-                    return BudgetLedgerRecordResult(
-                        state=cur,
-                        applied=False,
-                        deduplicated=False,
-                        exceeded_dimension=self._exceeded_dimension,
-                    )
-                dim = _detect_dimension_exceeded(
-                    next_tokens,
-                    next_usd,
-                    next_calls,
-                    max_tokens=max_tokens,
-                    max_usd=max_usd,
-                    max_calls=max_calls,
+            if not record_on_exceed and dim is not None:
+                cur = self._state_unlocked()
+                return BudgetLedgerRecordResult(
+                    state=cur,
+                    applied=False,
+                    deduplicated=False,
+                    exceeded_dimension=dim,
                 )
-                if dim is not None:
-                    cur = self._state_unlocked()
-                    return BudgetLedgerRecordResult(
-                        state=cur,
-                        applied=False,
-                        deduplicated=False,
-                        exceeded_dimension=dim,
-                    )
 
             self._tokens_used = next_tokens
             self._cost_usd = next_usd
@@ -366,25 +376,16 @@ class InMemoryBudgetLedgerStore:
             self._reasoning_tokens += delta_reasoning
             if charge_id is not None:
                 self._record_charge_id_unlocked(charge_id)
-            if self._exceeded_dimension is None:
-                self._exceeded_dimension = _detect_dimension_exceeded(
-                    self._tokens_used,
-                    self._cost_usd,
-                    self._calls_used,
-                    max_tokens=max_tokens,
-                    max_usd=max_usd,
-                    max_calls=max_calls,
-                )
             new_state = self._state_unlocked()
             return BudgetLedgerRecordResult(
                 state=new_state,
                 applied=True,
                 deduplicated=False,
-                exceeded_dimension=self._exceeded_dimension,
+                exceeded_dimension=dim,
             )
 
     def reset(self) -> None:
-        """线程安全地清空累计用量、熔断维度与去重队列。"""
+        """线程安全地清空累计用量与去重队列。"""
         with self._lock:
             self._tokens_used = 0
             self._cost_usd = 0.0
@@ -393,8 +394,24 @@ class InMemoryBudgetLedgerStore:
             self._completion_tokens = 0
             self._cached_tokens = 0
             self._reasoning_tokens = 0
-            self._exceeded_dimension = None
             self._seen_charge_ids.clear()
+
+
+def _supports_record_on_exceed_kwarg(store: BudgetLedgerStore) -> bool:
+    """探测账本 `try_record` 是否接受 `record_on_exceed` 关键字参数（兼容旧 1.x 自定义实现）。"""
+    try:
+        sig = inspect.signature(store.try_record)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "record_on_exceed" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 class EvolveBudgetGuard:
@@ -404,6 +421,8 @@ class EvolveBudgetGuard:
     - 任一上限设为 `None` 表示该维度不限；设为 `0` / `0.0` 表示任何正增量都会立即熔断。
     - 默认委托内部有界 `InMemoryBudgetLedgerStore`；也可通过 `ledger_store` 注入共享账本，
       使线上 Serving 与离线 Evolve 共享同一累计额度与 `charge_id` 幂等去重。
+    - 熔断锁存按守卫实例维度隔离：异构限额（如紧阈值与宽阈值）共享同一账本时，
+      紧阈值守卫的超限锁存不会误拦仍未达上限的宽阈值守卫。
     - `record(..., charge_id=...)` 原子累加、幂等去重并判定阈值，触发熔断后锁存首个超限维度，
       后续调用持续抛出 `BudgetExceededError`。
     - `assert_within_budget()` 提供只读预检：任一上限维度已达或超过上限时直接抛出 `BudgetExceededError`，
@@ -427,6 +446,9 @@ class EvolveBudgetGuard:
         self._ledger_store: BudgetLedgerStore = (
             ledger_store if ledger_store is not None else InMemoryBudgetLedgerStore()
         )
+        self._supports_record_on_exceed = _supports_record_on_exceed_kwarg(self._ledger_store)
+        self._lock = threading.Lock()
+        self._latched_dimension: BudgetDimension | None = None
 
     @property
     def ledger_store(self) -> BudgetLedgerStore:
@@ -438,9 +460,10 @@ class EvolveBudgetGuard:
         state: BudgetLedgerState,
         *,
         exceeded_override: BudgetDimension | None = None,
+        latched_dim: BudgetDimension | None = None,
     ) -> BudgetSnapshot:
         """将账本状态转换为携带当前守卫上限配置的不可变预算快照。"""
-        eff_dim = state.exceeded_dimension if state.exceeded_dimension is not None else exceeded_override
+        eff_dim = latched_dim if latched_dim is not None else exceeded_override
         return BudgetSnapshot(
             tokens_used=state.tokens_used,
             cost_usd=state.cost_usd,
@@ -461,7 +484,9 @@ class EvolveBudgetGuard:
         注意：预检不会修改任何累计计数，也不会锁存 `exceeded_dimension`。
         """
         state = self._ledger_store.get_state()
-        dim = state.exceeded_dimension
+        with self._lock:
+            latched = self._latched_dimension
+        dim = latched
         if dim is None:
             dim = _detect_dimension_exceeded(
                 state.tokens_used,
@@ -473,8 +498,8 @@ class EvolveBudgetGuard:
                 inclusive=True,
             )
         if dim is not None:
-            raise BudgetExceededError(self._to_snapshot(state, exceeded_override=dim))
-        return self._to_snapshot(state)
+            raise BudgetExceededError(self._to_snapshot(state, exceeded_override=dim, latched_dim=latched))
+        return self._to_snapshot(state, latched_dim=latched)
 
     def record(
         self,
@@ -506,7 +531,13 @@ class EvolveBudgetGuard:
             cost_usd=cost_usd,
             calls=calls,
         )
-        if isinstance(self._ledger_store, InMemoryBudgetLedgerStore):
+        if not self._supports_record_on_exceed:
+            with self._lock:
+                latched_before = self._latched_dimension
+            if latched_before is not None:
+                state_now = self._ledger_store.get_state()
+                raise BudgetExceededError(self._to_snapshot(state_now, latched_dim=latched_before))
+        if self._supports_record_on_exceed:
             result = self._ledger_store.try_record(
                 delta_tokens,
                 delta_usd,
@@ -535,11 +566,50 @@ class EvolveBudgetGuard:
                 max_usd=self._max_usd,
                 max_calls=self._max_calls,
             )
-        snap = self._to_snapshot(result.state, exceeded_override=result.exceeded_dimension)
-        if snap.is_exceeded or (not result.applied and not result.deduplicated):
+
+        state = result.state
+        detected = _detect_dimension_exceeded(
+            state.tokens_used,
+            state.cost_usd,
+            state.calls_used,
+            max_tokens=self._max_tokens,
+            max_usd=self._max_usd,
+            max_calls=self._max_calls,
+        )
+        rejected_new = not result.applied and not result.deduplicated
+        candidate_dim = result.exceeded_dimension if result.exceeded_dimension is not None else detected
+        if rejected_new and candidate_dim is None:
+            candidate_dim = _detect_dimension_exceeded(
+                state.tokens_used + delta_tokens,
+                state.cost_usd + delta_usd,
+                state.calls_used + delta_calls,
+                max_tokens=self._max_tokens,
+                max_usd=self._max_usd,
+                max_calls=self._max_calls,
+            )
+        with self._lock:
+            if self._latched_dimension is None and candidate_dim is not None:
+                self._latched_dimension = candidate_dim
+            latched = self._latched_dimension
+        snap = self._to_snapshot(state, exceeded_override=candidate_dim, latched_dim=latched)
+        if snap.is_exceeded or rejected_new:
             raise BudgetExceededError(snap)
         return snap
 
     def snapshot(self) -> BudgetSnapshot:
         """线程安全地返回当前不可变预算快照。"""
-        return self._to_snapshot(self._ledger_store.get_state())
+        state = self._ledger_store.get_state()
+        with self._lock:
+            latched = self._latched_dimension
+        dim = latched
+        if dim is None:
+            dim = _detect_dimension_exceeded(
+                state.tokens_used,
+                state.cost_usd,
+                state.calls_used,
+                max_tokens=self._max_tokens,
+                max_usd=self._max_usd,
+                max_calls=self._max_calls,
+                inclusive=False,
+            )
+        return self._to_snapshot(state, exceeded_override=dim, latched_dim=latched)
