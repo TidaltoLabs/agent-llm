@@ -77,8 +77,12 @@ from tidaltolabs.agent_llm.errors import (
 from tidaltolabs.agent_llm.evolve_budget import (
     BudgetDimension,
     BudgetExceededError,
+    BudgetLedgerRecordResult,
+    BudgetLedgerState,
+    BudgetLedgerStore,
     BudgetSnapshot,
     EvolveBudgetGuard,
+    InMemoryBudgetLedgerStore,
 )
 from tidaltolabs.agent_llm.handoff import (
     DEFAULT_HANDOFF_POLICY,
@@ -109,6 +113,7 @@ from tidaltolabs.agent_llm.keyed_pool import (
     KeyedRouterPool,
     config_fingerprint,
 )
+from tidaltolabs.agent_llm.pool import AsyncHttpClientLike
 from tidaltolabs.agent_llm.presets import (
     DEFAULT_PRESET_REGISTRY,
     DEFAULT_PROVIDER_PRESETS,
@@ -152,6 +157,15 @@ from tidaltolabs.agent_llm.streaming import (
     ToolCallAccumulator,
     is_malformed_tool_args,
     split_think_content,
+)
+from tidaltolabs.agent_llm.thinking_encoders import (
+    DEFAULT_THINKING_ENCODER_REGISTRY,
+    ThinkingEncoder,
+    ThinkingEncodeResult,
+    ThinkingEncoderRegistry,
+    build_default_thinking_encoder_registry,
+    get_default_thinking_encoder_registry,
+    register_thinking_encoder,
 )
 from tidaltolabs.agent_llm.types import (
     AuthConfig,
@@ -200,6 +214,7 @@ __all__ = [
     "DEFAULT_REASONING_FALLBACK",
     "DEFAULT_REASONING_FIELD",
     "DEFAULT_RERANK_SLOT",
+    "DEFAULT_THINKING_ENCODER_REGISTRY",
     "DEFAULT_THINKING_TOGGLE",
     "DEFAULT_TRANSFORM_REGISTRY",
     "MALFORMED_ARGS_KEYS",
@@ -207,10 +222,14 @@ __all__ = [
     "TRUNCATED_FINISH_REASONS",
     "AnthropicMessagesAdapter",
     "AssembledRequest",
+    "AsyncHttpClientLike",
     "AuthConfig",
     "AuthType",
     "BudgetDimension",
     "BudgetExceededError",
+    "BudgetLedgerRecordResult",
+    "BudgetLedgerState",
+    "BudgetLedgerStore",
     "BudgetSnapshot",
     "CallbackConfigSource",
     "ChatOptions",
@@ -233,6 +252,7 @@ __all__ = [
     "GoogleGenAiAdapter",
     "HandoffPolicy",
     "HttpClientFactory",
+    "InMemoryBudgetLedgerStore",
     "JudgmentInput",
     "JudgmentResult",
     "JudgmentSpec",
@@ -284,6 +304,9 @@ __all__ = [
     "SupportsChatComplete",
     "SupportsJudgmentRouter",
     "ThinkTagStreamParser",
+    "ThinkingEncodeResult",
+    "ThinkingEncoder",
+    "ThinkingEncoderRegistry",
     "ThinkingToggle",
     "TokenUsage",
     "ToolCall",
@@ -298,6 +321,7 @@ __all__ = [
     "WireApiRegistry",
     "assemble_chat_request",
     "build_blind_judgment_spec",
+    "build_default_thinking_encoder_registry",
     "build_judgment_messages",
     "build_window_probe_messages",
     "capability_for",
@@ -308,6 +332,7 @@ __all__ = [
     "context_window_for",
     "decide_via_chat_client",
     "deterministic_shuffle_candidates",
+    "get_default_thinking_encoder_registry",
     "has_window_row",
     "is_malformed_tool_args",
     "is_retryable_error",
@@ -324,6 +349,7 @@ __all__ = [
     "prepare_handoff_messages",
     "prepare_messages_for_target",
     "probe_context_window",
+    "register_thinking_encoder",
     "resolve_env_placeholders",
     "run_judgment",
     "run_with_transient_retry",

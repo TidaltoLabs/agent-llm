@@ -21,6 +21,10 @@ from tidaltolabs.agent_llm.capabilities_loader import (
 from tidaltolabs.agent_llm.capabilities_loader import (
     load_capabilities_from_json as load_capabilities_from_json,
 )
+from tidaltolabs.agent_llm.thinking_encoders import (
+    ThinkingEncoderRegistry,
+    get_default_thinking_encoder_registry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -473,6 +477,7 @@ class ModelCapabilityRegistry:
         *,
         provider_preset: str | None = None,
         preset_compat: Mapping[str, Any] | None = None,
+        encoder_registry: ThinkingEncoderRegistry | None = None,
     ) -> dict[str, Any]:
         """将思考开关语义翻译为 OpenAI 兼容网关的私有请求体字段；未知家族返回空字典不瞎猜。"""
         toggle = self.resolve(
@@ -480,20 +485,10 @@ class ModelCapabilityRegistry:
             provider_preset=provider_preset,
             preset_compat=preset_compat,
         ).thinking_toggle
-        if toggle in ("deepseek_thinking", "zai"):
-            return {"thinking": {"type": "enabled" if enabled else "disabled"}}
-        if toggle == "qwen_chat_template":
-            return {"chat_template_kwargs": {"enable_thinking": bool(enabled)}}
-        if toggle == "dashscope":
-            return {"enable_thinking": bool(enabled)}
-        if toggle == "volcengine":
-            return {"thinking": {"type": "enabled" if enabled else "disabled"}}
-        if toggle == "minimax":
-            return {"reasoning_split": bool(enabled)}
-        if toggle == "ollama":
-            return {"think": bool(enabled)}
-        if toggle == "openrouter":
-            return {"reasoning": {"enabled": bool(enabled)}}
+        reg = encoder_registry or get_default_thinking_encoder_registry()
+        encoded = reg.encode_extra_body(toggle, enabled)
+        if encoded:
+            return encoded
         logger.info(
             "[agent-llm] 模型 %r 思考协议为 %s，未附加 OpenAI 私有思考字段 (enabled=%s)",
             model_name,
@@ -547,6 +542,7 @@ def thinking_extra_body(
     *,
     provider_preset: str | None = None,
     preset_compat: Mapping[str, Any] | None = None,
+    encoder_registry: ThinkingEncoderRegistry | None = None,
 ) -> dict[str, Any]:
     """使用全局默认注册表生成思考开关私有参数。"""
     return DEFAULT_CAPABILITY_REGISTRY.thinking_extra_body(
@@ -554,4 +550,5 @@ def thinking_extra_body(
         enabled,
         provider_preset=provider_preset,
         preset_compat=preset_compat,
+        encoder_registry=encoder_registry,
     )

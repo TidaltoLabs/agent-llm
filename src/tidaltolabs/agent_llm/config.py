@@ -20,7 +20,7 @@ from typing import Any, Protocol
 import yaml
 
 from tidaltolabs.agent_llm.errors import ProviderConfigError
-from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY
+from tidaltolabs.agent_llm.presets import DEFAULT_PRESET_REGISTRY, ProviderPresetRegistry
 from tidaltolabs.agent_llm.types import (
     AuthConfig,
     LlmKitConfig,
@@ -111,11 +111,13 @@ def parse_config_dict(
     raw: Mapping[str, Any],
     *,
     environ: Mapping[str, str] | None = None,
+    preset_registry: ProviderPresetRegistry | None = None,
 ) -> LlmKitConfig:
     """将 YAML/JSON 字典解析为强类型 LlmKitConfig，并展开环境变量占位符。"""
     resolved = _resolve_recursive(raw, environ=environ)
     if not isinstance(resolved, Mapping):
         raise ProviderConfigError("配置根节点必须为对象")
+    eff_presets = preset_registry or DEFAULT_PRESET_REGISTRY
 
     providers: dict[str, ProviderConfig] = {}
     for p_item in _normalize_named_entries(resolved.get("providers"), section_name="providers"):
@@ -124,7 +126,7 @@ def parse_config_dict(
         raw_preset_id = p_item.get("preset")
         preset_obj: Any = None
         if raw_preset_id is not None and str(raw_preset_id).strip():
-            preset_obj = DEFAULT_PRESET_REGISTRY.get(str(raw_preset_id))
+            preset_obj = eff_presets.get(str(raw_preset_id))
             if preset_obj is None:
                 raise ProviderConfigError(f"provider {p_item['id']} 引用了未知 preset: {raw_preset_id!r}")
         raw_base_url = p_item.get("base_url") or (preset_obj.default_base_url if preset_obj else "")
@@ -197,7 +199,7 @@ def parse_config_dict(
             f"模型 {mid} 的 cost_per_million_output",
         )
         provider_obj = providers[provider_id]
-        preset_for_model = DEFAULT_PRESET_REGISTRY.get(provider_obj.preset) if provider_obj.preset else None
+        preset_for_model = eff_presets.get(provider_obj.preset) if provider_obj.preset else None
         raw_api = m_item.get("api") or (preset_for_model.default_api if preset_for_model and kind == "chat" else "")
         if not raw_api:
             raise ProviderConfigError(f"模型 {mid} 必须声明 api 协议")
@@ -250,7 +252,12 @@ def parse_config_dict(
     return LlmKitConfig(providers=providers, models=models, slots=slots)
 
 
-def load_config_file(path: str | Path, *, environ: Mapping[str, str] | None = None) -> LlmKitConfig:
+def load_config_file(
+    path: str | Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+    preset_registry: ProviderPresetRegistry | None = None,
+) -> LlmKitConfig:
     """从 YAML 或 JSON 文件读取并解析配置。"""
     target = Path(path)
     if not target.exists():
@@ -262,7 +269,7 @@ def load_config_file(path: str | Path, *, environ: Mapping[str, str] | None = No
         raise ProviderConfigError(f"配置文件语法解析失败 ({target}): {exc}") from exc
     if not isinstance(data, Mapping):
         raise ProviderConfigError(f"配置文件格式无效: {target}")
-    return parse_config_dict(data, environ=environ)
+    return parse_config_dict(data, environ=environ, preset_registry=preset_registry)
 
 
 class ConfigSource(Protocol):

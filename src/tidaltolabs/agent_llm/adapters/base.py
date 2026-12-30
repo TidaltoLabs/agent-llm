@@ -14,7 +14,9 @@ if TYPE_CHECKING:
     from tidaltolabs.agent_llm.assembly import AssembledRequest, RegistryBundle, RequestTransformRegistry
     from tidaltolabs.agent_llm.capabilities import ModelCapabilityRegistry
     from tidaltolabs.agent_llm.handoff import HandoffPolicy
-    from tidaltolabs.agent_llm.presets import ProviderPresetRegistry
+    from tidaltolabs.agent_llm.presets import ProviderPreset, ProviderPresetRegistry
+
+import time
 
 import httpx
 
@@ -28,6 +30,7 @@ from tidaltolabs.agent_llm.types import (
     EmbeddingResult,
     LlmMessage,
     ModelSpec,
+    PingResult,
     ProviderConfig,
     RerankResult,
 )
@@ -285,6 +288,107 @@ def parse_tool_arguments(raw_input: Any) -> tuple[dict[str, Any], str]:
         return {"_raw": raw_text}, raw_text
 
 
+def parse_openai_ping_models(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """解析标准 OpenAI 兼容 `/models` 响应体（`data[].id`）。"""
+    raw_data = payload.get("data")
+    if not isinstance(raw_data, list):
+        return ()
+    return tuple(str(it["id"]) for it in raw_data if isinstance(it, Mapping) and it.get("id"))
+
+
+def parse_gemini_ping_models(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """解析 Google Gemini `/models` 响应体（`models[].name` 剥离 `models/` 前缀）。"""
+    raw_gemini_models = payload.get("models")
+    if isinstance(raw_gemini_models, list):
+        return tuple(
+            n
+            for it in raw_gemini_models
+            if isinstance(it, Mapping)
+            and it.get("name")
+            and (n := str(it["name"]).removeprefix("models/"))
+        )
+    return parse_openai_ping_models(payload)
+
+
+def parse_default_ping_models(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """默认探活响应解析（兼容 OpenAI `data[].id` 与 Gemini `models[].name` 两种格式）。"""
+    openai_models = parse_openai_ping_models(payload)
+    if openai_models:
+        return openai_models
+    return parse_gemini_ping_models(payload)
+
+
+async def default_ping(
+    *,
+    client: httpx.AsyncClient,
+    provider: ProviderConfig,
+    model: ModelSpec,
+    preset: ProviderPreset | None = None,
+    timeout_sec: float | None = None,
+    extra_headers: Mapping[str, str] | None = None,
+    extra_params: Mapping[str, str] | None = None,
+    parse_models: Callable[[Mapping[str, Any]], tuple[str, ...]] | None = None,
+) -> PingResult:
+    """通用 `/models` 只读探活实现（Fail-Open，可供路由器与各协议适配器复用）。"""
+    from tidaltolabs.agent_llm.presets import resolve_azure_api_version
+
+    base = provider.base_url.rstrip("/")
+    explicit = model.compat.get("models_endpoint_path") or (preset.models_endpoint_path if preset else None)
+    if explicit:
+        path = str(explicit)
+        if not path.startswith("/"):
+            path = f"/{path}"
+    else:
+        path = "/models" if base.endswith("/v1") else "/v1/models"
+    url = f"{base}{path}"
+    headers = build_request_headers(provider, extra=extra_headers or None)
+    params = provider.auth.build_query_params()
+    if extra_params:
+        params.update(extra_params)
+    preset_id = preset.id if preset is not None else ""
+    if (preset_id == "azure" or "openai.azure.com" in base.lower()) and "api-version" not in params:
+        params["api-version"] = resolve_azure_api_version(provider, preset)
+    eff_timeout = max(0.2, float(timeout_sec)) if timeout_sec is not None else (provider.timeout_ms / 1000.0)
+    started = time.monotonic()
+
+    def _fail(code: str) -> PingResult:
+        return PingResult(
+            ok=False,
+            model=model.model_name,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            error_code=code,
+        )
+
+    try:
+        resp = await client.get(url, headers=headers, params=params, timeout=eff_timeout)
+    except LlmError as exc:
+        if exc.error_code == "ROUTER_CLOSED":
+            return _fail("ROUTER_CLOSED")
+        raise
+    except httpx.TimeoutException:
+        return _fail("PING_TIMEOUT")
+    except httpx.HTTPError:
+        return _fail("PING_NETWORK_ERROR")
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    if resp.status_code != 200:
+        return _fail(f"PING_HTTP_{resp.status_code}")
+    try:
+        payload = resp.json()
+    except ValueError:
+        return _fail("PING_INVALID_RESPONSE")
+
+    parser = parse_models or parse_default_ping_models
+    models_tuple = parser(payload) if isinstance(payload, Mapping) else ()
+    return PingResult(
+        ok=True,
+        model=model.model_name,
+        models=models_tuple,
+        model_available=model.model_name in models_tuple,
+        latency_ms=latency_ms,
+    )
+
+
 class BaseChatWireAdapter:
     """内置对话适配器基类：统一管理 RegistryBundle 并复用五步请求装配入口。"""
 
@@ -361,6 +465,47 @@ class BaseChatWireAdapter:
             registries=self._registries,
             adapter=self,
             handoff_policy=eff_handoff,
+        )
+
+    def build_ping_headers(self, provider: ProviderConfig, model: ModelSpec) -> dict[str, str]:
+        """构造探活附加请求头；子适配器可覆写以注入协议专属头。"""
+        del provider, model
+        return {}
+
+    def build_ping_params(
+        self,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        preset: ProviderPreset | None = None,
+    ) -> dict[str, str]:
+        """构造探活附加查询参数；子适配器可覆写以注入协议专属参数。"""
+        del provider, model, preset
+        return {}
+
+    def parse_ping_models(self, payload: Mapping[str, Any]) -> tuple[str, ...]:
+        """解析 `/models` 探活响应体中的模型列表；默认兼容 OpenAI/Gemini 格式。"""
+        return parse_default_ping_models(payload)
+
+    async def ping(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        preset: ProviderPreset | None = None,
+        timeout_sec: float | None = None,
+    ) -> PingResult:
+        """执行 `/models` 只读探活（Fail-Open）；子适配器可覆写以定制协议探活逻辑。"""
+        eff_preset = preset if preset is not None else self._preset_registry.detect(provider)
+        return await default_ping(
+            client=client,
+            provider=provider,
+            model=model,
+            preset=eff_preset,
+            timeout_sec=timeout_sec,
+            extra_headers=self.build_ping_headers(provider, model),
+            extra_params=self.build_ping_params(provider, model, eff_preset),
+            parse_models=self.parse_ping_models,
         )
 
 

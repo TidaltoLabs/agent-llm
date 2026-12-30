@@ -11,6 +11,7 @@ from tidaltolabs.agent_llm.types import (
     DecisionQuestion,
     DecisionResult,
     ModelSpec,
+    PingResult,
     ProviderConfig,
     RerankItem,
     RerankResult,
@@ -19,6 +20,20 @@ from tidaltolabs.agent_llm.types import (
 
 class NoopDecisionAdapter:
     """`noop` 决策适配器：零网络开销，安全返回空评估集（Fail-Open）。"""
+
+    ping_requires_client: bool = False
+
+    async def ping(
+        self,
+        *,
+        client: httpx.AsyncClient | None = None,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        preset: Any | None = None,
+        timeout_sec: float | None = None,
+    ) -> PingResult:
+        del client, provider, preset, timeout_sec
+        return PingResult(ok=False, model=model.model_name, error_code="MODEL_NOOP")
 
     async def decide(
         self,
@@ -38,6 +53,20 @@ class NoopDecisionAdapter:
 
 class NoopRerankAdapter:
     """`noop` 精排适配器：保持输入文档原序返回。"""
+
+    ping_requires_client: bool = False
+
+    async def ping(
+        self,
+        *,
+        client: httpx.AsyncClient | None = None,
+        provider: ProviderConfig,
+        model: ModelSpec,
+        preset: Any | None = None,
+        timeout_sec: float | None = None,
+    ) -> PingResult:
+        del client, provider, preset, timeout_sec
+        return PingResult(ok=False, model=model.model_name, error_code="MODEL_NOOP")
 
     async def rerank(
         self,

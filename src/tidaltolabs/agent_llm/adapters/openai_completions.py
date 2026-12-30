@@ -26,7 +26,6 @@ from tidaltolabs.agent_llm.assembly import (
     merge_extra_params,
     record_diagnostic,
     strip_cache_control_from_messages,
-    unwrap_reasoning_effort,
 )
 from tidaltolabs.agent_llm.handoff import to_openai_completions_messages
 from tidaltolabs.agent_llm.streaming import (
@@ -35,6 +34,7 @@ from tidaltolabs.agent_llm.streaming import (
     iter_sse_events,
     split_think_content,
 )
+from tidaltolabs.agent_llm.thinking_encoders import get_default_thinking_encoder_registry
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
     ChatResponse,
@@ -89,72 +89,17 @@ class OpenAiCompletionsAdapter(BaseChatWireAdapter):
         body[max_field] = effective_max_tokens(ctx)
 
         eff_ctrl = str(compat.get("thinking_control") or ctx.resolved.thinking_toggle or "none")
-        reasoning_active = False
-        thinking_managed = False
-
-        if eff_ctrl == "qwen_chat_template" and opts.enable_thinking is not None:
-            eff_thinking = bool(opts.enable_thinking)
-            template_kwargs: dict[str, Any] = {"enable_thinking": eff_thinking}
-            if eff_thinking:
-                reasoning_active = True
-                if opts.preserve_thinking is not None:
-                    template_kwargs["preserve_thinking"] = opts.preserve_thinking
-                eff_str = unwrap_reasoning_effort(opts.reasoning_effort)
-                if eff_str:
-                    body["reasoning_effort"] = eff_str
-            body["chat_template_kwargs"] = template_kwargs
-            thinking_managed = True
-        elif eff_ctrl == "dashscope" and (opts.enable_thinking is not None or opts.thinking_budget_tokens is not None):
-            eff_thinking = True if opts.enable_thinking is None else bool(opts.enable_thinking)
-            body["enable_thinking"] = eff_thinking
-            if eff_thinking:
-                reasoning_active = True
-                if opts.thinking_budget_tokens is not None:
-                    body["thinking_budget"] = int(opts.thinking_budget_tokens)
-            thinking_managed = True
-        elif eff_ctrl in ("deepseek_thinking", "zai") and (
-            opts.enable_thinking is not None or opts.clear_thinking is not None
-        ):
-            t_obj: dict[str, Any] = {
-                "type": "enabled" if (opts.enable_thinking is None or opts.enable_thinking) else "disabled"
-            }
-            reasoning_active = t_obj["type"] == "enabled"
-            if opts.clear_thinking is not None and eff_ctrl == "zai":
-                t_obj["clear_thinking"] = bool(opts.clear_thinking)
-            body["thinking"] = t_obj
-            if reasoning_active:
-                eff_str = unwrap_reasoning_effort(opts.reasoning_effort)
-                if eff_str:
-                    body["reasoning_effort"] = eff_str
-            thinking_managed = True
-        elif eff_ctrl == "volcengine" and opts.enable_thinking is not None:
-            body["thinking"] = {"type": "enabled" if opts.enable_thinking else "disabled"}
-            reasoning_active = bool(opts.enable_thinking)
-            thinking_managed = True
-        elif eff_ctrl == "minimax" and opts.enable_thinking is not None:
-            body["reasoning_split"] = bool(opts.enable_thinking)
-            reasoning_active = bool(opts.enable_thinking)
-            thinking_managed = True
-        elif eff_ctrl == "ollama" and opts.enable_thinking is not None:
-            body["think"] = bool(opts.enable_thinking)
-            reasoning_active = bool(opts.enable_thinking)
-            thinking_managed = True
-        elif eff_ctrl == "openrouter":
-            eff_str = unwrap_reasoning_effort(opts.reasoning_effort)
-            if eff_str:
-                body["reasoning"] = {"effort": eff_str}
-                reasoning_active = eff_str.lower() != "none"
-                thinking_managed = True
-            elif opts.enable_thinking is not None:
-                body["reasoning"] = {"enabled": bool(opts.enable_thinking)}
-                reasoning_active = bool(opts.enable_thinking)
-                thinking_managed = True
-        elif eff_ctrl == "openai_effort" and opts.reasoning_effort:
-            eff_str = unwrap_reasoning_effort(opts.reasoning_effort)
-            if eff_str:
-                body["reasoning_effort"] = eff_str
-                reasoning_active = eff_str.lower() != "none"
-                thinking_managed = True
+        enc_res = get_default_thinking_encoder_registry().encode(
+            eff_ctrl,
+            opts,
+            compat=compat,
+            policy=ctx.policy,
+            diagnostics=diagnostics,
+        )
+        if enc_res.fields:
+            body.update(enc_res.fields)
+        reasoning_active = enc_res.reasoning_active
+        thinking_managed = enc_res.thinking_managed
 
         if eff_ctrl == "zai" and compat.get("zai_tool_stream") and ctx.stream and tools:
             body["tool_stream"] = True

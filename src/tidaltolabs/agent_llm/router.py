@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import contextvars
 import dataclasses
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +20,7 @@ from tidaltolabs.agent_llm.adapters import (
     OpenAiResponsesAdapter,
     WireApiRegistry,
 )
-from tidaltolabs.agent_llm.adapters.base import build_request_headers
+from tidaltolabs.agent_llm.adapters.base import default_ping
 from tidaltolabs.agent_llm.assembly import (
     AssembledRequest,
     RegistryBundle,
@@ -33,11 +32,11 @@ from tidaltolabs.agent_llm.assembly import (
 )
 from tidaltolabs.agent_llm.capabilities import ModelCapabilityRegistry, ResolvedCapability
 from tidaltolabs.agent_llm.config import ConfigSource, load_config_file, parse_config_dict
-from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError
+from tidaltolabs.agent_llm.errors import LlmError, ModelNotFoundError, SlotNotFoundError, UnsupportedWireApiError
 from tidaltolabs.agent_llm.handoff import HandoffPolicy
 from tidaltolabs.agent_llm.interceptors import InterceptorErrorPolicy, LlmCallInterceptor
 from tidaltolabs.agent_llm.pool import HttpClientFactory, HttpClientPool
-from tidaltolabs.agent_llm.presets import ProviderPresetRegistry, resolve_azure_api_version
+from tidaltolabs.agent_llm.presets import ProviderPresetRegistry
 from tidaltolabs.agent_llm.retry import RetryPolicy
 from tidaltolabs.agent_llm.routed_clients import (
     RoutedChatClient,
@@ -235,7 +234,8 @@ class LlmRouter:
         options: RouterOptions | None = None,
     ) -> LlmRouter:
         """从配置字典快速构造路由器实例。"""
-        return cls(parse_config_dict(raw, environ=environ), options=options)
+        preset_reg = options.preset_registry if options is not None else None
+        return cls(parse_config_dict(raw, environ=environ, preset_registry=preset_reg), options=options)
 
     @classmethod
     def from_file(
@@ -246,7 +246,8 @@ class LlmRouter:
         options: RouterOptions | None = None,
     ) -> LlmRouter:
         """从本地 YAML 或 JSON 配置文件同步构造路由器实例。"""
-        return cls(load_config_file(path, environ=environ), options=options)
+        preset_reg = options.preset_registry if options is not None else None
+        return cls(load_config_file(path, environ=environ, preset_registry=preset_reg), options=options)
 
     @classmethod
     async def from_source(
@@ -505,6 +506,21 @@ class LlmRouter:
         """获取绑定到指定精排槽位的强类型 RerankClient。"""
         return RoutedRerankClient(self, slot)
 
+    def _lookup_adapter(self, model: ModelSpec) -> Any | None:
+        """按模型类别查询已注册的协议适配器；未注册时返回 `None` 供通用探活兜底。"""
+        try:
+            if model.kind == "chat":
+                return self.wire_registry.get_chat(model.api)
+            if model.kind == "decision":
+                return self.wire_registry.get_decision(model.api)
+            if model.kind == "embedding":
+                return self.wire_registry.get_embedding(model.api)
+            if model.kind == "rerank":
+                return self.wire_registry.get_rerank(model.api)
+        except UnsupportedWireApiError:
+            return None
+        return None
+
     async def _ping_pair(
         self,
         provider: ProviderConfig,
@@ -512,75 +528,42 @@ class LlmRouter:
         *,
         timeout_sec: float | None = None,
     ) -> PingResult:
-        """对指定 Provider 与 ModelSpec 执行 `/models` 只读探活（Fail-Open）。"""
-        if model.api == "noop":
-            return PingResult(ok=False, model=model.model_name, error_code="MODEL_NOOP")
-        base = provider.base_url.rstrip("/")
+        """对指定 Provider 与 ModelSpec 执行 `/models` 只读探活（优先委托适配器 `ping` 钩子，Fail-Open）。"""
         preset = self.preset_registry.detect(provider)
-        explicit = model.compat.get("models_endpoint_path") or preset.models_endpoint_path
-        if explicit:
-            path = str(explicit)
-            if not path.startswith("/"):
-                path = f"/{path}"
-        else:
-            path = "/models" if base.endswith("/v1") else "/v1/models"
-        url = f"{base}{path}"
-        extra_ping_headers: dict[str, str] = {}
-        if model.api == "anthropic-messages" and not any(
-            k.lower() == "anthropic-version" for k in provider.default_headers
-        ):
-            extra_ping_headers["anthropic-version"] = "2023-06-01"
-        headers = build_request_headers(provider, extra=extra_ping_headers or None)
-        params = provider.auth.build_query_params()
-        if (preset.id == "azure" or "openai.azure.com" in base.lower()) and "api-version" not in params:
-            params["api-version"] = resolve_azure_api_version(provider, preset)
-        eff_timeout = max(0.2, float(timeout_sec)) if timeout_sec is not None else (provider.timeout_ms / 1000.0)
-        started = time.monotonic()
-
-        def _fail(code: str) -> PingResult:
-            return PingResult(
-                ok=False, model=model.model_name, latency_ms=int((time.monotonic() - started) * 1000), error_code=code
-            )
-
+        adapter = self._lookup_adapter(model)
+        ping_fn = getattr(adapter, "ping", None) if adapter is not None else None
         try:
+            if callable(ping_fn):
+                if getattr(adapter, "ping_requires_client", True) is False:
+                    return await ping_fn(
+                        client=None,
+                        provider=provider,
+                        model=model,
+                        preset=preset,
+                        timeout_sec=timeout_sec,
+                    )
+                async with self._borrow_http_client(provider) as client:
+                    return await ping_fn(
+                        client=client,
+                        provider=provider,
+                        model=model,
+                        preset=preset,
+                        timeout_sec=timeout_sec,
+                    )
+            if model.api == "noop":
+                return PingResult(ok=False, model=model.model_name, error_code="MODEL_NOOP")
             async with self._borrow_http_client(provider) as client:
-                resp = await client.get(url, headers=headers, params=params, timeout=eff_timeout)
+                return await default_ping(
+                    client=client,
+                    provider=provider,
+                    model=model,
+                    preset=preset,
+                    timeout_sec=timeout_sec,
+                )
         except LlmError as exc:
             if exc.error_code == "ROUTER_CLOSED":
-                return _fail("ROUTER_CLOSED")
+                return PingResult(ok=False, model=model.model_name, error_code="ROUTER_CLOSED")
             raise
-        except httpx.TimeoutException:
-            return _fail("PING_TIMEOUT")
-        except httpx.HTTPError:
-            return _fail("PING_NETWORK_ERROR")
-
-        latency_ms = int((time.monotonic() - started) * 1000)
-        if resp.status_code != 200:
-            return _fail(f"PING_HTTP_{resp.status_code}")
-        try:
-            payload = resp.json()
-        except ValueError:
-            return _fail("PING_INVALID_RESPONSE")
-
-        raw_data = payload.get("data") if isinstance(payload, Mapping) else None
-        raw_gemini_models = payload.get("models") if isinstance(payload, Mapping) else None
-        models_list: list[str] = []
-        if isinstance(raw_data, list):
-            models_list = [str(it["id"]) for it in raw_data if isinstance(it, Mapping) and it.get("id")]
-        elif isinstance(raw_gemini_models, list):
-            models_list = [
-                n for it in raw_gemini_models
-                if isinstance(it, Mapping) and it.get("name")
-                and (n := str(it["name"]).removeprefix("models/"))
-            ]
-        models_tuple = tuple(models_list)
-        return PingResult(
-            ok=True,
-            model=model.model_name,
-            models=models_tuple,
-            model_available=model.model_name in models_tuple,
-            latency_ms=latency_ms,
-        )
 
     async def ping(
         self,

@@ -13,6 +13,7 @@ import httpx
 from tidaltolabs.agent_llm.adapters.base import (
     BaseChatWireAdapter,
     map_httpx_errors,
+    parse_gemini_ping_models,
     parse_json_object,
     raise_for_http_error,
     raise_for_http_error_async,
@@ -24,10 +25,10 @@ from tidaltolabs.agent_llm.assembly import (
     default_endpoint_for_path,
     effective_max_tokens,
     merge_extra_params,
-    unwrap_reasoning_effort,
 )
 from tidaltolabs.agent_llm.handoff import to_google_genai_contents
 from tidaltolabs.agent_llm.streaming import iter_sse_events
+from tidaltolabs.agent_llm.thinking_encoders import get_default_thinking_encoder_registry
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
     ChatResponse,
@@ -52,6 +53,10 @@ class GoogleGenAiAdapter(BaseChatWireAdapter):
         """流式调用时注入 `alt=sse` 查询参数。"""
         del provider, model
         return {"alt": "sse"} if stream else {}
+
+    def parse_ping_models(self, payload: Mapping[str, Any]) -> tuple[str, ...]:
+        """解析 Gemini `/models` 响应体中的 `models[].name` 并剥离 `models/` 前缀。"""
+        return parse_gemini_ping_models(payload)
 
     def build_request_body(
         self,
@@ -88,25 +93,16 @@ class GoogleGenAiAdapter(BaseChatWireAdapter):
                     if isinstance(schema, Mapping):
                         gen_cfg["responseSchema"] = dict(schema)
 
-        thinking_managed = bool(
-            opts.enable_thinking is not None
-            or opts.thinking_budget_tokens is not None
-            or (bool(ctx.resolved.compat.get("uses_thinking_level")) and opts.reasoning_effort)
+        enc_res = get_default_thinking_encoder_registry().encode(
+            "gemini_budget",
+            opts,
+            compat=ctx.resolved.compat,
+            policy=ctx.policy,
+            diagnostics=diagnostics,
         )
-        if thinking_managed:
-            thinking_cfg: dict[str, Any] = {}
-            if opts.enable_thinking is False:
-                thinking_cfg["includeThoughts"] = False
-                thinking_cfg["thinkingBudget"] = 0
-            else:
-                thinking_cfg["includeThoughts"] = True
-                if bool(ctx.resolved.compat.get("uses_thinking_level")) and opts.reasoning_effort:
-                    effort_str = unwrap_reasoning_effort(opts.reasoning_effort)
-                    if effort_str:
-                        thinking_cfg["thinkingLevel"] = effort_str.upper()
-                elif opts.thinking_budget_tokens is not None:
-                    thinking_cfg["thinkingBudget"] = int(opts.thinking_budget_tokens)
-            gen_cfg["thinkingConfig"] = thinking_cfg
+        thinking_managed = enc_res.thinking_managed
+        if enc_res.fields:
+            gen_cfg.update(enc_res.fields)
 
         body: dict[str, Any] = {"contents": contents, "generationConfig": gen_cfg}
         if sys_inst is not None:

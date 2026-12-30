@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.types import TokenUsage
@@ -170,13 +171,241 @@ class BudgetExceededError(LlmError):
         super().__init__("BUDGET_EXCEEDED", detail, status_code=429, retryable=False)
 
 
+@dataclass(frozen=True, kw_only=True)
+class BudgetLedgerState:
+    """账本存储返回的不可变累计用量状态。"""
+
+    tokens_used: int = 0
+    cost_usd: float = 0.0
+    calls_used: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+    exceeded_dimension: BudgetDimension | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class BudgetLedgerRecordResult:
+    """单次账本记账尝试的结果。"""
+
+    state: BudgetLedgerState
+    applied: bool
+    deduplicated: bool = False
+    exceeded_dimension: BudgetDimension | None = None
+
+
+@runtime_checkable
+class BudgetLedgerStore(Protocol):
+    """线程安全同步预算账本窄端口，供线上 Serving 与离线 Evolve 共享同一账本。"""
+
+    def get_state(self) -> BudgetLedgerState:
+        """返回当前账本累计状态快照。"""
+        ...
+
+    def try_record(
+        self,
+        delta_tokens: int,
+        delta_usd: float,
+        delta_calls: int,
+        delta_prompt: int,
+        delta_completion: int,
+        delta_cached: int,
+        delta_reasoning: int,
+        *,
+        charge_id: str | None = None,
+        max_tokens: int | None = None,
+        max_usd: float | None = None,
+        max_calls: int | None = None,
+    ) -> BudgetLedgerRecordResult:
+        """原子检查限额、执行幂等去重并尝试记账。"""
+        ...
+
+    def reset(self) -> None:
+        """清空账本累计用量、熔断标记与去重记录。"""
+        ...
+
+
+def _detect_dimension_exceeded(
+    tokens_used: int,
+    cost_usd: float,
+    calls_used: int,
+    *,
+    max_tokens: int | None,
+    max_usd: float | None,
+    max_calls: int | None,
+    inclusive: bool = False,
+) -> BudgetDimension | None:
+    """按固定顺序（tokens -> usd -> calls）判定是否超限；inclusive=True 时达上限即拦。"""
+    if max_tokens is not None and (tokens_used >= max_tokens if inclusive else tokens_used > max_tokens):
+        return "tokens"
+    if max_usd is not None and (cost_usd >= max_usd if inclusive else cost_usd > max_usd):
+        return "usd"
+    if max_calls is not None and (calls_used >= max_calls if inclusive else calls_used > max_calls):
+        return "calls"
+    return None
+
+
+class InMemoryBudgetLedgerStore:
+    """默认有界内存预算账本：内部 `threading.Lock` 原子检查/扣费 + `OrderedDict` 有界去重。"""
+
+    def __init__(self, *, max_seen_charge_ids: int = 10_000) -> None:
+        """初始化内存账本；`max_seen_charge_ids` 必须为正整数。"""
+        if (
+            isinstance(max_seen_charge_ids, bool)
+            or not isinstance(max_seen_charge_ids, int)
+            or max_seen_charge_ids <= 0
+        ):
+            raise ValueError(f"max_seen_charge_ids 必须为正整数，实际：{max_seen_charge_ids!r}")
+        self._max_seen_charge_ids = max_seen_charge_ids
+        self._lock = threading.Lock()
+        self._tokens_used = 0
+        self._cost_usd = 0.0
+        self._calls_used = 0
+        self._prompt_tokens = 0
+        self._completion_tokens = 0
+        self._cached_tokens = 0
+        self._reasoning_tokens = 0
+        self._exceeded_dimension: BudgetDimension | None = None
+        self._seen_charge_ids: OrderedDict[str, None] = OrderedDict()
+
+    def _state_unlocked(self) -> BudgetLedgerState:
+        return BudgetLedgerState(
+            tokens_used=self._tokens_used,
+            cost_usd=self._cost_usd,
+            calls_used=self._calls_used,
+            prompt_tokens=self._prompt_tokens,
+            completion_tokens=self._completion_tokens,
+            cached_tokens=self._cached_tokens,
+            reasoning_tokens=self._reasoning_tokens,
+            exceeded_dimension=self._exceeded_dimension,
+        )
+
+    def _record_charge_id_unlocked(self, charge_id: str) -> None:
+        self._seen_charge_ids[charge_id] = None
+        self._seen_charge_ids.move_to_end(charge_id)
+        while len(self._seen_charge_ids) > self._max_seen_charge_ids:
+            self._seen_charge_ids.popitem(last=False)
+
+    def get_state(self) -> BudgetLedgerState:
+        """线程安全返回当前不可变账本状态。"""
+        with self._lock:
+            return self._state_unlocked()
+
+    def try_record(
+        self,
+        delta_tokens: int,
+        delta_usd: float,
+        delta_calls: int,
+        delta_prompt: int,
+        delta_completion: int,
+        delta_cached: int,
+        delta_reasoning: int,
+        *,
+        charge_id: str | None = None,
+        max_tokens: int | None = None,
+        max_usd: float | None = None,
+        max_calls: int | None = None,
+        record_on_exceed: bool = False,
+    ) -> BudgetLedgerRecordResult:
+        """原子检查限额并记账。
+
+        说明：
+        - 默认 `record_on_exceed=False`（符合窄端口预检扣费契约）：若拟累加后会超出任一维度上限
+          或已处于熔断态，则拒绝扣费且不登记 `charge_id`；
+        - 当 `record_on_exceed=True`（供 `EvolveBudgetGuard` 后付费实耗入账兼容既有 1.x 语义）：
+          仍累加本次真实消耗、登记 `charge_id` 并锁存首个超限维度。
+        """
+        with self._lock:
+            if charge_id is not None and charge_id in self._seen_charge_ids:
+                self._seen_charge_ids.move_to_end(charge_id)
+                cur = self._state_unlocked()
+                return BudgetLedgerRecordResult(
+                    state=cur,
+                    applied=False,
+                    deduplicated=True,
+                    exceeded_dimension=cur.exceeded_dimension,
+                )
+
+            next_tokens = self._tokens_used + delta_tokens
+            next_usd = self._cost_usd + delta_usd
+            next_calls = self._calls_used + delta_calls
+
+            if not record_on_exceed:
+                if self._exceeded_dimension is not None:
+                    cur = self._state_unlocked()
+                    return BudgetLedgerRecordResult(
+                        state=cur,
+                        applied=False,
+                        deduplicated=False,
+                        exceeded_dimension=self._exceeded_dimension,
+                    )
+                dim = _detect_dimension_exceeded(
+                    next_tokens,
+                    next_usd,
+                    next_calls,
+                    max_tokens=max_tokens,
+                    max_usd=max_usd,
+                    max_calls=max_calls,
+                )
+                if dim is not None:
+                    cur = self._state_unlocked()
+                    return BudgetLedgerRecordResult(
+                        state=cur,
+                        applied=False,
+                        deduplicated=False,
+                        exceeded_dimension=dim,
+                    )
+
+            self._tokens_used = next_tokens
+            self._cost_usd = next_usd
+            self._calls_used = next_calls
+            self._prompt_tokens += delta_prompt
+            self._completion_tokens += delta_completion
+            self._cached_tokens += delta_cached
+            self._reasoning_tokens += delta_reasoning
+            if charge_id is not None:
+                self._record_charge_id_unlocked(charge_id)
+            if self._exceeded_dimension is None:
+                self._exceeded_dimension = _detect_dimension_exceeded(
+                    self._tokens_used,
+                    self._cost_usd,
+                    self._calls_used,
+                    max_tokens=max_tokens,
+                    max_usd=max_usd,
+                    max_calls=max_calls,
+                )
+            new_state = self._state_unlocked()
+            return BudgetLedgerRecordResult(
+                state=new_state,
+                applied=True,
+                deduplicated=False,
+                exceeded_dimension=self._exceeded_dimension,
+            )
+
+    def reset(self) -> None:
+        """线程安全地清空累计用量、熔断维度与去重队列。"""
+        with self._lock:
+            self._tokens_used = 0
+            self._cost_usd = 0.0
+            self._calls_used = 0
+            self._prompt_tokens = 0
+            self._completion_tokens = 0
+            self._cached_tokens = 0
+            self._reasoning_tokens = 0
+            self._exceeded_dimension = None
+            self._seen_charge_ids.clear()
+
+
 class EvolveBudgetGuard:
     """线程/协程安全的演进预算硬上限守卫（Tokens / USD / 调用次数）。
 
     说明：
     - 任一上限设为 `None` 表示该维度不限；设为 `0` / `0.0` 表示任何正增量都会立即熔断。
-    - `record(..., charge_id=...)` 使用 `threading.Lock` 保护原子累加、幂等去重与阈值判定，保证多线程/协程并发下
-      用量单调不减，且一旦触发熔断后锁存首个超限维度，后续调用持续抛出 `BudgetExceededError`。
+    - 默认委托内部有界 `InMemoryBudgetLedgerStore`；也可通过 `ledger_store` 注入共享账本，
+      使线上 Serving 与离线 Evolve 共享同一累计额度与 `charge_id` 幂等去重。
+    - `record(..., charge_id=...)` 原子累加、幂等去重并判定阈值，触发熔断后锁存首个超限维度，
+      后续调用持续抛出 `BudgetExceededError`。
     - `assert_within_budget()` 提供只读预检：任一上限维度已达或超过上限时直接抛出 `BudgetExceededError`，
       不递增计数且不锁存熔断状态。
     """
@@ -187,71 +416,65 @@ class EvolveBudgetGuard:
         max_tokens: int | None = None,
         max_usd: float | None = None,
         max_calls: int | None = None,
+        ledger_store: BudgetLedgerStore | None = None,
     ) -> None:
         """初始化演进预算守卫并校验各维度上限。"""
         self._max_tokens = _validate_non_negative_int(max_tokens, field_name="max_tokens", allow_none=True)
         self._max_usd = _validate_non_negative_float(max_usd, field_name="max_usd", allow_none=True)
         self._max_calls = _validate_non_negative_int(max_calls, field_name="max_calls", allow_none=True)
-        self._lock = threading.Lock()
-        self._tokens_used = 0
-        self._cost_usd = 0.0
-        self._calls_used = 0
-        self._prompt_tokens = 0
-        self._completion_tokens = 0
-        self._cached_tokens = 0
-        self._reasoning_tokens = 0
-        self._recorded_charge_ids: set[str] = set()
-        self._exceeded_dimension: BudgetDimension | None = None
+        if ledger_store is not None and not isinstance(ledger_store, BudgetLedgerStore):
+            raise TypeError(f"ledger_store 必须实现 BudgetLedgerStore 协议，实际：{type(ledger_store).__name__}")
+        self._ledger_store: BudgetLedgerStore = (
+            ledger_store if ledger_store is not None else InMemoryBudgetLedgerStore()
+        )
 
-    def _build_snapshot_unlocked(
+    @property
+    def ledger_store(self) -> BudgetLedgerStore:
+        """返回当前守卫绑定的预算账本实例。"""
+        return self._ledger_store
+
+    def _to_snapshot(
         self,
+        state: BudgetLedgerState,
         *,
         exceeded_override: BudgetDimension | None = None,
     ) -> BudgetSnapshot:
-        """在持锁状态下构建当前不可变预算快照（已锁存维度优先于临时预检维度）。"""
-        eff_dim = self._exceeded_dimension if self._exceeded_dimension is not None else exceeded_override
+        """将账本状态转换为携带当前守卫上限配置的不可变预算快照。"""
+        eff_dim = state.exceeded_dimension if state.exceeded_dimension is not None else exceeded_override
         return BudgetSnapshot(
-            tokens_used=self._tokens_used,
-            cost_usd=self._cost_usd,
-            calls_used=self._calls_used,
-            prompt_tokens=self._prompt_tokens,
-            completion_tokens=self._completion_tokens,
-            cached_tokens=self._cached_tokens,
-            reasoning_tokens=self._reasoning_tokens,
+            tokens_used=state.tokens_used,
+            cost_usd=state.cost_usd,
+            calls_used=state.calls_used,
+            prompt_tokens=state.prompt_tokens,
+            completion_tokens=state.completion_tokens,
+            cached_tokens=state.cached_tokens,
+            reasoning_tokens=state.reasoning_tokens,
             max_tokens=self._max_tokens,
             max_usd=self._max_usd,
             max_calls=self._max_calls,
             exceeded_dimension=eff_dim,
         )
 
-    def _detect_exceeded_unlocked(self, *, inclusive: bool = False) -> BudgetDimension | None:
-        """按固定顺序（tokens -> usd -> calls）检测超限；inclusive=True 时达上限即拦。"""
-        if self._max_tokens is not None and (
-            self._tokens_used >= self._max_tokens if inclusive else self._tokens_used > self._max_tokens
-        ):
-            return "tokens"
-        if self._max_usd is not None and (
-            self._cost_usd >= self._max_usd if inclusive else self._cost_usd > self._max_usd
-        ):
-            return "usd"
-        if self._max_calls is not None and (
-            self._calls_used >= self._max_calls if inclusive else self._calls_used > self._max_calls
-        ):
-            return "calls"
-        return None
-
     def assert_within_budget(self) -> BudgetSnapshot:
         """只读预检当前预算是否仍可用；已熔断或任一维度达上限时直接抛出 `BudgetExceededError`。
 
         注意：预检不会修改任何累计计数，也不会锁存 `exceeded_dimension`。
         """
-        with self._lock:
-            dim = self._exceeded_dimension
-            if dim is None:
-                dim = self._detect_exceeded_unlocked(inclusive=True)
-            if dim is not None:
-                raise BudgetExceededError(self._build_snapshot_unlocked(exceeded_override=dim))
-            return self._build_snapshot_unlocked()
+        state = self._ledger_store.get_state()
+        dim = state.exceeded_dimension
+        if dim is None:
+            dim = _detect_dimension_exceeded(
+                state.tokens_used,
+                state.cost_usd,
+                state.calls_used,
+                max_tokens=self._max_tokens,
+                max_usd=self._max_usd,
+                max_calls=self._max_calls,
+                inclusive=True,
+            )
+        if dim is not None:
+            raise BudgetExceededError(self._to_snapshot(state, exceeded_override=dim))
+        return self._to_snapshot(state)
 
     def record(
         self,
@@ -283,31 +506,40 @@ class EvolveBudgetGuard:
             cost_usd=cost_usd,
             calls=calls,
         )
-        with self._lock:
-            if cid is not None and cid in self._recorded_charge_ids:
-                # 同一 charge_id 幂等忽略重复记账，但若已处于熔断态仍继续抛异常
-                snap = self._build_snapshot_unlocked()
-                if snap.is_exceeded:
-                    raise BudgetExceededError(snap)
-                return snap
-
-            self._tokens_used += delta_tokens
-            self._cost_usd += delta_usd
-            self._calls_used += delta_calls
-            self._prompt_tokens += delta_prompt
-            self._completion_tokens += delta_completion
-            self._cached_tokens += delta_cached
-            self._reasoning_tokens += delta_reasoning
-            if cid is not None:
-                self._recorded_charge_ids.add(cid)
-            if self._exceeded_dimension is None:
-                self._exceeded_dimension = self._detect_exceeded_unlocked()
-            snap = self._build_snapshot_unlocked()
-            if snap.is_exceeded:
-                raise BudgetExceededError(snap)
-            return snap
+        if isinstance(self._ledger_store, InMemoryBudgetLedgerStore):
+            result = self._ledger_store.try_record(
+                delta_tokens,
+                delta_usd,
+                delta_calls,
+                delta_prompt,
+                delta_completion,
+                delta_cached,
+                delta_reasoning,
+                charge_id=cid,
+                max_tokens=self._max_tokens,
+                max_usd=self._max_usd,
+                max_calls=self._max_calls,
+                record_on_exceed=True,
+            )
+        else:
+            result = self._ledger_store.try_record(
+                delta_tokens,
+                delta_usd,
+                delta_calls,
+                delta_prompt,
+                delta_completion,
+                delta_cached,
+                delta_reasoning,
+                charge_id=cid,
+                max_tokens=self._max_tokens,
+                max_usd=self._max_usd,
+                max_calls=self._max_calls,
+            )
+        snap = self._to_snapshot(result.state, exceeded_override=result.exceeded_dimension)
+        if snap.is_exceeded or (not result.applied and not result.deduplicated):
+            raise BudgetExceededError(snap)
+        return snap
 
     def snapshot(self) -> BudgetSnapshot:
         """线程安全地返回当前不可变预算快照。"""
-        with self._lock:
-            return self._build_snapshot_unlocked()
+        return self._to_snapshot(self._ledger_store.get_state())

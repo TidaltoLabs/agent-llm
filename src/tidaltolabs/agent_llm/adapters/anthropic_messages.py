@@ -28,6 +28,7 @@ from tidaltolabs.agent_llm.assembly import (
 from tidaltolabs.agent_llm.errors import LlmError
 from tidaltolabs.agent_llm.handoff import to_anthropic_messages
 from tidaltolabs.agent_llm.streaming import iter_sse_events
+from tidaltolabs.agent_llm.thinking_encoders import get_default_thinking_encoder_registry
 from tidaltolabs.agent_llm.types import (
     ChatOptions,
     ChatResponse,
@@ -58,6 +59,10 @@ class AnthropicMessagesAdapter(BaseChatWireAdapter):
             return {}
         return {"anthropic-version": "2023-06-01"}
 
+    def build_ping_headers(self, provider: ProviderConfig, model: ModelSpec) -> dict[str, str]:
+        """探活时复用 `anthropic-version` 默认头注入逻辑。"""
+        return self.build_extra_headers(provider, model, stream=False)
+
     def build_request_body(
         self,
         ctx: TransformContext,
@@ -83,53 +88,20 @@ class AnthropicMessagesAdapter(BaseChatWireAdapter):
         if system_payload is not None:
             body["system"] = system_payload
 
-        thinking_on = opts.enable_thinking is True or (
-            opts.enable_thinking is None and opts.thinking_budget_tokens is not None
+        enc_res = get_default_thinking_encoder_registry().encode(
+            "anthropic_budget",
+            opts,
+            compat=ctx.resolved.compat,
+            max_tokens=max_toks,
+            max_output_tokens_cap=ctx.resolved.max_output_tokens or ctx.model.max_output_tokens,
+            policy=ctx.policy,
+            diagnostics=diagnostics,
         )
-        if thinking_on:
-            raw_budget = 4096 if opts.thinking_budget_tokens is None else int(opts.thinking_budget_tokens)
-            budget = raw_budget
-            max_out_cap = ctx.resolved.max_output_tokens or ctx.model.max_output_tokens
-            if max_out_cap is not None and 0 < max_out_cap <= 1024:
-                record_diagnostic(
-                    ctx.policy,
-                    diagnostics,
-                    f"anthropic_thinking_budget_unsatisfiable:{max_out_cap}",
-                    f"Anthropic 输出上限 {max_out_cap} <= 1024，无法满足最小扩展思考预算要求，已跳过启用 thinking",
-                )
-                thinking_on = False
-            else:
-                if budget < 1024:
-                    budget = 1024
-                    record_diagnostic(
-                        ctx.policy,
-                        diagnostics,
-                        f"clamped_min_anthropic_thinking_budget:{raw_budget}->1024",
-                        f"Anthropic 扩展思考预算最小为 1024，已将 thinking_budget_tokens={raw_budget} 钳制为 1024",
-                    )
-                if max_toks <= budget:
-                    desired_max = budget + 1024
-                    if max_out_cap is not None and max_out_cap > 0 and desired_max > max_out_cap:
-                        body["max_tokens"] = max_out_cap
-                        record_diagnostic(
-                            ctx.policy,
-                            diagnostics,
-                            f"clamped_anthropic_max_tokens:{desired_max}->{max_out_cap}",
-                            f"Anthropic max_tokens={desired_max} 超出模型输出上限 {max_out_cap}，已钳制",
-                        )
-                        if budget >= max_out_cap:
-                            orig_budget = budget
-                            budget = max(1024, max_out_cap - 1024)
-                            record_diagnostic(
-                                ctx.policy,
-                                diagnostics,
-                                f"clamped_anthropic_thinking_budget:{orig_budget}->{budget}",
-                                f"Anthropic thinking_budget_tokens={orig_budget} 超出可用输出上限，已钳制为 {budget}",
-                            )
-                    else:
-                        body["max_tokens"] = desired_max
-                        diagnostics.append(f"raised_anthropic_max_tokens:{max_toks}->{desired_max}")
-                body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        if enc_res.max_tokens_override is not None:
+            body["max_tokens"] = enc_res.max_tokens_override
+        if enc_res.fields:
+            body.update(enc_res.fields)
+        thinking_on = enc_res.reasoning_active
 
         if thinking_on:
             if opts.temperature is not None and abs(float(opts.temperature) - 1.0) < 1e-6:

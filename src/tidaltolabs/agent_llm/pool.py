@@ -9,7 +9,7 @@ import logging
 import threading
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
@@ -18,9 +18,20 @@ from tidaltolabs.agent_llm.types import ProviderConfig
 
 logger = logging.getLogger(__name__)
 
+
+@runtime_checkable
+class AsyncHttpClientLike(Protocol):
+    """轻量异步 HTTP 客户端结构协议，兼容真实 `httpx.AsyncClient` 与自定义代理/测试桩。"""
+
+    @property
+    def is_closed(self) -> bool: ...
+
+    async def aclose(self) -> None: ...
+
+
 HttpClientFactory = Callable[
     [ProviderConfig],
-    contextlib.AbstractAsyncContextManager[httpx.AsyncClient] | httpx.AsyncClient,
+    contextlib.AbstractAsyncContextManager[Any] | AsyncHttpClientLike,
 ]
 
 
@@ -72,8 +83,8 @@ class HttpClientPool:
         if self._http_client_factory is None:
             return self._build_default_client(provider)
         produced = self._http_client_factory(provider)
-        if isinstance(produced, httpx.AsyncClient):
-            return produced
+        if isinstance(produced, AsyncHttpClientLike):
+            return produced  # type: ignore[return-value]
         client = await produced.__aenter__()
 
         async def _exit() -> None:
@@ -213,11 +224,11 @@ class HttpClientPool:
                 raise _router_closed_error("路由器已关闭，禁止继续借用或新建 HTTP 客户端")
         if self._http_client_factory is not None and not self._loop_isolated_clients:
             produced = self._http_client_factory(provider)
-            if isinstance(produced, httpx.AsyncClient):
+            if isinstance(produced, AsyncHttpClientLike):
                 try:
-                    yield produced
+                    yield produced  # type: ignore[misc]
                 finally:
-                    await self.safe_aclose_client(produced)
+                    await self.safe_aclose_client(produced)  # type: ignore[arg-type]
             else:
                 async with produced as custom_client:
                     yield custom_client
