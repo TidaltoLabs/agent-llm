@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## [1.5.0] - 2026-12-30
+
+### 新增与改进
+- **B-P1 `ThinkingEncoderRegistry` 与 12 种内置策略**：新增 `thinking_encoders.py`，提供 `@runtime_checkable ThinkingEncoder` 协议与线程安全 `ThinkingEncoderRegistry`（含 12 种内置策略及全局注册/获取便捷函数）；`capabilities.thinking_extra_body` 及 OpenAI/Anthropic/Google 适配器思考参数构造统一委托注册表执行，保持既有行为零回归。
+- **`BudgetLedgerStore` / `InMemoryBudgetLedgerStore`**：`evolve_budget.py` 新增 `BudgetLedgerState`、`BudgetLedgerRecordResult`、`BudgetLedgerStore` 窄端口及基于 `threading.Lock` 与 `OrderedDict` LRU 有界去重的 `InMemoryBudgetLedgerStore`；`EvolveBudgetGuard` 新增可选 `ledger_store` 参数，支持线上 Serving 与离线 Evolve 共享账本（docstring 明示 LRU 淘汰后重放旧 `charge_id` 会复扣）。
+- **三处轻耦合收口**：
+  - `config.py` 的 `parse_config_dict` / `load_config_file` 与 `router.from_dict` / `from_file` 新增可选 `preset_registry` 透传；
+  - `router._ping_pair` 下沉协议探活差异至适配器可选 `ping` 钩子（`adapters/base.py` 提供 `default_ping` 与 `BaseChatWireAdapter` 默认实现，Anthropic/Google/Noop 分别承接协议专属头、模型列表解析与零客户端 `MODEL_NOOP`），保留 `ROUTER_CLOSED` Fail-Open；
+  - `pool.py` 新增 `AsyncHttpClientLike` 轻量结构协议并放宽 `httpx.AsyncClient` 类型判断，支持自定义异步 HTTP 客户端桩/代理。
+
+### 修复（R14 审计收口）
+- **`record_on_exceed` 纳入 `BudgetLedgerStore.try_record` 协议**：移除 `isinstance` 特判；通过签名探测兼容旧 1.x 自定义窄端口实现，守卫层锁存熔断维度并在已熔断时拦截后续对旧账本的写入。
+- **守卫实例级 `_latched_dimension` 隔离**：将熔断锁存从账本全局状态改为守卫实例本地状态，避免紧阈值守卫毒化共享同一账本的宽阈值守卫。
+- **`' ZAI '` 大小写归一化**：`openai_completions.py` 对 `eff_ctrl` 执行 `.strip().lower()` 归一化，确保大写/空白 `' ZAI '` 同样触发 `tool_stream=True`。
+- 依 `TidaltoLabs/agent-kit` 全生态锁步发版纪律升版至 `v1.5.0`（PyPI `1.5.0`）。
+
 ## [1.4.1] - 2026-12-30
 
 ### 变更

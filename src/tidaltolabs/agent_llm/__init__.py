@@ -197,7 +197,7 @@ from tidaltolabs.agent_llm.types import (
     normalize_finish_reason,
 )
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 
 __all__ = [
     "__version__",
